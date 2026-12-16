@@ -1,10 +1,10 @@
 // Copyright 2026 GooseFlow Developers
 //
-// Licensed under the Apache License, Version 2.0 (the "License");
+// Licensed under the Elastic License 2.0 (the "License");
 // you may not use this file except in compliance with the License.
 // You may obtain a copy of the License at
 //
-//     http://www.apache.org/licenses/LICENSE-2.0
+//     https://www.elastic.co/licensing/elastic-license
 //
 // Unless required by applicable law or agreed to in writing, software
 // distributed under the License is distributed on an "AS IS" BASIS,
@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! End-to-end Dynamic Table cascade integration tests executing GooseFlow's
+//! End-to-end Flow Table cascade integration tests executing GooseFlow's
 //! generated SQL natively inside an embedded GooseDB (`goose-dataframe`)
 //! session over real local Apache Iceberg tables.
 
@@ -256,12 +256,12 @@ fn embedded_goosedb_executes_dt_on_dt_cascade_and_snapshot_diff_ivm() -> Result<
     let exec = EmbeddedGooseDbExecutor::new(ctx);
 
     let models = parse_models_sql(
-        "CREATE DYNAMIC TABLE clean_orders \
-           TARGET_LAG = DOWNSTREAM \
+        "CREATE FLOW TABLE clean_orders \
+           FRESHNESS = DOWNSTREAM \
          AS \
            SELECT id, uid, amt FROM orders WHERE amt > 0; \
-         CREATE DYNAMIC TABLE user_totals \
-           TARGET_LAG = '30 seconds' \
+         CREATE FLOW TABLE user_totals \
+           FRESHNESS = '30 seconds' \
          AS \
            SELECT uid, SUM(amt) AS total FROM clean_orders GROUP BY uid;",
     )?;
@@ -320,7 +320,7 @@ fn embedded_goosedb_executes_dt_on_dt_cascade_and_snapshot_diff_ivm() -> Result<
     })?;
     assert_eq!(exec1.len(), 2);
 
-    // Verify materialized Iceberg Dynamic Tables match direct GooseDB oracle query!
+    // Verify materialized Iceberg Flow Tables match direct GooseDB oracle query!
     let totals_r1 = orchestrator
         .executor
         .query_rows("SELECT uid, total FROM user_totals ORDER BY uid");
@@ -398,7 +398,7 @@ fn embedded_goosedb_executes_dt_on_dt_cascade_and_snapshot_diff_ivm() -> Result<
         "two-snapshot Z-set diff executed in embedded GooseDB must yield exact net delta"
     );
 
-    // 5. Verify `FlockController::plan_tick` respects TARGET_LAG on Round 2 cleanly: at t=20_000ms
+    // 5. Verify `FlockController::plan_tick` respects FRESHNESS on Round 2 cleanly: at t=20_000ms
     //    (10s < 30s) both waves defer; at t=40_000ms (30s >= 30s) both are due!
     let (_p_defer, tick_defer) = FlockController::<EmbeddedGooseDbExecutor>::plan_tick(
         &["orders"],
@@ -425,8 +425,8 @@ fn embedded_goosedb_executes_dt_on_dt_cascade_and_snapshot_diff_ivm() -> Result<
 fn quality_gate_isolates_dirty_rows_and_publishes_repaired_candidate() -> Result<()> {
     let dir = tempfile::tempdir().unwrap();
     let mut state = BTreeMap::new();
-    let models=parse_models_sql("CREATE DYNAMIC TABLE checked_orders CHECK (positive: amt > 0) ASSERT (id > 50) ON FAILURE WARN AS SELECT id, amt FROM orders;
-        CREATE DYNAMIC TABLE downstream TARGET_LAG = '10 seconds' AS SELECT id, amt FROM checked_orders;")?;
+    let models=parse_models_sql("CREATE FLOW TABLE checked_orders CHECK (positive: amt > 0) ASSERT (id > 50) ON FAILURE WARN AS SELECT id, amt FROM orders;
+        CREATE FLOW TABLE downstream FRESHNESS = '10 seconds' AS SELECT id, amt FROM checked_orders;")?;
     let orch = CascadeOrchestrator {
         executor: EmbeddedGooseDbExecutor::new(SessionContext::new()),
         tenant_map: TenantPriorityMap::default(),
@@ -469,7 +469,7 @@ fn quality_gate_isolates_dirty_rows_and_publishes_repaired_candidate() -> Result
         }
     }
     let invalid = parse_models_sql(
-        "CREATE DYNAMIC TABLE bad TARGET_LAG = '10 seconds' ASSERT (missing_column > 0) AS SELECT id FROM orders;",
+        "CREATE FLOW TABLE bad FRESHNESS = '10 seconds' ASSERT (missing_column > 0) AS SELECT id FROM orders;",
     )?;
     let plan = build_cascade_plan(&["orders"], &invalid, &state)?;
     let results = orch.execute_plan(&plan, |_, _, _| panic!("audit errors must not publish"))?;
@@ -480,7 +480,7 @@ fn quality_gate_isolates_dirty_rows_and_publishes_repaired_candidate() -> Result
     // AND aggregate ASSERT (`HAVING NOT COALESCE((COUNT(*) > 0), FALSE)`) on empty vs non-empty
     // output!
     let null_model = parse_models_sql(
-        "CREATE DYNAMIC TABLE null_checked TARGET_LAG = '10 seconds' CHECK (positive_amt: amt > 0) AS SELECT id, CAST(NULL AS BIGINT) AS amt FROM orders;",
+        "CREATE FLOW TABLE null_checked FRESHNESS = '10 seconds' CHECK (positive_amt: amt > 0) AS SELECT id, CAST(NULL AS BIGINT) AS amt FROM orders;",
     )?;
     let null_plan = build_cascade_plan(&["orders"], &null_model, &state)?;
     let null_res = orch.execute_plan(&null_plan, |_, _, _| {
@@ -490,7 +490,7 @@ fn quality_gate_isolates_dirty_rows_and_publishes_repaired_candidate() -> Result
     assert!(null_res[0].committed_snapshot_id.is_none());
 
     let empty_agg_model = parse_models_sql(
-        "CREATE DYNAMIC TABLE empty_checked TARGET_LAG = '10 seconds' CHECK (row_ok: amt > 0) ASSERT (COUNT(*) > 0) AS SELECT id, amt FROM orders WHERE amt < -999;",
+        "CREATE FLOW TABLE empty_checked FRESHNESS = '10 seconds' CHECK (row_ok: amt > 0) ASSERT (COUNT(*) > 0) AS SELECT id, amt FROM orders WHERE amt < -999;",
     )?;
     let empty_plan = build_cascade_plan(&["orders"], &empty_agg_model, &state)?;
     let empty_res = orch.execute_plan(&empty_plan, |_, _, _| {
@@ -509,7 +509,7 @@ fn quality_gate_isolates_dirty_rows_and_publishes_repaired_candidate() -> Result
     assert!(empty_res[0].committed_snapshot_id.is_none());
 
     let nonempty_agg_model = parse_models_sql(
-        "CREATE DYNAMIC TABLE nonempty_checked TARGET_LAG = '10 seconds' ASSERT (COUNT(*) > 0) AS SELECT id, amt FROM orders WHERE amt > 0;",
+        "CREATE FLOW TABLE nonempty_checked FRESHNESS = '10 seconds' ASSERT (COUNT(*) > 0) AS SELECT id, amt FROM orders WHERE amt > 0;",
     )?;
     let nonempty_plan = build_cascade_plan(&["orders"], &nonempty_agg_model, &state)?;
     let nonempty_res = orch.execute_plan(&nonempty_plan, |_, _, _| Ok(777))?;

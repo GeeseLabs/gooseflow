@@ -1,10 +1,10 @@
 // Copyright 2026 GooseFlow Developers
 //
-// Licensed under the Apache License, Version 2.0 (the "License");
+// Licensed under the Elastic License 2.0 (the "License");
 // you may not use this file except in compliance with the License.
 // You may obtain a copy of the License at
 //
-//     http://www.apache.org/licenses/LICENSE-2.0
+//     https://www.elastic.co/licensing/elastic-license
 //
 // Unless required by applicable law or agreed to in writing, software
 // distributed under the License is distributed on an "AS IS" BASIS,
@@ -13,7 +13,7 @@
 // limitations under the License.
 
 //! CLI handlers for `gooseflow flock <validate|plan|up|control|status|pause|resume|recompute>`
-//! driving declarative SQL Dynamic Table cascades over Flock (`goose serve` `/api/v1/jobs`).
+//! driving declarative SQL Flow Table cascades over Flock (`goose serve` `/api/v1/jobs`).
 
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;
@@ -22,11 +22,11 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use gooseflow_flock::CascadeOrchestrator;
-use gooseflow_flock::DynamicTableModel;
 use gooseflow_flock::FlockClientConfig;
 use gooseflow_flock::FlockControlOptions;
 use gooseflow_flock::FlockController;
 use gooseflow_flock::FlockError;
+use gooseflow_flock::FlowTableModel;
 use gooseflow_flock::HttpFlockClient;
 use gooseflow_flock::Result as FlockResult;
 use gooseflow_flock::TableCatalogState;
@@ -61,13 +61,13 @@ pub const FLOCK_HELP: &str = "Usage:
 
 Subcommands:
   validate  Parse SQL models, verify cascading DAG & IVM capability, and optionally validate Goosefile on Flock
-  plan      Compute cascading wave plan, DOWNSTREAM lag inheritance, diamond CONSISTENT_ROOT_CUT, and rewritten SQL
-  up        Execute cascading Dynamic Table waves against Flock (/api/v1/jobs) and materialize Apache Iceberg targets
-  control   Run lag-driven continuous Dynamic Table reconciliation loop against Flock (/api/v1/jobs)
-  status    Inspect current snapshot, lag, SLA breaches, blockers, and quality gates
-  pause     Pause a Dynamic Table (and transitively fence its downstream consumers)
-  resume    Resume a paused Dynamic Table
-  recompute Request a forced FULL recomputation of a Dynamic Table (and optionally downstream with --cascade)";
+  plan      Compute cascading wave plan, DOWNSTREAM freshness inheritance, diamond CONSISTENT_ROOT_CUT, and rewritten SQL
+  up        Execute cascading Flow Table waves against Flock (/api/v1/jobs) and materialize Apache Iceberg targets
+  control   Run freshness-driven continuous Flow Table reconciliation loop against Flock (/api/v1/jobs)
+  status    Inspect current snapshot, freshness, SLA breaches, blockers, and quality gates
+  pause     Pause a Flow Table (and transitively fence its downstream consumers)
+  resume    Resume a paused Flow Table
+  recompute Request a forced FULL recomputation of a Flow Table (and optionally downstream with --cascade)";
 
 pub fn help_for_args(subcmd: &str, extra: &[String]) -> Option<&'static str> {
     if matches!(subcmd, "--help" | "-h") {
@@ -79,25 +79,25 @@ pub fn help_for_args(subcmd: &str, extra: &[String]) -> Option<&'static str> {
                 "Usage:\n  gooseflow flock validate MODELS_PATH [--base TABLE]... [--goosefile PATH] [--endpoint URL] [--token-env VAR] [--timeout-ms N]\n\nParse SQL models, verify cascading DAG & IVM capability, and optionally validate a Goosefile on Flock.",
             ),
             "plan" => Some(
-                "Usage:\n  gooseflow flock plan MODELS_PATH [--base TABLE]... [--catalog-state STATE.json] [--warehouse CONFIG.json]\n\nCompute cascading wave plan, DOWNSTREAM lag inheritance, diamond CONSISTENT_ROOT_CUT, and rewritten SQL.",
+                "Usage:\n  gooseflow flock plan MODELS_PATH [--base TABLE]... [--catalog-state STATE.json] [--warehouse CONFIG.json]\n\nCompute cascading wave plan, DOWNSTREAM freshness inheritance, diamond CONSISTENT_ROOT_CUT, and rewritten SQL.",
             ),
             "up" => Some(
-                "Usage:\n  gooseflow flock up MODELS_PATH --endpoint URL [--base TABLE]... [--goosefile PATH] [--catalog-state STATE.json] [--warehouse CONFIG.json] [--dry-run] [--token-env VAR] [--timeout-ms N]\n\nExecute cascading Dynamic Table waves against Flock (/api/v1/jobs), materialize Apache Iceberg tables, and persist lineage watermarks.",
+                "Usage:\n  gooseflow flock up MODELS_PATH --endpoint URL [--base TABLE]... [--goosefile PATH] [--catalog-state STATE.json] [--warehouse CONFIG.json] [--dry-run] [--token-env VAR] [--timeout-ms N]\n\nExecute cascading Flow Table waves against Flock (/api/v1/jobs), materialize Apache Iceberg tables, and persist lineage watermarks.",
             ),
             "control" => Some(
-                "Usage:\n  gooseflow flock control MODELS_PATH [--endpoint URL] [--base TABLE]... [--goosefile PATH] [--catalog-state STATE.json] [--warehouse CONFIG.json] [--once | --max-ticks N] [--poll-interval-ms N] [--stop-when-idle] [--force] [--dry-run] [--token-env VAR] [--timeout-ms N]\n\nRun lag-driven continuous Dynamic Table reconciliation loop against Flock (/api/v1/jobs).",
+                "Usage:\n  gooseflow flock control MODELS_PATH [--endpoint URL] [--base TABLE]... [--goosefile PATH] [--catalog-state STATE.json] [--warehouse CONFIG.json] [--once | --max-ticks N] [--poll-interval-ms N] [--stop-when-idle] [--force] [--dry-run] [--token-env VAR] [--timeout-ms N]\n\nRun freshness-driven continuous Flow Table reconciliation loop against Flock (/api/v1/jobs).",
             ),
             "status" => Some(
-                "Usage:\n  gooseflow flock status MODELS_PATH [--base TABLE]... [--catalog-state STATE.json] [--warehouse CONFIG.json]\n\nInspect current snapshot, lag, SLA status, blockers, and quality gate results.",
+                "Usage:\n  gooseflow flock status MODELS_PATH [--base TABLE]... [--catalog-state STATE.json] [--warehouse CONFIG.json]\n\nInspect current snapshot, freshness, SLA status, blockers, and quality gate results.",
             ),
             "pause" => Some(
-                "Usage:\n  gooseflow flock pause MODELS_PATH TABLE --catalog-state STATE.json [--base TABLE]... [--reason TEXT] [--dry-run]\n\nPause a Dynamic Table and fence downstream consumers.",
+                "Usage:\n  gooseflow flock pause MODELS_PATH TABLE --catalog-state STATE.json [--base TABLE]... [--reason TEXT] [--dry-run]\n\nPause a Flow Table and fence downstream consumers.",
             ),
             "resume" => Some(
-                "Usage:\n  gooseflow flock resume MODELS_PATH TABLE --catalog-state STATE.json [--base TABLE]... [--dry-run]\n\nResume a paused Dynamic Table.",
+                "Usage:\n  gooseflow flock resume MODELS_PATH TABLE --catalog-state STATE.json [--base TABLE]... [--dry-run]\n\nResume a paused Flow Table.",
             ),
             "recompute" => Some(
-                "Usage:\n  gooseflow flock recompute MODELS_PATH TABLE --catalog-state STATE.json [--base TABLE]... [--cascade] [--dry-run]\n\nSchedule a forced FULL recomputation for a Dynamic Table (and optionally downstream consumers with --cascade).",
+                "Usage:\n  gooseflow flock recompute MODELS_PATH TABLE --catalog-state STATE.json [--base TABLE]... [--cascade] [--dry-run]\n\nSchedule a forced FULL recomputation for a Flow Table (and optionally downstream consumers with --cascade).",
             ),
             _ => None,
         };
@@ -304,7 +304,7 @@ fn build_http_client(flags: &FlockFlags, endpoint: &str) -> FlockResult<HttpFloc
 /// catalog state, or non-model table references found in SQL models.
 fn resolve_base_tables(
     explicit: &[String],
-    models: &[DynamicTableModel],
+    models: &[FlowTableModel],
     catalog: &BTreeMap<String, TableCatalogState>,
 ) -> Vec<String> {
     let model_names: BTreeSet<&str> = models.iter().map(|m| m.name.as_str()).collect();
@@ -334,7 +334,7 @@ fn overlay_warehouse_state(
     state: &mut BTreeMap<String, TableCatalogState>,
     cfg_path: &Path,
     flags: &FlockFlags,
-    models: &[DynamicTableModel],
+    models: &[FlowTableModel],
 ) -> FlockResult<()> {
     let layout = load_warehouse_layout(cfg_path)?;
     let mut candidate_tables: BTreeSet<String> = flags.base_tables.iter().cloned().collect();
@@ -396,7 +396,7 @@ fn overlay_warehouse_state(
 /// file is preserved if absent from Iceberg snapshot summary properties.
 fn load_combined_catalog_state(
     flags: &FlockFlags,
-    models: &[DynamicTableModel],
+    models: &[FlowTableModel],
 ) -> FlockResult<BTreeMap<String, TableCatalogState>> {
     let mut state = BTreeMap::new();
 
@@ -434,7 +434,7 @@ fn lock_state(flags: &FlockFlags) -> FlockResult<Option<std::fs::File>> {
     Ok(Some(file))
 }
 
-fn status(flags: &FlockFlags, models: &[DynamicTableModel], now: i64) -> FlockResult<Value> {
+fn status(flags: &FlockFlags, models: &[FlowTableModel], now: i64) -> FlockResult<Value> {
     let state = load_combined_catalog_state(flags, models)?;
     let bases = resolve_base_tables(&flags.base_tables, models, &state);
     let refs: Vec<_> = bases.iter().map(String::as_str).collect();
@@ -478,7 +478,7 @@ fn intervene(
     op: &str,
     table: &str,
     flags: &FlockFlags,
-    models: &[DynamicTableModel],
+    models: &[FlowTableModel],
 ) -> FlockResult<Value> {
     let path = flags
         .catalog_state
@@ -491,7 +491,7 @@ fn intervene(
     let plan = build_cascade_plan(&refs, models, &state)?;
     ensure!(
         plan.policies.contains_key(table),
-        FlockError::new(format!("unknown dynamic table `{table}`"))
+        FlockError::new(format!("unknown flow table `{table}`"))
     );
     let mut changed = BTreeSet::from([table.to_owned()]);
     if flags.cascade {
@@ -531,7 +531,7 @@ pub fn run_flock_cli(subcmd: &str, extra: &[String]) -> FlockResult<Value> {
     let (table, flag_args) = if matches!(subcmd, "pause" | "resume" | "recompute") {
         let (table, rest) = flag_args
             .split_first()
-            .ok_or_raise(|| FlockError::new("missing dynamic table name"))?;
+            .ok_or_raise(|| FlockError::new("missing flow table name"))?;
         (Some(table), rest)
     } else {
         (None, flag_args)
@@ -879,12 +879,12 @@ mod tests {
         std::fs::create_dir_all(&models_dir).unwrap();
         std::fs::write(
             models_dir.join("01_clean.sql"),
-            "CREATE DYNAMIC TABLE clean_orders TARGET_LAG = DOWNSTREAM AS SELECT id, uid, amt FROM orders WHERE amt > 0;",
+            "CREATE FLOW TABLE clean_orders FRESHNESS = DOWNSTREAM AS SELECT id, uid, amt FROM orders WHERE amt > 0;",
         )
         .unwrap();
         std::fs::write(
             models_dir.join("02_summary.sql"),
-            "CREATE DYNAMIC TABLE user_totals TARGET_LAG = '30 seconds' AS SELECT uid, SUM(amt) AS total FROM clean_orders GROUP BY uid;",
+            "CREATE FLOW TABLE user_totals FRESHNESS = '30 seconds' AS SELECT uid, SUM(amt) AS total FROM clean_orders GROUP BY uid;",
         )
         .unwrap();
         let goosefile = dir.path().join("Goosefile");
@@ -1058,7 +1058,7 @@ mod tests {
         let model_path = dir.path().join("orders_dt.sql");
         std::fs::write(
             &model_path,
-            "CREATE DYNAMIC TABLE orders_dt TARGET_LAG = '1 minute' AS SELECT id, amt FROM orders WHERE amt > 0;",
+            "CREATE FLOW TABLE orders_dt FRESHNESS = '1 minute' AS SELECT id, amt FROM orders WHERE amt > 0;",
         )
         .unwrap();
 
@@ -1100,7 +1100,7 @@ mod tests {
         let model_path = dir.path().join("orders_dt.sql");
         std::fs::write(
             &model_path,
-            "CREATE DYNAMIC TABLE orders_dt TARGET_LAG = '1 minute' AS SELECT id, amt FROM orders WHERE amt > 0;",
+            "CREATE FLOW TABLE orders_dt FRESHNESS = '1 minute' AS SELECT id, amt FROM orders WHERE amt > 0;",
         )
         .unwrap();
         let state_path = dir.path().join("catalog_state.json");
@@ -1193,7 +1193,7 @@ mod tests {
         let model_path = dir.path().join("orders_dt.sql");
         std::fs::write(
             &model_path,
-            "CREATE DYNAMIC TABLE orders_dt TARGET_LAG = '60 seconds' AS SELECT id, amt FROM orders WHERE amt > 0;",
+            "CREATE FLOW TABLE orders_dt FRESHNESS = '60 seconds' AS SELECT id, amt FROM orders WHERE amt > 0;",
         )
         .unwrap();
         let state_path = dir.path().join("state.json");
@@ -1269,10 +1269,10 @@ mod tests {
         let sql = dir.path().join("tables.sql");
         std::fs::write(
             &sql,
-            "CREATE DYNAMIC TABLE a AS SELECT id FROM src;
-        CREATE DYNAMIC TABLE b AS SELECT id FROM a;
-        CREATE DYNAMIC TABLE c TARGET_LAG = '10 seconds' AS SELECT id FROM b;
-        CREATE DYNAMIC TABLE other TARGET_LAG = '10 seconds' AS SELECT id FROM src;",
+            "CREATE FLOW TABLE a AS SELECT id FROM src;
+        CREATE FLOW TABLE b AS SELECT id FROM a;
+        CREATE FLOW TABLE c FRESHNESS = '10 seconds' AS SELECT id FROM b;
+        CREATE FLOW TABLE other FRESHNESS = '10 seconds' AS SELECT id FROM src;",
         )
         .unwrap();
         std::fs::write(&path,r#"{"src":{"current_snapshot_id":1},"a":{"current_snapshot_id":2,"last_refresh_ms":1}}"#).unwrap();
@@ -1312,8 +1312,8 @@ mod tests {
         let sql = dir.path().join("tables.sql");
         std::fs::write(
             &sql,
-            "CREATE DYNAMIC TABLE a CHECK (valid: id > 0) AS SELECT id FROM src;
-          CREATE DYNAMIC TABLE b TARGET_LAG = '10 seconds' AS SELECT id FROM a;",
+            "CREATE FLOW TABLE a CHECK (valid: id > 0) AS SELECT id FROM src;
+          CREATE FLOW TABLE b FRESHNESS = '10 seconds' AS SELECT id FROM a;",
         )
         .unwrap();
         std::fs::write(&path, r#"{"src":{"current_snapshot_id":1}}"#).unwrap();
@@ -1380,7 +1380,7 @@ mod tests {
         let model_path = dir.path().join("m.sql");
         std::fs::write(
             &model_path,
-            "CREATE DYNAMIC TABLE dt TARGET_LAG = '30 seconds' AS SELECT id FROM orders;",
+            "CREATE FLOW TABLE dt FRESHNESS = '30 seconds' AS SELECT id FROM orders;",
         )
         .unwrap();
 
@@ -1405,10 +1405,10 @@ mod tests {
 
         // 3. Invalid SQL models are rejected during validate
         for bad_sql in [
-            "CREATE DYNAMIC TABLE dt TARGET_LAG='1 second' AS BADSQL * FROM orders;",
-            "CREATE DYNAMIC TABLE dt TARGET_LAG='1 second' AS SELECT FROM orders;",
-            "CREATE DYNAMIC TABLE dt TARGET_LAG='1 second' AS SELECT id FROM orders WHERE (;",
-            "CREATE DYNAMIC TABLE dt TARGET_LAG='1 second' AS DELETE FROM orders;",
+            "CREATE FLOW TABLE dt FRESHNESS='1 second' AS BADSQL * FROM orders;",
+            "CREATE FLOW TABLE dt FRESHNESS='1 second' AS SELECT FROM orders;",
+            "CREATE FLOW TABLE dt FRESHNESS='1 second' AS SELECT id FROM orders WHERE (;",
+            "CREATE FLOW TABLE dt FRESHNESS='1 second' AS DELETE FROM orders;",
         ] {
             let p = dir.path().join("bad.sql");
             std::fs::write(&p, bad_sql).unwrap();

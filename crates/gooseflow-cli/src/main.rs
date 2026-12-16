@@ -1,10 +1,10 @@
 // Copyright 2026 GooseFlow Developers
 //
-// Licensed under the Apache License, Version 2.0 (the "License");
+// Licensed under the Elastic License 2.0 (the "License");
 // you may not use this file except in compliance with the License.
 // You may obtain a copy of the License at
 //
-//     http://www.apache.org/licenses/LICENSE-2.0
+//     https://www.elastic.co/licensing/elastic-license
 //
 // Unless required by applicable law or agreed to in writing, software
 // distributed under the License is distributed on an "AS IS" BASIS,
@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! JSON CLI for GooseFlow Flock Dynamic Table cascades and offline capacity simulation.
+//! JSON CLI for GooseFlow Flock Flow Table cascades and offline capacity simulation.
 mod flock_cmd;
 
 use gooseflow_flock::FlockError;
@@ -32,13 +32,13 @@ const HELP: &str = "Usage:
   gooseflow --version
 
 Subcommands:
-  flock     Validate, plan, execute, or continuously reconcile SQL Dynamic Table cascades over Flock (`goose serve`)
-  simulate  Run offline discrete-event capacity and lag simulation from a JSON scenario file";
+  flock     Validate, plan, execute, or continuously reconcile SQL Flow Table cascades over Flock (`goose serve`)
+  simulate  Run offline discrete-event capacity and freshness simulation from a JSON scenario file";
 
 const SIMULATE_HELP: &str = "Usage:
   gooseflow simulate SCENARIO.json
 
-Run offline discrete-event capacity and lag simulation from a JSON scenario file.";
+Run offline discrete-event capacity and freshness simulation from a JSON scenario file.";
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -139,6 +139,34 @@ mod tests {
             .or_raise(|| FlockError::new("writing scenario"))?;
         let out = run_cli("simulate", path.to_str().unwrap(), &[])?;
         assert!(out.is_object());
+        Ok(())
+    }
+
+    #[test]
+    fn cli_examples_are_valid_and_runnable() -> Result<()> {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .unwrap()
+            .parent()
+            .unwrap();
+        let models = root.join("examples/models.sql");
+        let goosefile = root.join("examples/Goosefile");
+        let scenario = root.join("examples/scenario.json");
+
+        let val = run_cli(
+            "flock",
+            "validate",
+            &[
+                models.to_string_lossy().into_owned(),
+                "--goosefile".to_owned(),
+                goosefile.to_string_lossy().into_owned(),
+            ],
+        )?;
+        assert_eq!(val["valid"].as_bool(), Some(true));
+        assert_eq!(val["models"].as_u64(), Some(3));
+
+        let sim = run_cli("simulate", &scenario.to_string_lossy(), &[])?;
+        assert!(sim.is_object());
         Ok(())
     }
 }

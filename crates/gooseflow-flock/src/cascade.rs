@@ -1,10 +1,10 @@
 // Copyright 2026 GooseFlow Developers
 //
-// Licensed under the Apache License, Version 2.0 (the "License");
+// Licensed under the Elastic License 2.0 (the "License");
 // you may not use this file except in compliance with the License.
 // You may obtain a copy of the License at
 //
-//     http://www.apache.org/licenses/LICENSE-2.0
+//     https://www.elastic.co/licensing/elastic-license
 //
 // Unless required by applicable law or agreed to in writing, software
 // distributed under the License is distributed on an "AS IS" BASIS,
@@ -12,9 +12,9 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Cascading Dynamic Table-on-Dynamic Table (DT-on-DT) planning, diamond
+//! Cascading Flow Table-on-Flow Table planning, diamond
 //! `CONSISTENT_ROOT_CUT` wave coordination, upstream `FULL`-fallback isolation,
-//! AST-driven bilinear Z-set `_weight` SQL rewriting, and real Apache Iceberg
+//! AST-driven bilinear Z-set `__gf_zset_weight` SQL rewriting, and real Apache Iceberg
 //! publication over Flock (`goose serve`).
 
 use std::collections::BTreeMap;
@@ -48,12 +48,12 @@ use crate::sql_ast::parse_select_query;
 use crate::sql_ast::quote_sql_ident;
 use crate::sql_ast::quote_sql_relation;
 use crate::sql_ast::rewrite_query_spans;
-use crate::sql_model::DynamicTableModel;
 use crate::sql_model::FailurePolicy;
+use crate::sql_model::FlowTableModel;
+use crate::sql_model::FreshnessSpec;
 use crate::sql_model::PriorityTier;
 use crate::sql_model::QualityCheck;
 use crate::sql_model::QueryKind;
-use crate::sql_model::TargetLagSpec;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -98,7 +98,7 @@ pub struct SnapshotSummaryEntry {
     pub estimated_change_pct: u8,
 }
 
-/// Snapshot state of one table (base Iceberg table or Dynamic Table) read from
+/// Snapshot state of one table (base Iceberg table or Flow Table) read from
 /// catalog metadata before planning a cascading refresh wave.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -388,7 +388,7 @@ pub(crate) fn classify_unconsumed_interval(
     }
 }
 
-/// Build a validated cascading refresh plan across a DT-on-DT DAG.
+/// Build a validated cascading refresh plan across a Flow Table DAG.
 ///
 /// Guarantees:
 /// 1. Cycle-free deterministic topological order (Kahn + lexicographic tie-break).
@@ -422,7 +422,7 @@ fn watermark_get_ci(watermarks: &BTreeMap<String, i64>, table: &str) -> Option<i
 
 pub fn build_cascade_plan(
     base_tables: &[&str],
-    models: &[DynamicTableModel],
+    models: &[FlowTableModel],
     catalog: &BTreeMap<String, TableCatalogState>,
 ) -> Result<CascadePlan> {
     let mut base_by_lower: BTreeMap<String, String> = BTreeMap::new();
@@ -433,25 +433,25 @@ pub fn build_cascade_plan(
             .or_insert_with(|| base.to_owned());
         base_set.insert(base.to_owned());
     }
-    let mut by_name: BTreeMap<String, &DynamicTableModel> = BTreeMap::new();
+    let mut by_name: BTreeMap<String, &FlowTableModel> = BTreeMap::new();
     let mut model_by_lower: BTreeMap<String, String> = BTreeMap::new();
     for m in models {
         let lower = m.name.to_ascii_lowercase();
         ensure!(
             !base_by_lower.contains_key(&lower),
             FlockError::new(format!(
-                "dynamic table `{}` collides with base table name",
+                "flow table `{}` collides with base table name",
                 m.name
             ))
         );
         ensure!(
             model_by_lower.insert(lower, m.name.clone()).is_none(),
-            FlockError::new(format!("duplicate dynamic table `{}`", m.name))
+            FlockError::new(format!("duplicate flow table `{}`", m.name))
         );
         ensure!(
             m.refresh_mode != RefreshMode::Incremental || m.capability.incremental_supported,
             FlockError::new(format!(
-                "dynamic table `{}` specifies REFRESH_MODE = INCREMENTAL, but query cannot run incrementally: {}",
+                "flow table `{}` specifies REFRESH_MODE = INCREMENTAL, but query cannot run incrementally: {}",
                 m.name,
                 m.capability
                     .fallback_reason
@@ -471,7 +471,7 @@ pub fn build_cascade_plan(
             return Ok((canon_base.clone(), true));
         }
         bail!(FlockError::new(format!(
-            "dynamic table `{owner}` references unknown source `{raw}`"
+            "flow table `{owner}` references unknown source `{raw}`"
         )));
     };
 
@@ -517,7 +517,7 @@ pub fn build_cascade_plan(
     }
     ensure!(
         topo.len() == models.len(),
-        FlockError::new("cycle detected in cascading dynamic table DAG")
+        FlockError::new("cycle detected in cascading flow table DAG")
     );
 
     // 2. Compute transitive base roots & diamond shared-root detection (forward pass).
@@ -565,15 +565,15 @@ pub fn build_cascade_plan(
             .filter_map(|c| eff_prio.get(c).copied())
             .min();
 
-        let (lag, inherited) = match m.target_lag {
-            TargetLagSpec::Duration(d) => match child_min_lag {
+        let (lag, inherited) = match m.freshness {
+            FreshnessSpec::Duration(d) => match child_min_lag {
                 Some(cd) if cd < d => (cd, true),
                 _ => (d, false),
             },
-            TargetLagSpec::Downstream => match child_min_lag {
+            FreshnessSpec::Downstream => match child_min_lag {
                 Some(cd) => (cd, true),
                 None => bail!(FlockError::new(format!(
-                    "leaf dynamic table `{name}` specifies TARGET_LAG = DOWNSTREAM without any downstream consumer"
+                    "leaf flow table `{name}` specifies FRESHNESS = DOWNSTREAM without any downstream consumer"
                 ))),
             },
         };
@@ -632,7 +632,7 @@ pub fn build_cascade_plan(
         ensure!(
             !(m.refresh_mode == RefreshMode::Incremental && has_float_schema),
             FlockError::new(format!(
-                "dynamic table `{}` specifies REFRESH_MODE = INCREMENTAL, but floating-point columns require FULL refresh for bit-exact signed-zero/NaN parity",
+                "flow table `{}` specifies REFRESH_MODE = INCREMENTAL, but floating-point columns require FULL refresh for bit-exact signed-zero/NaN parity",
                 m.name
             ))
         );
@@ -843,7 +843,7 @@ pub fn build_cascade_plan(
     reason = "Mode selection requires explicit lineage, compaction, and schema flags"
 )]
 fn choose_cascade_mode(
-    m: &DynamicTableModel,
+    m: &FlowTableModel,
     has_existing_target: bool,
     any_changed: bool,
     query_changed: bool,
@@ -933,11 +933,11 @@ fn choose_cascade_mode(
     }
 }
 
-/// Rewrite a Dynamic Table's SQL into executable GooseDB / Flock SQL pinned to
+/// Rewrite a Flow Table's SQL into executable GooseDB / Flock SQL pinned to
 /// exact upstream snapshot IDs (`VERSION AS OF <snap_id>`) and signed
 /// two-snapshot diff CTEs (`__gf_zset_weight ∈ {+1, -1}`) for incremental execution.
 pub fn rewrite_refresh_sql(
-    model: &DynamicTableModel,
+    model: &FlowTableModel,
     mode: CascadeMode,
     pinned_sources: &[SnapshotRef],
     pending_upstream: &[String],

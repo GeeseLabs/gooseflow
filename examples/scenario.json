@@ -1,0 +1,78 @@
+{
+  "config": {
+    "horizon_ms": 60000,
+    "seed": 42,
+    "workers": 2,
+    "memory_credit_bytes": 1073741824,
+    "poll_ms": 1000,
+    "max_observation_age_ms": 10000,
+    "shed_at": null
+  },
+  "scenario": {
+    "sources": [
+      {
+        "name": "orders",
+        "first_ms": 1000,
+        "interval_ms": 5000,
+        "snapshots": 10,
+        "jitter_ms": 250,
+        "outages": []
+      }
+    ],
+    "tables": [
+      {
+        "name": "clean_orders",
+        "sources": ["orders"],
+        "target_lag": { "secs": 15, "nanos": 0 },
+        "refresh_mode": "Auto",
+        "query_plan": {
+          "Filter": { "Scan": "orders" }
+        }
+      },
+      {
+        "name": "customer_totals",
+        "sources": ["clean_orders"],
+        "target_lag": { "secs": 30, "nanos": 0 },
+        "refresh_mode": "Auto",
+        "query_plan": {
+          "LinearAggregate": { "Scan": "clean_orders" }
+        }
+      }
+    ],
+    "costs": {
+      "clean_orders": {
+        "full": {
+          "fixed_ms": 80,
+          "per_snapshot_ms": 15,
+          "fixed_bytes": 16777216,
+          "per_snapshot_bytes": 4194304
+        },
+        "incremental": {
+          "fixed_ms": 20,
+          "per_snapshot_ms": 5,
+          "fixed_bytes": 4194304,
+          "per_snapshot_bytes": 1048576
+        },
+        "compaction": null,
+        "optional": false
+      },
+      "customer_totals": {
+        "full": {
+          "fixed_ms": 100,
+          "per_snapshot_ms": 20,
+          "fixed_bytes": 33554432,
+          "per_snapshot_bytes": 4194304
+        },
+        "incremental": {
+          "fixed_ms": 25,
+          "per_snapshot_ms": 8,
+          "fixed_bytes": 8388608,
+          "per_snapshot_bytes": 1048576
+        },
+        "compaction": null,
+        "optional": false
+      }
+    },
+    "scale": {}
+  }
+}

@@ -11,7 +11,7 @@
 
 ## 1. Architectural Boundary: Engine Observes & Executes, Control Plane Decides
 
-GooseFlow Phase 1 ([RFC-0001](rfc-0001-gooseflow-architecture.md)) executes single-shot Iceberg Dynamic Table refreshes (`NOOP` / `INCREMENTAL` / `FULL` / `AUTO`) with bit-exact Iceberg v2/v3 parity.
+GooseFlow Phase 1 ([RFC-0001](rfc-0001-gooseflow-architecture.md)) executes single-shot Iceberg Flow Table refreshes (`NOOP` / `INCREMENTAL` / `FULL` / `AUTO`) with bit-exact Iceberg v2/v3 parity.
 
 Rather than embedding a speculative, hardcoded closed-loop scheduler or autoscaler inside the engine, Phase 2 establishes a clean **Data-Plane / Control-Plane separation**:
 
@@ -60,7 +60,7 @@ This boundary keeps the engine small, deterministic, and easy to verify while gi
 
 ## 3. Read-Only Observability Snapshot (`gooseflow inspect --metrics`)
 
-`gooseflow inspect --metrics [--json]` (and the underlying Rust API `inspect_metrics(...)`) produces a structured, side-effect-free `TableMetricsSnapshot` for one or more Dynamic Tables.
+`gooseflow inspect --metrics [--json]` (and the underlying Rust API `inspect_metrics(...)`) produces a structured, side-effect-free `TableMetricsSnapshot` for one or more Flow Tables.
 
 ### 3.1 Per-Source Frontier Vector & Ordered Unresolved Visibility History
 
@@ -72,7 +72,7 @@ For each direct parent source $j \in \text{parents}(i)$, `SourceFrontierSnapshot
 - `observed_watermark`: `Uninitialized | Empty | Snapshot(i64)`
 - `lineage_kind`: RFC-0001 lineage classification (`Unchanged | SafeCompaction | Append | MoR | FullOverwrite | Reset | SchemaChanged | UnsafeLineage`)
 - `unresolved_visibility`: bounded ordered list of `(snapshot_id, first_observed_utc_ms, first_observed_mono_ms, root_anchors)` for snapshots observed after `committed_watermark` — so when a partial cut consumes the oldest of multiple pending snapshots, the next oldest pending timestamp is accurately preserved.
-- `root_provenance`: `Exact(BTreeMap<String, RootAnchor>)`, `Mixed(BTreeMap<String, Vec<i64>>)`, or `Unknown { reason }` — resolved recursively from canonical `gooseflow.query` (restoring exact non-finite `DOUBLE` bit patterns) and `gooseflow.schema.<source>` checkpoints (including root table UUIDs and persisted/marker-verified historical Dynamic Table classifications) so removed, unbound, or expired intermediate Dynamic Tables and reused snapshot IDs across distinct table incarnations are never misclassified as an `Exact` consistent root cut.
+- `root_provenance`: `Exact(BTreeMap<String, RootAnchor>)`, `Mixed(BTreeMap<String, Vec<i64>>)`, or `Unknown { reason }` — resolved recursively from canonical `gooseflow.query` (restoring exact non-finite `DOUBLE` bit patterns) and `gooseflow.schema.<source>` checkpoints (including root table UUIDs and persisted/marker-verified historical Flow Table classifications) so removed, unbound, or expired intermediate Flow Tables and reused snapshot IDs across distinct table incarnations are never misclassified as an `Exact` consistent root cut.
 - `last_verified_utc_ms` and `observation_age_ms` (selected by fenced log order, using monotonic elapsed time within a boot and conservative `Unknown` handling across clock rollbacks).
 
 ### 3.2 Operational Processing Freshness & Unknown Semantics
@@ -132,8 +132,8 @@ Those control-plane policies can be built cleanly on top of the Phase 2a telemet
 
 ## Flock operator state
 
-`flock status MODELS_PATH --catalog-state FILE` reports dynamic tables by name under `tables`. Current lag is the nonnegative time since the last successful refresh, in milliseconds. It is null before the first publication. SLA breach requires a known lag greater than the effective target, including downstream inheritance. Blockers are `paused`, `upstream_paused`, `missing_source` or `quality_blocked`. A new attempt may clear a prior quality failure.
+`flock status MODELS_PATH --catalog-state FILE` reports flow tables by name under `tables`. Current lag is the nonnegative time since the last successful refresh, in milliseconds. It is null before the first publication. SLA breach requires a known lag greater than the effective freshness target, including downstream inheritance. Blockers are `paused`, `upstream_paused`, `missing_source` or `quality_blocked`. A new attempt may clear a prior quality failure.
 
 Catalog entries default to `paused=false`, `pause_reason=null`, `force_full_recompute=false` and `last_run=null`. The latest attempt records `started_ms`, `wall_ms` through the end of auditing, `mode`, `degraded_reason`, `quality_gate` and `error`. A failed attempt may have diagnostics without a published snapshot.
 
-Operator commands accept a model path followed by one dynamic table name and a shared `--catalog-state FILE`. Pause accepts `--reason TEXT`. Resume clears only that table's pause. Recompute with `--cascade` marks the transitive downstream closure. Requests bypass cooldown and unchanged watermarks but respect pauses and missing inputs. Only successful publication clears a request. Writers lock a sibling `.lock` file through each tick and release it before sleeping. Interventions between ticks are reloaded before the next plan. Warehouse metadata updates preserve operator state.
+Operator commands accept a model path followed by one flow table name and a shared `--catalog-state FILE`. Pause accepts `--reason TEXT`. Resume clears only that table's pause. Recompute with `--cascade` marks the transitive downstream closure. Requests bypass cooldown and unchanged watermarks but respect pauses and missing inputs. Only successful publication clears a request. Writers lock a sibling `.lock` file through each tick and release it before sleeping. Interventions between ticks are reloaded before the next plan. Warehouse metadata updates preserve operator state.

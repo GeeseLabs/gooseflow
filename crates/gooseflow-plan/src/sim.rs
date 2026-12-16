@@ -1,10 +1,10 @@
 // Copyright 2026 GooseFlow Developers
 //
-// Licensed under the Apache License, Version 2.0 (the "License");
+// Licensed under the Elastic License 2.0 (the "License");
 // you may not use this file except in compliance with the License.
 // You may obtain a copy of the License at
 //
-//     http://www.apache.org/licenses/LICENSE-2.0
+//     https://www.elastic.co/licensing/elastic-license
 //
 // Unless required by applicable law or agreed to in writing, software
 // distributed under the License is distributed on an "AS IS" BASIS,
@@ -169,7 +169,7 @@ pub struct TableReport {
     /// Counts each consumed snapshot once, even in batches and diamonds.
     pub p95_visibility_ms: Option<u64>,
     pub unknown_ms: u64,
-    /// Completed refreshes where the oldest consumed change exceeded TARGET_LAG.
+    /// Completed refreshes where the oldest consumed change exceeded FRESHNESS.
     pub missed_targets: usize,
     pub refreshes: usize,
     pub compactions: usize,

@@ -1,10 +1,10 @@
 # Copyright 2026 GooseFlow Developers
 #
-# Licensed under the Apache License, Version 2.0 (the "License");
+# Licensed under the Elastic License 2.0 (the "License");
 # you may not use this file except in compliance with the License.
 # You may obtain a copy of the License at
 #
-#     http://www.apache.org/licenses/LICENSE-2.0
+#     https://www.elastic.co/licensing/elastic-license
 #
 # Unless required by applicable law or agreed to in writing, software
 # distributed under the License is distributed on an "AS IS" BASIS,
@@ -13,10 +13,11 @@
 # limitations under the License.
 
 [package]
-description = "GooseFlow Flock Client for Dynamic Table SQL planning, Z-set delta rewrites, and job orchestration"
+description = "GooseFlow Flock Client for Flow Table SQL planning, Z-set delta rewrites, and job orchestration"
 edition.workspace = true
-license.workspace = true
+license-file.workspace = true
 name = "gooseflow-flock"
+publish.workspace = true
 readme.workspace = true
 repository.workspace = true
 rust-version.workspace = true

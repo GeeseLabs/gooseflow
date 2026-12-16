@@ -1,10 +1,10 @@
 // Copyright 2026 GooseFlow Developers
 //
-// Licensed under the Apache License, Version 2.0 (the "License");
+// Licensed under the Elastic License 2.0 (the "License");
 // you may not use this file except in compliance with the License.
 // You may obtain a copy of the License at
 //
-//     http://www.apache.org/licenses/LICENSE-2.0
+//     https://www.elastic.co/licensing/elastic-license
 //
 // Unless required by applicable law or agreed to in writing, software
 // distributed under the License is distributed on an "AS IS" BASIS,
@@ -13,7 +13,7 @@
 // limitations under the License.
 
 //! Recursive-descent SQL lexer, `SELECT` AST parser, IVM operator classifier,
-//! and span-accurate SQL rewriter for GooseFlow Dynamic Table models.
+//! and span-accurate SQL rewriter for GooseFlow Flow Table models.
 
 use std::collections::BTreeMap;
 
@@ -2325,7 +2325,7 @@ pub fn parse_select_query(sql: &str) -> Result<Query> {
     ensure!(
         first_ok,
         FlockError::new(format!(
-            "dynamic table query must be a SELECT statement, found `{}`",
+            "flow table query must be a SELECT statement, found `{}`",
             parser.peek_display()
         ))
     );

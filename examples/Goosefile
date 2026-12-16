@@ -1,0 +1,2 @@
+[defaults]
+stage_execution_mode = "interactive"

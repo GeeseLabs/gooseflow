@@ -1,4 +1,4 @@
-# RFC-0001: GooseFlow — Incremental Dynamic Tables over Apache Iceberg
+# RFC-0001: GooseFlow — Incremental Flow Tables over Apache Iceberg
 
 - **Status**: Draft v1
 - **Date**: 2026-12-15
@@ -8,11 +8,11 @@
 
 ## 1. Motivation & Product Contract
 
-Modern open lakehouses can already ingest transactional changes into Apache Iceberg in near real time (e.g., PostgreSQL logical replication via Postberg) and run fast analytical queries over Iceberg snapshots (e.g., GooseDB). What is missing is a clean, open-storage **declarative incremental materialization layer** with Snowflake Dynamic Table ergonomics:
+Modern open lakehouses can already ingest transactional changes into Apache Iceberg in near real time (e.g., PostgreSQL logical replication via Postberg) and run fast analytical queries over Iceberg snapshots (e.g., GooseDB). What is missing is a clean, open-storage **declarative incremental materialization layer** with Flow Table ergonomics:
 
 ```sql
-CREATE DYNAMIC TABLE dt_order_revenue
-  TARGET_LAG = '30 seconds'
+CREATE FLOW TABLE order_revenue
+  FRESHNESS = '30s'
   REFRESH_MODE = AUTO            -- AUTO | INCREMENTAL | FULL
   INITIALIZE = ON_CREATE
 AS
@@ -30,9 +30,9 @@ GROUP BY o.order_id, o.cust_id;
 
 ### Core Invariants
 
-1. **Pure Apache Iceberg v2/v3 Targets**: Target Dynamic Tables are standard Iceberg tables (Parquet data files with explicit Iceberg `field_id` metadata + v2 Position Delete files or v3 Puffin Deletion Vectors). Downstream readers need zero custom plugins.
-2. **Atomic Snapshot Watermarks**: Every target Iceberg snapshot atomically embeds the consumed upstream watermark vector (snapshot ID or `empty` per source) and refresh mode (`gooseflow.mode=INCREMENTAL|FULL|NOOP`) inside the Iceberg snapshot summary committed via catalog CAS. Local state is a disposable acceleration cache; Iceberg metadata is always the single source of truth.
-3. **DT-on-DT Cascading DAGs**: A Dynamic Table may reference one or more upstream Dynamic Tables. The scheduler refreshes the DAG in topological order using the exact same Iceberg snapshot-lineage protocol.
+1. **Pure Apache Iceberg v2/v3 Targets**: Target Flow Tables are standard Iceberg tables (Parquet data files with explicit Iceberg `field_id` metadata + v2 Position Delete files or v3 Puffin Deletion Vectors). Downstream readers need zero custom plugins.
+2. **Atomic Snapshot Watermarks**: Every target Iceberg snapshot atomically embeds the consumed upstream watermark vector (`gooseflow.upstream_watermarks`), aligned root cut (`gooseflow.root_cut`), query fingerprint (`gooseflow.query_hash`), and refresh mode (`gooseflow.refresh_mode`) inside the Iceberg snapshot summary committed via non-overwriting catalog CAS. Local state is a disposable acceleration cache; Iceberg metadata is always the single source of truth.
+3. **Cascading Flow Table DAGs**: A Flow Table may reference one or more upstream Flow Tables. The scheduler refreshes the DAG in topological order using the exact same Iceberg snapshot-lineage protocol.
 4. **Compaction preserves logical rows** but can change physical row locations. A compaction-only refresh can advance watermarks without recomputation only for an invariant query with valid metadata.
 
 ---
@@ -40,7 +40,7 @@ GROUP BY o.order_id, o.cust_id;
 ## 2. Three-Layer Decoupled Architecture
 
 ```text
-Source Iceberg Tables (CDC / Batch / Upstream DTs)
+Source Iceberg Tables (CDC / Batch / Upstream Flow Tables)
    │
    ▼
 [1. Iceberg Changelog Extractor]  ── snapshot lineage (from_snap, to_snap] ──▶ Z-Set ΔS
@@ -161,7 +161,7 @@ The planner evaluates the following `AUTO` rules in order.
 
 #### Phase 1a scheduling and decision precedence
 
-The DAG resolves named dependencies against declared base tables and Dynamic Tables. Kahn's algorithm chooses the lexicographically first ready Dynamic Table at each step. A cycle diagnostic follows direct dependencies back to the first repeated table.
+The DAG resolves named dependencies against declared base tables and Flow Tables. Kahn's algorithm chooses the lexicographically first ready Flow Table at each step. A cycle diagnostic follows direct dependencies back to the first repeated table.
 
 The planner validates every source before making a decision. Contradictory data history at equal watermarks returns `PlanError::InvalidLineage` even if metadata also changed. A missing history for an initialized source advancing to a concrete snapshot returns `PlanError::MissingOperations`.
 
@@ -177,7 +177,7 @@ Deserialization, DAG construction and planning validate every ratio limit in `0.
 
 ### 2.4 Phase 1b local execution contract
 
-The local catalog resolves existing directory prefixes, including symlinks, and normalizes remaining path components before checking for duplicate target locations. For locations that differ only by ASCII case, write-capable initialization probes the nearest existing shared directory with a temporary file (when both directories do not already exist on disk) and rejects aliases before creating either target; read-only inspection and verification (`Config::local_read_only` / `Engine::new_read_only`) compare existing directory identities without creating temporary probe files and propagate `read_only = true` to every `Table` handle returned by `Engine::table`. Historical views (`Table::at_snapshot` and `Table::at_committed_cut`) are strictly read-only handles that forbid publication and restore committed schema identities (including historical `Empty` cuts); writable commits verify that the pinned write base matches `current-snapshot-id` (and `refs.main`) before staging objects and preserve existing `refs.main` retention properties (`min-snapshots-to-keep`, `max-snapshot-age-ms`, and other references). Staged physical compactions (`StagedCompaction`) are opaque handles bound to the originating table UUID, metadata version, snapshot ID, schema, and v3 row-ID allocation cursor, rejecting stale or cross-table commits before staging any objects. It pins a table by reading `metadata/version-hint.text` once, syncing its directory and loading the corresponding `vN.metadata.json`. A writer stages uniquely named Parquet, Puffin and Avro objects, takes a per-table filesystem lock, and compares the expected version. Only a successful comparison can publish the metadata and atomically rename the hint. The local writer syncs each new directory entry in its parent, syncs staged file contents before rename and syncs the containing directory after each rename. A failed hint directory sync returns `DurabilityUncertain` and discards staged operator state even if the new version is visible. Every reload repeats the directory sync before accepting that version, including after a process restart or on a no-op retry. A failed attempt may leave unreferenced objects. Readers must follow the hint. Each Dynamic Table has its own commit boundary. A failed child resumes from its own watermarks after its parents have committed.
+The local catalog resolves existing directory prefixes, including symlinks, and normalizes remaining path components before checking for duplicate target locations. For locations that differ only by ASCII case, write-capable initialization probes the nearest existing shared directory with a temporary file (when both directories do not already exist on disk) and rejects aliases before creating either target; read-only inspection and verification (`Config::local_read_only` / `Engine::new_read_only`) compare existing directory identities without creating temporary probe files and propagate `read_only = true` to every `Table` handle returned by `Engine::table`. Historical views (`Table::at_snapshot` and `Table::at_committed_cut`) are strictly read-only handles that forbid publication and restore committed schema identities (including historical `Empty` cuts); writable commits verify that the pinned write base matches `current-snapshot-id` (and `refs.main`) before staging objects and preserve existing `refs.main` retention properties (`min-snapshots-to-keep`, `max-snapshot-age-ms`, and other references). Staged physical compactions (`StagedCompaction`) are opaque handles bound to the originating table UUID, metadata version, snapshot ID, schema, and v3 row-ID allocation cursor, rejecting stale or cross-table commits before staging any objects. It pins a table by reading `metadata/version-hint.text` once, syncing its directory and loading the corresponding `vN.metadata.json`. A writer stages uniquely named Parquet, Puffin and Avro objects, takes a per-table filesystem lock, and compares the expected version. Only a successful comparison can publish the metadata and atomically rename the hint. The local writer syncs each new directory entry in its parent, syncs staged file contents before rename and syncs the containing directory after each rename. A failed hint directory sync returns `DurabilityUncertain` and discards staged operator state even if the new version is visible. Every reload repeats the directory sync before accepting that version, including after a process restart or on a no-op retry. A failed attempt may leave unreferenced objects. Readers must follow the hint. Each Flow Table has its own commit boundary. A failed child resumes from its own watermarks after its parents have committed.
 
 An unchanged refresh creates no snapshot. A safe compaction advances the watermark with a `replace` snapshot and `gooseflow.mode=NOOP`. An incremental update whose output cancels can also use `replace`, with `gooseflow.mode=INCREMENTAL`. A full refresh rewrites the complete target. The snapshot summary includes the following string values.
 
@@ -219,7 +219,7 @@ Window, TopK, Min, Max and Locations use full execution on logical changes. Gene
 
 Before opening this repository, a zero-mock Iceberg v2 PoC (real Avro manifests + Parquet `FIELD_IDS` + Position Deletes, natively cross-verified by both **DuckDB 2.0.1** and **GooseDB** `iceberg_scan()`) validated:
 
-- **Lifecycle Correctness**: 6 sequential snapshots (`500K initial load` → `1% append` → `MoR update + full group deletion` → `upstream replace compaction (0.0 ms NOOP)` → `35% churn AUTO->FULL` → `upstream overwrite`) across 3 Dynamic Tables (including DT-on-DT chaining and window-function `AUTO->FULL` fallback) achieved **100% bit-exact parity** against full recomputation on both DuckDB and GooseDB.
+- **Lifecycle Correctness**: 6 sequential snapshots (`500K initial load` → `1% append` → `MoR update + full group deletion` → `upstream replace compaction (0.0 ms NOOP)` → `35% churn AUTO->FULL` → `upstream overwrite`) across 3 Flow Tables (including cascading Flow Table chaining and window-function `AUTO->FULL` fallback) achieved **100% bit-exact parity** against full recomputation on both DuckDB and GooseDB.
 - **10M-Row Multi-File Scaling (20 Parquet files, local NVMe)**:
   - Append-only (`0.05%`–`15%` churn): **`6.12×` – `43.78×`** faster than cold full scan (`4.9–36.2 ms` vs `193–222 ms`).
   - Localized MoR update (1/20 files touched, `0.05%`–`5%` churn): **`2.42×` – `6.56×`** faster (`30.5–108.6 ms` vs `200–263 ms`).
@@ -236,10 +236,9 @@ On cloud object storage (S3 Standard, 100 GB–10 TB), skipping untouched Parque
 ```text
 crates/
 ├── gooseflow-zset/     # Exact Z-set multiset algebra, row keys, linear/bilinear DBSP operators
-├── gooseflow-plan/     # Dynamic Table DAG definitions, REFRESH_MODE=AUTO cost & operator planner
-├── gooseflow-iceberg/  # Self-contained Iceberg v2/v3 metadata, manifest, Parquet/DV & changelog extractor
-├── gooseflow-engine/   # Execution runtime, local indexed state, atomic watermark commit & full fallback
-└── gooseflow-cli/      # CLI for defining, inspecting, refreshing, and differential-verifying Dynamic Tables
+├── gooseflow-plan/     # Flow Table DAG definitions, REFRESH_MODE=AUTO cost & operator planner
+├── gooseflow-flock/    # Flock Client SQL AST parser, Z-set IVM rewriter, Iceberg lineage & controller
+└── gooseflow-cli/      # CLI for validating, planning, refreshing, operating, and simulating Flow Tables
 ```
 
 ### Shared GeeseLabs Iceberg Crate Strategy (Copy-First → Extract)
@@ -258,7 +257,7 @@ During Phase 1 active development, `gooseflow-iceberg` starts as a self-containe
 - **Phase 2 (Production Durability & Postberg/GooseDB Integration)**:
   - Persistent Fjall-backed local state with cold rebuild from Iceberg snapshots, aligned multi-table Postberg watermark consumption, and background target compaction (`operation = replace`).
 - **Phase 3 (Cloud-Native Scaling)**:
-  - Remote state checkpoints on object storage, partition-level incremental replace (zero delete-file read amplification for partitioned `GROUP BY`), and demand-driven `TARGET_LAG` scheduling.
+  - Remote state checkpoints on object storage, partition-level incremental replace (zero delete-file read amplification for partitioned `GROUP BY`), and demand-driven `FRESHNESS` scheduling.
 
 ## Audited publication
 

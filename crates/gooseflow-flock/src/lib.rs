@@ -1,10 +1,10 @@
 // Copyright 2026 GooseFlow Developers
 //
-// Licensed under the Apache License, Version 2.0 (the "License");
+// Licensed under the Elastic License 2.0 (the "License");
 // you may not use this file except in compliance with the License.
 // You may obtain a copy of the License at
 //
-//     http://www.apache.org/licenses/LICENSE-2.0
+//     https://www.elastic.co/licensing/elastic-license
 //
 // Unless required by applicable law or agreed to in writing, software
 // distributed under the License is distributed on an "AS IS" BASIS,
@@ -12,14 +12,14 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Lightweight Flock Client and cascading Dynamic Table-on-Dynamic Table
-//! (DT-on-DT) orchestration for GooseFlow.
+//! Lightweight Flock Client and cascading Flow Table-on-Flow Table
+//! orchestration for GooseFlow.
 //!
 //! Responsibilities:
-//! - Parse declarative `CREATE DYNAMIC TABLE ... AS SELECT ...` SQL models.
-//! - Compute cascading DAG topology, `DOWNSTREAM` lag/priority inheritance, diamond
+//! - Parse declarative `CREATE FLOW TABLE ... AS SELECT ...` SQL models.
+//! - Compute cascading DAG topology, `DOWNSTREAM` freshness/priority inheritance, diamond
 //!   `CONSISTENT_ROOT_CUT` wave plans, and upstream `FULL`-fallback handling.
-//! - Rewrite Dynamic Table SQL into pinned-snapshot `FULL` or bilinear Z-set `_weight`
+//! - Rewrite Flow Table SQL into pinned-snapshot `FULL` or bilinear Z-set `__gf_zset_weight`
 //!   `INCREMENTAL` SQL for execution on Flock (`goose serve`).
 //! - Submit, poll, and cancel SQL jobs against Flock's `/api/v1/jobs` HTTP API while mapping
 //!   GooseFlow priorities to Flock tenant weights and producing canonical Iceberg snapshot lineage
@@ -93,10 +93,13 @@ pub use sql_ast::quote_sql_ident;
 pub use sql_ast::quote_sql_relation;
 pub use sql_model::DynamicTableModel;
 pub use sql_model::FailurePolicy;
+pub use sql_model::FlowTableModel;
+pub use sql_model::FreshnessSpec;
 pub use sql_model::IvmCapability;
 pub use sql_model::PriorityTier;
 pub use sql_model::QualityCheck;
 pub use sql_model::QueryKind;
 pub use sql_model::TargetLagSpec;
 pub use sql_model::parse_dynamic_table;
+pub use sql_model::parse_flow_table;
 pub use sql_model::parse_models_sql;

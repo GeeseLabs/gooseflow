@@ -1,10 +1,10 @@
 // Copyright 2026 GooseFlow Developers
 //
-// Licensed under the Apache License, Version 2.0 (the "License");
+// Licensed under the Elastic License 2.0 (the "License");
 // you may not use this file except in compliance with the License.
 // You may obtain a copy of the License at
 //
-//     http://www.apache.org/licenses/LICENSE-2.0
+//     https://www.elastic.co/licensing/elastic-license
 //
 // Unless required by applicable law or agreed to in writing, software
 // distributed under the License is distributed on an "AS IS" BASIS,
@@ -12,8 +12,8 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Lag-driven continuous control loop for cascading Dynamic Table refreshes
-//! over Flock (`goose serve`), independent of the legacy row-wise engine.
+//! Freshness-driven continuous control loop for cascading Flow Table refreshes
+//! over Flock (`goose serve`).
 
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;
@@ -39,7 +39,7 @@ use crate::error::OptionExt;
 use crate::error::Result;
 use crate::loader::WarehouseLayout;
 use crate::loader::advance_iceberg_watermark_metadata;
-use crate::sql_model::DynamicTableModel;
+use crate::sql_model::FlowTableModel;
 
 const MAX_RETAINED_TICK_REPORTS: usize = 1024;
 
@@ -53,7 +53,7 @@ pub struct FlockControlOptions {
     pub dry_run: bool,
     /// Stop early once a tick has zero due waves to execute.
     pub stop_when_idle: bool,
-    /// Ignore `TARGET_LAG` cooldown and refresh any non-`NoOp` wave immediately.
+    /// Ignore `FRESHNESS` cooldown and refresh any non-`NoOp` wave immediately.
     pub force_refresh: bool,
 }
 
@@ -108,7 +108,7 @@ pub fn format_utc_ms(ms: i64) -> Option<String> {
 }
 
 /// Lag-driven scheduler that wraps a [`CascadeOrchestrator`] and executes only
-/// waves whose `TARGET_LAG` (including `DOWNSTREAM` inheritance and diamond
+/// waves whose `FRESHNESS` (including `DOWNSTREAM` inheritance and diamond
 /// `CONSISTENT_ROOT_CUT` upstream dependencies) is due.
 pub struct FlockController<E: FlockExecutor> {
     pub orchestrator: CascadeOrchestrator<E>,
@@ -141,7 +141,7 @@ impl<E: FlockExecutor> FlockController<E> {
     ///   always advance on one consistent root cut.
     pub fn plan_tick(
         base_tables: &[&str],
-        models: &[DynamicTableModel],
+        models: &[FlowTableModel],
         catalog: &BTreeMap<String, TableCatalogState>,
         now_ms: i64,
         force_refresh: bool,
@@ -203,7 +203,7 @@ impl<E: FlockExecutor> FlockController<E> {
                                 effective_lag_ms,
                                 elapsed_ms,
                                 remaining_ms: effective_lag_ms.saturating_sub(elapsed_ms),
-                                reason: "within effective TARGET_LAG cooldown".to_owned(),
+                                reason: "within effective FRESHNESS cooldown".to_owned(),
                             },
                         );
                     }
@@ -253,7 +253,7 @@ impl<E: FlockExecutor> FlockController<E> {
         &self,
         tick: u64,
         base_tables: &[&str],
-        models: &[DynamicTableModel],
+        models: &[FlowTableModel],
         catalog: &mut BTreeMap<String, TableCatalogState>,
         now_ms: i64,
         options: &FlockControlOptions,
@@ -275,7 +275,7 @@ impl<E: FlockExecutor> FlockController<E> {
         &self,
         tick: u64,
         base_tables: &[&str],
-        models: &[DynamicTableModel],
+        models: &[FlowTableModel],
         catalog: &mut BTreeMap<String, TableCatalogState>,
         now_ms: i64,
         options: &FlockControlOptions,
@@ -437,7 +437,7 @@ impl<E: FlockExecutor> FlockController<E> {
     pub fn run_loop<P, C>(
         &self,
         base_tables: &[&str],
-        models: &[DynamicTableModel],
+        models: &[FlowTableModel],
         catalog: &mut BTreeMap<String, TableCatalogState>,
         options: &FlockControlOptions,
         mut prepare_tick: P,
@@ -462,7 +462,7 @@ impl<E: FlockExecutor> FlockController<E> {
     pub fn run_loop_guarded<P, C, G>(
         &self,
         base_tables: &[&str],
-        models: &[DynamicTableModel],
+        models: &[FlowTableModel],
         catalog: &mut BTreeMap<String, TableCatalogState>,
         options: &FlockControlOptions,
         mut prepare_tick: P,
@@ -522,9 +522,9 @@ mod tests {
     #[test]
     fn flock_controller_respects_target_lag_and_pulls_downstream_dependencies() -> Result<()> {
         let models = parse_models_sql(
-            "CREATE DYNAMIC TABLE clean_orders TARGET_LAG = DOWNSTREAM AS \
+            "CREATE FLOW TABLE clean_orders FRESHNESS = DOWNSTREAM AS \
                SELECT id, amt FROM orders WHERE amt > 0; \
-             CREATE DYNAMIC TABLE daily_totals TARGET_LAG = '60 seconds' AS \
+             CREATE FLOW TABLE daily_totals FRESHNESS = '60 seconds' AS \
                SELECT id, SUM(amt) FROM clean_orders GROUP BY id;",
         )?;
         let exec = InMemoryFlockExecutor::default();
@@ -585,9 +585,9 @@ mod tests {
         // At t=110_000 (elapsed 10s for mid, 60s for sink), sink is DUE -> must pull
         // mid so both advance on the same root cut!
         let models = parse_models_sql(
-            "CREATE DYNAMIC TABLE mid TARGET_LAG = '120 seconds' AS \
+            "CREATE FLOW TABLE mid FRESHNESS = '120 seconds' AS \
                SELECT id, amt FROM orders WHERE amt > 0; \
-             CREATE DYNAMIC TABLE sink TARGET_LAG = '30 seconds' AS \
+             CREATE FLOW TABLE sink FRESHNESS = '30 seconds' AS \
                SELECT id, SUM(amt) FROM mid GROUP BY id;",
         )?;
         let mut catalog = BTreeMap::new();
@@ -633,7 +633,7 @@ mod tests {
     #[test]
     fn flock_controller_run_loop_stops_when_idle_and_honors_dry_run() -> Result<()> {
         let models = parse_models_sql(
-            "CREATE DYNAMIC TABLE orders_dt TARGET_LAG = '10 seconds' AS \
+            "CREATE FLOW TABLE orders_dt FRESHNESS = '10 seconds' AS \
                SELECT id, amt FROM orders;",
         )?;
         let ctrl = FlockController::new(CascadeOrchestrator {
@@ -730,9 +730,9 @@ mod tests {
         }
 
         let models = parse_models_sql(
-            "CREATE DYNAMIC TABLE clean_orders TARGET_LAG = DOWNSTREAM AS \
+            "CREATE FLOW TABLE clean_orders FRESHNESS = DOWNSTREAM AS \
                SELECT id, amt FROM orders WHERE amt > 0; \
-             CREATE DYNAMIC TABLE daily_totals TARGET_LAG = '60 seconds' AS \
+             CREATE FLOW TABLE daily_totals FRESHNESS = '60 seconds' AS \
                SELECT id, SUM(amt) FROM clean_orders GROUP BY id;",
         )?;
         let ctrl = FlockController::new(CascadeOrchestrator {
@@ -798,9 +798,9 @@ mod tests {
     #[test]
     fn empty_source_table_does_not_block_independent_dag_branch_in_control() -> Result<()> {
         let models = parse_models_sql(
-            "CREATE DYNAMIC TABLE empty_dt TARGET_LAG = '30 seconds' AS \
+            "CREATE FLOW TABLE empty_dt FRESHNESS = '30 seconds' AS \
                SELECT id FROM empty_src; \
-             CREATE DYNAMIC TABLE active_dt TARGET_LAG = '30 seconds' AS \
+             CREATE FLOW TABLE active_dt FRESHNESS = '30 seconds' AS \
                SELECT id, amt FROM active_src;",
         )?;
         let ctrl = FlockController::new(CascadeOrchestrator {
@@ -863,10 +863,10 @@ mod tests {
     }
     #[test]
     fn blocked_quality_keeps_cut_and_forced_recompute_until_success() -> Result<()> {
-        let models=parse_models_sql("CREATE DYNAMIC TABLE a TARGET_LAG = '60 seconds' CHECK (nonnegative: amt >= 0) AS SELECT amt FROM orders;
-        CREATE DYNAMIC TABLE b TARGET_LAG = '60 seconds' AS SELECT amt FROM a;
-        CREATE DYNAMIC TABLE c TARGET_LAG = '60 seconds' AS SELECT amt FROM b;
-        CREATE DYNAMIC TABLE independent TARGET_LAG = '60 seconds' ASSERT (amt>0) ON FAILURE WARN AS SELECT amt FROM orders;")?;
+        let models=parse_models_sql("CREATE FLOW TABLE a FRESHNESS = '60 seconds' CHECK (nonnegative: amt >= 0) AS SELECT amt FROM orders;
+        CREATE FLOW TABLE b FRESHNESS = '60 seconds' AS SELECT amt FROM a;
+        CREATE FLOW TABLE c FRESHNESS = '60 seconds' AS SELECT amt FROM b;
+        CREATE FLOW TABLE independent FRESHNESS = '60 seconds' ASSERT (amt>0) ON FAILURE WARN AS SELECT amt FROM orders;")?;
         let ctrl = FlockController::new(CascadeOrchestrator {
             executor: InMemoryFlockExecutor::default(),
             tenant_map: TenantPriorityMap::default(),
@@ -931,9 +931,9 @@ mod tests {
     #[test]
     fn paused_ancestor_fences_initialized_descendants_even_with_force() -> Result<()> {
         let models = parse_models_sql(
-            "CREATE DYNAMIC TABLE a AS SELECT id FROM src;
-            CREATE DYNAMIC TABLE b AS SELECT id FROM a;
-            CREATE DYNAMIC TABLE c TARGET_LAG = '10 seconds' AS SELECT id FROM b;",
+            "CREATE FLOW TABLE a AS SELECT id FROM src;
+            CREATE FLOW TABLE b AS SELECT id FROM a;
+            CREATE FLOW TABLE c FRESHNESS = '10 seconds' AS SELECT id FROM b;",
         )?;
         let mut state = BTreeMap::from([(
             "src".into(),

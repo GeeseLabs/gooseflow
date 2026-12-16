@@ -1,10 +1,10 @@
 // Copyright 2026 GooseFlow Developers
 //
-// Licensed under the Apache License, Version 2.0 (the "License");
+// Licensed under the Elastic License 2.0 (the "License");
 // you may not use this file except in compliance with the License.
 // You may obtain a copy of the License at
 //
-//     http://www.apache.org/licenses/LICENSE-2.0
+//     https://www.elastic.co/licensing/elastic-license
 //
 // Unless required by applicable law or agreed to in writing, software
 // distributed under the License is distributed on an "AS IS" BASIS,
@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Declarative SQL parser for `CREATE DYNAMIC TABLE` models (`models/*.sql`).
+//! Declarative SQL parser for `CREATE FLOW TABLE` models (`models/*.sql`).
 
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;
@@ -57,12 +57,15 @@ impl PriorityTier {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub enum TargetLagSpec {
+pub enum FreshnessSpec {
     /// Explicit maximum staleness bound.
     Duration(Duration),
-    /// Inherit the tightest effective lag of all downstream Dynamic Tables.
+    /// Inherit the tightest effective freshness of all downstream Flow Tables.
     Downstream,
 }
+
+/// Deprecated alias retained for source compatibility during the Flow Table rename.
+pub type TargetLagSpec = FreshnessSpec;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum QueryKind {
@@ -106,9 +109,9 @@ pub struct QualityCheck {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct DynamicTableModel {
+pub struct FlowTableModel {
     pub name: String,
-    pub target_lag: TargetLagSpec,
+    pub freshness: FreshnessSpec,
     pub refresh_mode: RefreshMode,
     pub priority: PriorityTier,
     pub consistent_root_cut: bool,
@@ -123,7 +126,10 @@ pub struct DynamicTableModel {
     pub with_options: BTreeMap<String, String>,
 }
 
-impl DynamicTableModel {
+/// Deprecated alias retained for source compatibility during the Flow Table rename.
+pub type DynamicTableModel = FlowTableModel;
+
+impl FlowTableModel {
     pub fn source_names(&self) -> Vec<String> {
         let mut seen = BTreeSet::new();
         let mut out = Vec::new();
@@ -159,8 +165,8 @@ impl DynamicTableModel {
     }
 }
 
-/// Parse one or more semicolon-separated `CREATE DYNAMIC TABLE` statements.
-pub fn parse_models_sql(input: &str) -> Result<Vec<DynamicTableModel>> {
+/// Parse one or more semicolon-separated `CREATE FLOW TABLE` statements.
+pub fn parse_models_sql(input: &str) -> Result<Vec<FlowTableModel>> {
     let cleaned = strip_sql_comments(input);
     let mut models = Vec::new();
     let mut seen_lower = BTreeSet::new();
@@ -169,23 +175,29 @@ pub fn parse_models_sql(input: &str) -> Result<Vec<DynamicTableModel>> {
         if trimmed.is_empty() {
             continue;
         }
-        let model = parse_dynamic_table(trimmed)?;
+        let model = parse_flow_table(trimmed)?;
         let key = model.name.to_ascii_lowercase();
         ensure!(
             seen_lower.insert(key),
-            FlockError::new(format!("duplicate dynamic table `{}`", model.name))
+            FlockError::new(format!("duplicate flow table `{}`", model.name))
         );
         models.push(model);
     }
     ensure!(
         !models.is_empty(),
-        FlockError::new("no CREATE DYNAMIC TABLE statements found")
+        FlockError::new("no CREATE FLOW TABLE statements found")
     );
     Ok(models)
 }
 
-/// Parse a single `CREATE [OR REPLACE] DYNAMIC TABLE ... AS <SELECT>` statement.
-pub fn parse_dynamic_table(statement: &str) -> Result<DynamicTableModel> {
+/// Deprecated alias for [`parse_flow_table`].
+pub fn parse_dynamic_table(statement: &str) -> Result<FlowTableModel> {
+    parse_flow_table(statement)
+}
+
+/// Parse a single `CREATE [OR REPLACE] FLOW TABLE ... AS <SELECT>` statement
+/// (also accepts legacy `DYNAMIC TABLE` / `TARGET_LAG` aliases).
+pub fn parse_flow_table(statement: &str) -> Result<FlowTableModel> {
     let cleaned = strip_sql_comments(statement);
     let s = cleaned.trim().trim_end_matches(';').trim();
     let (header, query_sql) = split_at_top_level_as(s)?;
@@ -202,19 +214,26 @@ pub fn parse_dynamic_table(statement: &str) -> Result<DynamicTableModel> {
         pos += 1;
         expect_kw(&tokens, &mut pos, "REPLACE")?;
     }
-    expect_kw(&tokens, &mut pos, "DYNAMIC")?;
+    if peek_kw(&tokens, pos, "FLOW") || peek_kw(&tokens, pos, "DYNAMIC") {
+        pos += 1;
+    } else {
+        bail!(FlockError::new(format!(
+            "expected keyword `FLOW`, found `{}`",
+            tokens.get(pos).map_or("<eof>", String::as_str)
+        )));
+    }
     expect_kw(&tokens, &mut pos, "TABLE")?;
     let name = tokens
         .get(pos)
         .cloned()
-        .ok_or_raise(|| FlockError::new("missing dynamic table name"))?;
+        .ok_or_raise(|| FlockError::new("missing flow table name"))?;
     ensure!(
         !name.is_empty() && name.bytes().all(is_ident_char),
-        FlockError::new(format!("invalid dynamic table name `{name}`"))
+        FlockError::new(format!("invalid flow table name `{name}`"))
     );
     pos += 1;
 
-    let mut target_lag: Option<TargetLagSpec> = None;
+    let mut freshness: Option<FreshnessSpec> = None;
     let mut refresh_mode = RefreshMode::Auto;
     let mut priority = PriorityTier::P1;
     let mut consistent_root_cut = true;
@@ -249,7 +268,7 @@ pub fn parse_dynamic_table(statement: &str) -> Result<DynamicTableModel> {
                 let pred = predicate.trim();
                 validate_predicate_expr(pred).or_raise(|| {
                     FlockError::new(format!(
-                        "invalid predicate in quality check `{label}` on dynamic table `{name}`"
+                        "invalid predicate in quality check `{label}` on flow table `{name}`"
                     ))
                 })?;
                 let mut on_failure = FailurePolicy::Block;
@@ -269,14 +288,14 @@ pub fn parse_dynamic_table(statement: &str) -> Result<DynamicTableModel> {
                     on_failure,
                 });
             }
-            "TARGET_LAG" => {
+            "FRESHNESS" | "TARGET_LAG" => {
                 pos += 1;
                 expect_token(&tokens, &mut pos, "=")?;
                 let raw = tokens
                     .get(pos)
-                    .ok_or_raise(|| FlockError::new("missing TARGET_LAG value"))?;
+                    .ok_or_raise(|| FlockError::new("missing FRESHNESS value"))?;
                 pos += 1;
-                target_lag = Some(parse_target_lag(raw)?);
+                freshness = Some(parse_freshness(raw)?);
             }
             "REFRESH_MODE" => {
                 pos += 1;
@@ -342,28 +361,28 @@ pub fn parse_dynamic_table(statement: &str) -> Result<DynamicTableModel> {
                 expect_token(&tokens, &mut pos, ")")?;
             }
             other => bail!(FlockError::new(format!(
-                "unexpected clause `{other}` in CREATE DYNAMIC TABLE `{name}`"
+                "unexpected clause `{other}` in CREATE FLOW TABLE `{name}`"
             ))),
         }
     }
 
     // Parse & strictly validate the SELECT query body with the SQL AST parser.
     let parsed_query = parse_select_query(&query_sql)
-        .or_raise(|| FlockError::new(format!("invalid SELECT query in dynamic table `{name}`")))?;
+        .or_raise(|| FlockError::new(format!("invalid SELECT query in flow table `{name}`")))?;
 
-    let target_lag = target_lag.unwrap_or(TargetLagSpec::Downstream);
+    let freshness = freshness.unwrap_or(FreshnessSpec::Downstream);
     let sources = extract_sources_from_query(&parsed_query);
     ensure!(
         !sources.is_empty(),
         FlockError::new(format!(
-            "dynamic table `{name}` query references no FROM/JOIN source tables"
+            "flow table `{name}` query references no FROM/JOIN source tables"
         ))
     );
     let capability = classify_query_ast(&parsed_query);
 
-    Ok(DynamicTableModel {
+    Ok(FlowTableModel {
         name,
-        target_lag,
+        freshness,
         refresh_mode,
         priority,
         consistent_root_cut,
@@ -376,34 +395,48 @@ pub fn parse_dynamic_table(statement: &str) -> Result<DynamicTableModel> {
     })
 }
 
-fn parse_target_lag(raw: &str) -> Result<TargetLagSpec> {
+fn parse_freshness(raw: &str) -> Result<FreshnessSpec> {
     let val = unquote(raw).trim().to_owned();
     if val.eq_ignore_ascii_case("DOWNSTREAM") {
-        return Ok(TargetLagSpec::Downstream);
+        return Ok(FreshnessSpec::Downstream);
     }
     let parts: Vec<&str> = val.split_whitespace().collect();
-    ensure!(
-        parts.len() == 2,
-        FlockError::new(format!(
-            "invalid TARGET_LAG `{val}`, expected '<n> seconds|minutes|hours' or DOWNSTREAM"
-        ))
-    );
-    let n: u64 = parts[0]
+    let (num_str, unit_str) = if parts.len() == 2 {
+        (parts[0], parts[1])
+    } else if parts.len() == 1 {
+        let token = parts[0];
+        let split_at = token
+            .bytes()
+            .position(|b| !b.is_ascii_digit())
+            .unwrap_or(token.len());
+        ensure!(
+            split_at > 0 && split_at < token.len(),
+            FlockError::new(format!(
+                "invalid FRESHNESS `{val}`, expected '<n>s|m|h', '<n> seconds|minutes|hours', or DOWNSTREAM"
+            ))
+        );
+        (&token[..split_at], &token[split_at..])
+    } else {
+        bail!(FlockError::new(format!(
+            "invalid FRESHNESS `{val}`, expected '<n>s|m|h', '<n> seconds|minutes|hours', or DOWNSTREAM"
+        )));
+    };
+    let n: u64 = num_str
         .parse::<u64>()
-        .or_raise(|| FlockError::new(format!("invalid duration number in TARGET_LAG `{val}`")))?;
+        .or_raise(|| FlockError::new(format!("invalid duration number in FRESHNESS `{val}`")))?;
     ensure!(
         n > 0,
-        FlockError::new("TARGET_LAG duration must be positive")
+        FlockError::new("FRESHNESS duration must be positive")
     );
-    let secs = match parts[1].to_ascii_lowercase().as_str() {
+    let secs = match unit_str.to_ascii_lowercase().as_str() {
         "s" | "sec" | "secs" | "second" | "seconds" => n,
         "m" | "min" | "mins" | "minute" | "minutes" => n.saturating_mul(60),
         "h" | "hr" | "hrs" | "hour" | "hours" => n.saturating_mul(3600),
         unit => bail!(FlockError::new(format!(
-            "unsupported TARGET_LAG unit `{unit}`"
+            "unsupported FRESHNESS unit `{unit}`"
         ))),
     };
-    Ok(TargetLagSpec::Duration(Duration::from_secs(secs)))
+    Ok(FreshnessSpec::Duration(Duration::from_secs(secs)))
 }
 
 fn parse_refresh_mode(raw: &str) -> Result<RefreshMode> {
@@ -520,7 +553,7 @@ fn split_at_top_level_as(s: &str) -> Result<(&str, &str)> {
         i += 1;
     }
     bail!(FlockError::new(
-        "missing top-level AS <SELECT ...> in CREATE DYNAMIC TABLE"
+        "missing top-level AS <SELECT ...> in CREATE FLOW TABLE"
     ))
 }
 
@@ -642,8 +675,8 @@ mod tests {
 
     #[test]
     fn checks_preserve_expressions_and_reject_ambiguous_rules() -> Result<()> {
-        let model = parse_dynamic_table(
-            "CREATE DYNAMIC TABLE t CHECK (positive: coalesce(cast(a AS int),0)>=1) ON FAILURE WARN ASSERT (b <> ');:') AS SELECT a,b FROM src",
+        let model = parse_flow_table(
+            "CREATE FLOW TABLE t CHECK (positive: coalesce(cast(a AS int),0)>=1) ON FAILURE WARN ASSERT (b <> ');:') AS SELECT a,b FROM src",
         )?;
         assert_eq!(
             model.checks[0].predicate_sql,
@@ -661,10 +694,8 @@ mod tests {
             "ASSERT (a) ON FAILURE IGNORE",
         ] {
             assert!(
-                parse_dynamic_table(&format!(
-                    "CREATE DYNAMIC TABLE t {bad} AS SELECT a FROM src"
-                ))
-                .is_err()
+                parse_flow_table(&format!("CREATE FLOW TABLE t {bad} AS SELECT a FROM src"))
+                    .is_err()
             );
         }
         Ok(())
@@ -672,18 +703,23 @@ mod tests {
 
     #[test]
     fn query_hash_changes_on_sql_or_check_edits_and_ignores_whitespace() -> Result<()> {
-        let m1 = parse_dynamic_table(
-            "CREATE DYNAMIC TABLE t TARGET_LAG = '30 seconds' AS SELECT id, amt FROM orders;",
+        let m1 = parse_flow_table(
+            "CREATE FLOW TABLE t FRESHNESS = '30s' AS SELECT id, amt FROM orders;",
         )?;
-        let m2 = parse_dynamic_table(
-            "CREATE DYNAMIC TABLE t TARGET_LAG = '30 seconds' AS SELECT  id,\n  amt -- comment\nFROM orders;",
+        let m2 = parse_flow_table(
+            "CREATE FLOW TABLE t FRESHNESS = '30 seconds' AS SELECT  id,\n  amt -- comment\nFROM orders;",
         )?;
-        let m3 = parse_dynamic_table(
-            "CREATE DYNAMIC TABLE t TARGET_LAG = '30 seconds' AS SELECT id, amt FROM orders WHERE id = 1;",
+        let m3 = parse_flow_table(
+            "CREATE FLOW TABLE t FRESHNESS = '30s' AS SELECT id, amt FROM orders WHERE id = 1;",
         )?;
-        let m4 = parse_dynamic_table(
-            "CREATE DYNAMIC TABLE t TARGET_LAG = '30 seconds' CHECK (pos: amt > 0) AS SELECT id, amt FROM orders;",
+        let m4 = parse_flow_table(
+            "CREATE FLOW TABLE t FRESHNESS = '30s' CHECK (pos: amt > 0) AS SELECT id, amt FROM orders;",
         )?;
+        assert_eq!(
+            m1.freshness,
+            FreshnessSpec::Duration(Duration::from_secs(30))
+        );
+        assert_eq!(m1.freshness, m2.freshness);
         assert_eq!(m1.query_hash(), m2.query_hash());
         assert_ne!(m1.query_hash(), m3.query_hash());
         assert_ne!(m1.query_hash(), m4.query_hash());
@@ -691,15 +727,24 @@ mod tests {
     }
 
     #[test]
-    fn accepts_optional_initialize_clause_and_rejects_case_insensitive_duplicates() {
-        let rfc = parse_models_sql(
-            "CREATE DYNAMIC TABLE clean_orders TARGET_LAG = '30 seconds' INITIALIZE = ON_CREATE AS SELECT id FROM orders;",
+    fn accepts_compact_freshness_initialize_clause_and_rejects_case_insensitive_duplicates() {
+        let compact = parse_models_sql(
+            "CREATE FLOW TABLE clean_orders FRESHNESS = '1m' INITIALIZE = ON_CREATE AS SELECT id FROM orders;
+             CREATE FLOW TABLE hourly_rollup FRESHNESS = '2h' AS SELECT id FROM clean_orders;",
+        )
+        .unwrap();
+        assert_eq!(
+            compact[0].freshness,
+            FreshnessSpec::Duration(Duration::from_secs(60))
         );
-        assert!(rfc.is_ok());
+        assert_eq!(
+            compact[1].freshness,
+            FreshnessSpec::Duration(Duration::from_secs(7200))
+        );
 
         let dup = parse_models_sql(
-            "CREATE DYNAMIC TABLE dt TARGET_LAG = '30 seconds' AS SELECT id FROM orders;
-             CREATE DYNAMIC TABLE DT TARGET_LAG = '30 seconds' AS SELECT id FROM orders;",
+            "CREATE FLOW TABLE ft FRESHNESS = '30s' AS SELECT id FROM orders;
+             CREATE FLOW TABLE FT FRESHNESS = '30s' AS SELECT id FROM orders;",
         );
         assert!(dup.is_err());
     }

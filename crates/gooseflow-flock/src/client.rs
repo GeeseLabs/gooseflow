@@ -1,10 +1,10 @@
 // Copyright 2026 GooseFlow Developers
 //
-// Licensed under the Apache License, Version 2.0 (the "License");
+// Licensed under the Elastic License 2.0 (the "License");
 // you may not use this file except in compliance with the License.
 // You may obtain a copy of the License at
 //
-//     http://www.apache.org/licenses/LICENSE-2.0
+//     https://www.elastic.co/licensing/elastic-license
 //
 // Unless required by applicable law or agreed to in writing, software
 // distributed under the License is distributed on an "AS IS" BASIS,
@@ -711,23 +711,23 @@ mod tests {
     fn diamond_cascade_lag_inheritance_and_consistent_root_cut() {
         let sql = r#"
             -- Intermediate branch 1 (DOWNSTREAM inherits 30s + P0 from diamond_sink)
-            CREATE DYNAMIC TABLE branch_orders
-              TARGET_LAG = DOWNSTREAM
+            CREATE FLOW TABLE branch_orders
+              FRESHNESS = DOWNSTREAM
               REFRESH_MODE = AUTO
               WITH (priority = 'P2')
             AS
             SELECT order_id, region_id, amount FROM raw_orders WHERE amount > 0;
 
             -- Intermediate branch 2 (also reads raw_orders -> shared root diamond!)
-            CREATE DYNAMIC TABLE branch_counts
-              TARGET_LAG = '5 minutes'
+            CREATE FLOW TABLE branch_counts
+              FRESHNESS = '5 minutes'
               REFRESH_MODE = AUTO
             AS
             SELECT region_id, COUNT(*) AS cnt FROM raw_orders GROUP BY region_id;
 
             -- Diamond sink joining both branches
-            CREATE DYNAMIC TABLE diamond_sink
-              TARGET_LAG = '30 seconds'
+            CREATE FLOW TABLE diamond_sink
+              FRESHNESS = '30 seconds'
               REFRESH_MODE = AUTO
               WITH (priority = 'P0', consistent_root_cut = true)
             AS
@@ -838,8 +838,8 @@ mod tests {
     #[test]
     fn upstream_full_replacement_isolated_via_snapshot_diff_or_threshold_degrade() {
         let sql = r#"
-            CREATE DYNAMIC TABLE downstream_filter
-              TARGET_LAG = '1 minute'
+            CREATE FLOW TABLE downstream_filter
+              FRESHNESS = '1 minute'
               REFRESH_MODE = AUTO
               WITH (full_fallback_ratio_pct = 50)
             AS
@@ -942,15 +942,15 @@ mod tests {
     fn cascade_rejects_cycles_and_leaf_downstream_and_skips_compaction_only() {
         // 1. Cycle rejected
         let cycle_sql = r#"
-            CREATE DYNAMIC TABLE a TARGET_LAG = '1 minute' AS SELECT * FROM b;
-            CREATE DYNAMIC TABLE b TARGET_LAG = '1 minute' AS SELECT * FROM a;
+            CREATE FLOW TABLE a FRESHNESS = '1 minute' AS SELECT * FROM b;
+            CREATE FLOW TABLE b FRESHNESS = '1 minute' AS SELECT * FROM a;
         "#;
         let cycle_models = parse_models_sql(cycle_sql).unwrap();
         assert!(build_cascade_plan(&[], &cycle_models, &BTreeMap::new()).is_err());
 
         // 2. Leaf DOWNSTREAM without consumer rejected
         let leaf_sql = r#"
-            CREATE DYNAMIC TABLE leaf_dt TARGET_LAG = DOWNSTREAM AS SELECT * FROM base_t;
+            CREATE FLOW TABLE leaf_dt FRESHNESS = DOWNSTREAM AS SELECT * FROM base_t;
         "#;
         let leaf_models = parse_models_sql(leaf_sql).unwrap();
         assert!(build_cascade_plan(&["base_t"], &leaf_models, &BTreeMap::new()).is_err());
@@ -958,7 +958,7 @@ mod tests {
         // 3. Compaction-only upstream transition produces NoOp (zero compute!) when backed by an
         //    explicit unbroken snapshot ancestry chain.
         let ok_sql = r#"
-            CREATE DYNAMIC TABLE filtered TARGET_LAG = '1 minute' AS SELECT id FROM base_t WHERE id > 0;
+            CREATE FLOW TABLE filtered FRESHNESS = '1 minute' AS SELECT id FROM base_t WHERE id > 0;
         "#;
         let ok_models = parse_models_sql(ok_sql).unwrap();
         let mut cat = BTreeMap::new();
@@ -999,8 +999,8 @@ mod tests {
     #[test]
     fn bilinear_join_initial_refresh_avoids_double_count_and_preserves_utf8_and_aliases() {
         let sql = r#"
-            CREATE DYNAMIC TABLE joined_dt
-              TARGET_LAG = '1 minute'
+            CREATE FLOW TABLE joined_dt
+              FRESHNESS = '1 minute'
             AS
               SELECT orders.id, users.name, '中文订单' AS label
               -- 中文注释不应被替换 orders
@@ -1137,11 +1137,11 @@ mod tests {
 
         // 3. Explicit aliases and SELECT * / UNION ALL weight projection rules:
         let alias_sql = r#"
-            CREATE DYNAMIC TABLE aliased_join TARGET_LAG = '1 minute' REFRESH_MODE = INCREMENTAL AS
+            CREATE FLOW TABLE aliased_join FRESHNESS = '1 minute' REFRESH_MODE = INCREMENTAL AS
             SELECT o.id, u.name FROM orders o JOIN users u ON o.uid = u.id;
-            CREATE DYNAMIC TABLE star_filter TARGET_LAG = '1 minute' REFRESH_MODE = INCREMENTAL AS
+            CREATE FLOW TABLE star_filter FRESHNESS = '1 minute' REFRESH_MODE = INCREMENTAL AS
             SELECT * FROM orders WHERE amt > 0;
-            CREATE DYNAMIC TABLE union_proj TARGET_LAG = '1 minute' REFRESH_MODE = INCREMENTAL AS
+            CREATE FLOW TABLE union_proj FRESHNESS = '1 minute' REFRESH_MODE = INCREMENTAL AS
             SELECT id FROM orders UNION ALL SELECT id FROM users;
         "#;
         let extra_models = parse_models_sql(alias_sql).unwrap();

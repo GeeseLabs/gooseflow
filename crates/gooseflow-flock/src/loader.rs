@@ -1,10 +1,10 @@
 // Copyright 2026 GooseFlow Developers
 //
-// Licensed under the Apache License, Version 2.0 (the "License");
+// Licensed under the Elastic License 2.0 (the "License");
 // you may not use this file except in compliance with the License.
 // You may obtain a copy of the License at
 //
-//     http://www.apache.org/licenses/LICENSE-2.0
+//     https://www.elastic.co/licensing/elastic-license
 //
 // Unless required by applicable law or agreed to in writing, software
 // distributed under the License is distributed on an "AS IS" BASIS,
@@ -39,13 +39,13 @@ use crate::error::Result;
 use crate::error::ResultExt;
 use crate::error::bail;
 use crate::error::ensure;
-use crate::sql_model::DynamicTableModel;
+use crate::sql_model::FlowTableModel;
 use crate::sql_model::parse_models_sql;
 
-/// Loads `CREATE DYNAMIC TABLE` models from either a single `.sql` file or a
+/// Loads `CREATE FLOW TABLE` models from either a single `.sql` file or a
 /// directory containing `*.sql` files (sorted deterministically by filename).
-/// Rejects empty model sets and duplicate dynamic table definitions across files.
-pub fn load_models_from_path(path: &Path) -> Result<Vec<DynamicTableModel>> {
+/// Rejects empty model sets and duplicate flow table definitions across files.
+pub fn load_models_from_path(path: &Path) -> Result<Vec<FlowTableModel>> {
     let meta = std::fs::metadata(path)
         .or_raise(|| FlockError::new(format!("inspecting models path {}", path.display())))?;
     let mut files: Vec<PathBuf> = Vec::new();
@@ -93,7 +93,7 @@ pub fn load_models_from_path(path: &Path) -> Result<Vec<DynamicTableModel>> {
             ensure!(
                 seen_lower.insert(model.name.to_ascii_lowercase()),
                 FlockError::new(format!(
-                    "duplicate dynamic table `{}` defined in {}",
+                    "duplicate flow table `{}` defined in {}",
                     model.name,
                     file.display()
                 ))
@@ -104,7 +104,7 @@ pub fn load_models_from_path(path: &Path) -> Result<Vec<DynamicTableModel>> {
     ensure!(
         !models.is_empty(),
         FlockError::new(format!(
-            "no CREATE DYNAMIC TABLE statements found in {}",
+            "no CREATE FLOW TABLE statements found in {}",
             path.display()
         ))
     );
@@ -517,7 +517,7 @@ pub struct WarehouseLayout {
     /// Explicitly configured `sources` and `tables` paths (resolved relative to config dir).
     pub configured_paths: BTreeMap<String, PathBuf>,
     /// Inferred common warehouse directory root (e.g. parent of configured table directories),
-    /// used to locate newly added Dynamic Tables not explicitly listed in `tables`.
+    /// used to locate newly added Flow Tables not explicitly listed in `tables`.
     pub warehouse_root: Option<PathBuf>,
 }
 
@@ -1039,12 +1039,12 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(
             dir.path().join("01_clean.sql"),
-            "CREATE DYNAMIC TABLE clean_orders TARGET_LAG = DOWNSTREAM AS SELECT id, uid FROM orders;",
+            "CREATE FLOW TABLE clean_orders FRESHNESS = DOWNSTREAM AS SELECT id, uid FROM orders;",
         )
         .unwrap();
         std::fs::write(
             dir.path().join("02_summary.sql"),
-            "CREATE DYNAMIC TABLE summary TARGET_LAG = '1 minute' AS SELECT uid, COUNT(*) AS cnt FROM clean_orders GROUP BY uid;",
+            "CREATE FLOW TABLE summary FRESHNESS = '1 minute' AS SELECT uid, COUNT(*) AS cnt FROM clean_orders GROUP BY uid;",
         )
         .unwrap();
         // Non-SQL files in the directory are ignored.
@@ -1058,7 +1058,7 @@ mod tests {
         // Duplicate model across files (case-insensitive) is rejected.
         std::fs::write(
             dir.path().join("03_dup.sql"),
-            "CREATE DYNAMIC TABLE CLEAN_ORDERS TARGET_LAG = '5 minutes' AS SELECT id FROM orders;",
+            "CREATE FLOW TABLE CLEAN_ORDERS FRESHNESS = '5 minutes' AS SELECT id FROM orders;",
         )
         .unwrap();
         assert!(load_models_from_path(dir.path()).is_err());

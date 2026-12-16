@@ -1,10 +1,10 @@
 // Copyright 2026 GooseFlow Developers
 //
-// Licensed under the Apache License, Version 2.0 (the "License");
+// Licensed under the Elastic License 2.0 (the "License");
 // you may not use this file except in compliance with the License.
 // You may obtain a copy of the License at
 //
-//     http://www.apache.org/licenses/LICENSE-2.0
+//     https://www.elastic.co/licensing/elastic-license
 //
 // Unless required by applicable law or agreed to in writing, software
 // distributed under the License is distributed on an "AS IS" BASIS,
@@ -419,7 +419,7 @@ fn fixture_phases() -> Vec<Vec<Triple>> {
 }
 
 fn plan_query(q: &str, cat: &Cat) -> gooseflow_flock::CascadeWave {
-    let sql = format!("CREATE DYNAMIC TABLE dt TARGET_LAG='1 second' AS {q};");
+    let sql = format!("CREATE FLOW TABLE dt FRESHNESS='1 second' AS {q};");
     let m = parse_models_sql(&sql).unwrap();
     build_cascade_plan(&["orders", "dim"], &m, cat)
         .unwrap()
@@ -595,7 +595,7 @@ fn differential_oracle_all_operators_and_transitions() {
 
 /// Real Iceberg publication E2E: `FlockController` publishes real Apache Iceberg
 /// target tables on disk with atomic `gooseflow.*` snapshot summaries, downstream
-/// DT-on-DT children read the real Iceberg parent, incremental Z-set merge
+/// Flow Table-on-Flow Table children read the real Iceberg parent, incremental Z-set merge
 /// updates the physical Iceberg table accurately, and editing model SQL triggers
 /// a clean FULL recompute via `query_hash`.
 #[test]
@@ -618,9 +618,9 @@ fn real_iceberg_publication_cascade_incremental_merge_and_query_edit() -> Result
     );
 
     let models = parse_models_sql(
-        "CREATE DYNAMIC TABLE clean_orders TARGET_LAG = DOWNSTREAM AS \
+        "CREATE FLOW TABLE clean_orders FRESHNESS = DOWNSTREAM AS \
            SELECT id, uid, amt FROM orders WHERE amt > 0; \
-         CREATE DYNAMIC TABLE user_totals TARGET_LAG = '1 second' AS \
+         CREATE FLOW TABLE user_totals FRESHNESS = '1 second' AS \
            SELECT uid, COUNT(*) AS n, SUM(amt) AS total FROM clean_orders GROUP BY uid;",
     )?;
 
@@ -719,9 +719,9 @@ fn real_iceberg_publication_cascade_incremental_merge_and_query_edit() -> Result
 
     // Tick 3: edit model SQL (`WHERE amt > 10`) -> must detect query_hash change and run FULL!
     let edited_models = parse_models_sql(
-        "CREATE DYNAMIC TABLE clean_orders TARGET_LAG = DOWNSTREAM AS \
+        "CREATE FLOW TABLE clean_orders FRESHNESS = DOWNSTREAM AS \
            SELECT id, uid, amt FROM orders WHERE amt > 10; \
-         CREATE DYNAMIC TABLE user_totals TARGET_LAG = '1 second' AS \
+         CREATE FLOW TABLE user_totals FRESHNESS = '1 second' AS \
            SELECT uid, COUNT(*) AS n, SUM(amt) AS total FROM clean_orders GROUP BY uid;",
     )?;
     let r3 = controller.run_tick(
@@ -790,7 +790,7 @@ fn true_compaction_history_walk_and_watermark_advance() -> Result<()> {
     assert_eq!(head.snapshot_history.len(), 3);
 
     let model = parse_models_sql(
-        "CREATE DYNAMIC TABLE dt TARGET_LAG='1 second' REFRESH_MODE=FULL AS SELECT id FROM orders;",
+        "CREATE FLOW TABLE dt FRESHNESS='1 second' REFRESH_MODE=FULL AS SELECT id FROM orders;",
     )?;
     let controller = FlockController::new(CascadeOrchestrator {
         executor: exec,
@@ -894,10 +894,10 @@ fn diamond_dag_joint_incremental_parity_all_transitions() -> Result<()> {
     let combined_sql = format!("{a_sql} UNION ALL {b_sql}");
     let leaf_sql = "SELECT id AS ident, amt AS dollars FROM orders WHERE amt > 0 UNION ALL SELECT id AS ident, amt AS dollars FROM orders WHERE uid IS NOT NULL";
     let models = parse_models_sql(&format!(
-        "CREATE DYNAMIC TABLE branch_a TARGET_LAG=DOWNSTREAM WITH (priority='P2') AS {a_sql};
-         CREATE DYNAMIC TABLE branch_b TARGET_LAG='90 seconds' AS {b_sql};
-         CREATE DYNAMIC TABLE combined TARGET_LAG=DOWNSTREAM AS SELECT * FROM branch_a UNION ALL SELECT id, uid, amt FROM branch_b;
-         CREATE DYNAMIC TABLE final_dt TARGET_LAG='3 seconds' WITH (priority='P0') AS SELECT id AS ident, amt AS dollars FROM combined;"
+        "CREATE FLOW TABLE branch_a FRESHNESS=DOWNSTREAM WITH (priority='P2') AS {a_sql};
+         CREATE FLOW TABLE branch_b FRESHNESS='90 seconds' AS {b_sql};
+         CREATE FLOW TABLE combined FRESHNESS=DOWNSTREAM AS SELECT * FROM branch_a UNION ALL SELECT id, uid, amt FROM branch_b;
+         CREATE FLOW TABLE final_dt FRESHNESS='3 seconds' WITH (priority='P0') AS SELECT id AS ident, amt AS dollars FROM combined;"
     ))?;
 
     let controller = FlockController::new(CascadeOrchestrator {
@@ -1014,7 +1014,7 @@ fn http_protocol_rejects_mismatched_job_id_and_truncated_body() {
         workspace_dsl: None,
     };
     let models = parse_models_sql(
-        "CREATE DYNAMIC TABLE dt TARGET_LAG='1 second' CHECK (pos: amt > 0) AS SELECT id, amt FROM orders;",
+        "CREATE FLOW TABLE dt FRESHNESS='1 second' CHECK (pos: amt > 0) AS SELECT id, amt FROM orders;",
     )
     .unwrap();
     let cat = Cat::from([("orders".into(), source_state(10))]);
@@ -1070,15 +1070,15 @@ fn http_protocol_rejects_mismatched_job_id_and_truncated_body() {
 fn same_wave_full_parent_strict_incremental_and_monotonic_clock() -> Result<()> {
     // 1. Strict INCREMENTAL rejects full-only queries
     let strict_distinct = parse_models_sql(
-        "CREATE DYNAMIC TABLE dt REFRESH_MODE=INCREMENTAL TARGET_LAG='1 second' AS SELECT DISTINCT id FROM orders;",
+        "CREATE FLOW TABLE dt REFRESH_MODE=INCREMENTAL FRESHNESS='1 second' AS SELECT DISTINCT id FROM orders;",
     )?;
     let cat = Cat::from([("orders".into(), source_state(1))]);
     assert!(build_cascade_plan(&["orders"], &strict_distinct, &cat).is_err());
 
     // 2. Same-wave FULL parent propagates FullReplacement (never broken `iceberg_delta`)
     let parent_child = parse_models_sql(
-        "CREATE DYNAMIC TABLE p TARGET_LAG=DOWNSTREAM REFRESH_MODE=FULL AS SELECT id FROM orders;
-         CREATE DYNAMIC TABLE c TARGET_LAG='1 second' AS SELECT id FROM p;",
+        "CREATE FLOW TABLE p FRESHNESS=DOWNSTREAM REFRESH_MODE=FULL AS SELECT id FROM orders;
+         CREATE FLOW TABLE c FRESHNESS='1 second' AS SELECT id FROM p;",
     )?;
     let mut pc_cat = Cat::from([
         ("orders".into(), source_state(2)),
@@ -1127,7 +1127,7 @@ fn same_wave_full_parent_strict_incremental_and_monotonic_clock() -> Result<()> 
 fn codex_p1_regressions_collision_subqueries_weight_union_volatile_and_aba_edit() -> Result<()> {
     // 1. Case-insensitive base-table collision rejected!
     let collide = parse_models_sql(
-        "CREATE DYNAMIC TABLE ORDERS TARGET_LAG='1 second' AS SELECT id FROM orders;",
+        "CREATE FLOW TABLE ORDERS FRESHNESS='1 second' AS SELECT id FROM orders;",
     )?;
     let err = build_cascade_plan(&["orders"], &collide, &Cat::new()).unwrap_err();
     assert!(
@@ -1137,7 +1137,7 @@ fn codex_p1_regressions_collision_subqueries_weight_union_volatile_and_aba_edit(
 
     // 2. Expression subqueries (`IN (SELECT ...)`, `EXISTS`, scalar) tracked AND pinned!
     let subq_models = parse_models_sql(
-        "CREATE DYNAMIC TABLE dt TARGET_LAG='1 second' AS \
+        "CREATE FLOW TABLE dt FRESHNESS='1 second' AS \
          SELECT id, amt FROM orders WHERE uid IN (SELECT uid FROM dim);",
     )?;
     let subq_cat = Cat::from([
@@ -1158,9 +1158,8 @@ fn codex_p1_regressions_collision_subqueries_weight_union_volatile_and_aba_edit(
     );
 
     // 3. Empty `snapshot_history` MUST NOT authorize metadata-only `CompactionOnly` skip!
-    let comp_models = parse_models_sql(
-        "CREATE DYNAMIC TABLE dt TARGET_LAG='1 second' AS SELECT id FROM orders;",
-    )?;
+    let comp_models =
+        parse_models_sql("CREATE FLOW TABLE dt FRESHNESS='1 second' AS SELECT id FROM orders;")?;
     let comp_cat = Cat::from([
         (
             "orders".into(),
@@ -1220,7 +1219,7 @@ fn codex_p1_regressions_collision_subqueries_weight_union_volatile_and_aba_edit(
     );
 
     let m_weight = parse_models_sql(
-        "CREATE DYNAMIC TABLE dt_w TARGET_LAG='1 second' AS SELECT id, amt AS _weight FROM orders;",
+        "CREATE FLOW TABLE dt_w FRESHNESS='1 second' AS SELECT id, amt AS _weight FROM orders;",
     )?;
     let mut state = Cat::from([("orders".into(), source_state(s1))]);
     let r1 = controller.run_tick(
@@ -1291,7 +1290,7 @@ fn codex_p1_regressions_collision_subqueries_weight_union_volatile_and_aba_edit(
 
     // `UNION ALL` with `SELECT *, 10 AS k` degrades to FULL and matches exact parity
     let m_union = parse_models_sql(
-        "CREATE DYNAMIC TABLE dt_u TARGET_LAG='1 second' AS \
+        "CREATE FLOW TABLE dt_u FRESHNESS='1 second' AS \
          SELECT *, 10 AS k FROM orders UNION ALL SELECT id, uid, amt, 20 AS k FROM orders;",
     )?;
     assert_eq!(m_union[0].capability.kind, QueryKind::FullOnly);
@@ -1316,10 +1315,10 @@ fn codex_p1_regressions_collision_subqueries_weight_union_volatile_and_aba_edit(
 
     // Model edit A -> B -> A must produce distinct idempotency keys and fresh publish
     let m_a = parse_models_sql(
-        "CREATE DYNAMIC TABLE dt_aba TARGET_LAG='1 second' AS SELECT id FROM orders WHERE amt > 50;",
+        "CREATE FLOW TABLE dt_aba FRESHNESS='1 second' AS SELECT id FROM orders WHERE amt > 50;",
     )?;
     let m_b = parse_models_sql(
-        "CREATE DYNAMIC TABLE dt_aba TARGET_LAG='1 second' AS SELECT id FROM orders WHERE amt <= 50;",
+        "CREATE FLOW TABLE dt_aba FRESHNESS='1 second' AS SELECT id FROM orders WHERE amt <= 50;",
     )?;
     let mut aba_state = Cat::from([("orders".into(), source_state(s2))]);
     let ra1 = controller.run_tick(
@@ -1421,9 +1420,8 @@ fn codex_p1_fail_closed_remote_sink_receipt_cas_target_optimize_and_signed_zero(
         }
     }
 
-    let model = parse_models_sql(
-        "CREATE DYNAMIC TABLE dt TARGET_LAG='1 second' AS SELECT id FROM orders;",
-    )?;
+    let model =
+        parse_models_sql("CREATE FLOW TABLE dt FRESHNESS='1 second' AS SELECT id FROM orders;")?;
 
     // 1a. Remote `s3://` sink fails closed (never silently skips lineage!)
     let remote_ctrl = FlockController::new(CascadeOrchestrator {
@@ -1697,7 +1695,7 @@ fn codex_p1_fail_closed_remote_sink_receipt_cas_target_optimize_and_signed_zero(
         false,
     );
     let f_model = parse_models_sql(
-        "CREATE DYNAMIC TABLE dt_f TARGET_LAG='1 second' AS SELECT id, x FROM floats;",
+        "CREATE FLOW TABLE dt_f FRESHNESS='1 second' AS SELECT id, x FROM floats;",
     )?;
     let mut f_state = Cat::from([(
         "floats".into(),
@@ -1792,7 +1790,7 @@ fn codex_p2_regressions_ast_quoting_self_join_cte_shadow_and_retry_key() -> Resu
 
     // 4. CTE shadowing `orders` pins ONLY inner physical `orders` and NOT outer CTE ref
     let cte_models = parse_models_sql(
-        "CREATE DYNAMIC TABLE dt TARGET_LAG='1 second' AS \
+        "CREATE FLOW TABLE dt FRESHNESS='1 second' AS \
          WITH orders AS (SELECT id FROM orders WHERE amt > 0) SELECT id FROM orders;",
     )?;
     let cte_plan = build_cascade_plan(
@@ -1809,8 +1807,8 @@ fn codex_p2_regressions_ast_quoting_self_join_cte_shadow_and_retry_key() -> Resu
 
     // 5. Pending parent with expired child watermark history forces safe FULL on child
     let pc_models = parse_models_sql(
-        "CREATE DYNAMIC TABLE p TARGET_LAG=DOWNSTREAM AS SELECT id, amt FROM orders;
-         CREATE DYNAMIC TABLE c TARGET_LAG='1 second' AS SELECT id, amt FROM p;",
+        "CREATE FLOW TABLE p FRESHNESS=DOWNSTREAM AS SELECT id, amt FROM orders;
+         CREATE FLOW TABLE c FRESHNESS='1 second' AS SELECT id, amt FROM p;",
     )?;
     let pc_cat = Cat::from([
         (
@@ -1890,9 +1888,9 @@ fn codex_p2_regressions_ast_quoting_self_join_cte_shadow_and_retry_key() -> Resu
         false,
     );
     let m_special = parse_models_sql(
-        "CREATE DYNAMIC TABLE dt_quoted TARGET_LAG='1 second' AS \
+        "CREATE FLOW TABLE dt_quoted FRESHNESS='1 second' AS \
            SELECT \"o x\".id, \"o x\".uid AS \"group\" FROM orders AS \"o x\";
-         CREATE DYNAMIC TABLE dt_gb_alias TARGET_LAG='1 second' AS \
+         CREATE FLOW TABLE dt_gb_alias FRESHNESS='1 second' AS \
            SELECT uid AS k, COUNT(*) AS n, SUM(amt) AS s FROM orders GROUP BY k;",
     )?;
     let mut state = Cat::from([("orders".into(), source_state(s1))]);
@@ -1986,9 +1984,8 @@ fn codex_p2_regressions_ast_quoting_self_join_cte_shadow_and_retry_key() -> Resu
         }
     }
 
-    let simple = parse_models_sql(
-        "CREATE DYNAMIC TABLE dt TARGET_LAG='1 second' AS SELECT id FROM orders;",
-    )?;
+    let simple =
+        parse_models_sql("CREATE FLOW TABLE dt FRESHNESS='1 second' AS SELECT id FROM orders;")?;
     let mut cat_timeout = Cat::from([("orders".into(), source_state(1))]);
     let timeout_ctrl = FlockController::new(CascadeOrchestrator {
         executor: FaultExec {

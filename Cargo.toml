@@ -19,7 +19,6 @@ resolver = "3"
 [workspace.package]
 description = "Incremental Dynamic Tables control plane and IVM orchestrator over Apache Iceberg"
 edition = "2024"
-homepage = "https://github.com/GeeseLabs/gooseflow"
 license = "Apache-2.0"
 readme = "README.md"
 repository = "https://github.com/GeeseLabs/gooseflow"

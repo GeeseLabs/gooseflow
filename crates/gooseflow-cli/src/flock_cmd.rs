@@ -626,7 +626,9 @@ pub fn run_flock_cli(subcmd: &str, extra: &[String]) -> FlockResult<Value> {
 mod tests {
     use std::io::Read;
     use std::io::Write;
+    use std::net::Shutdown;
     use std::net::TcpListener;
+    use std::net::TcpStream;
     use std::sync::Arc;
     use std::sync::Mutex;
     use std::thread;
@@ -635,6 +637,55 @@ mod tests {
 
     fn vec_str(items: &[&str]) -> Vec<String> {
         items.iter().map(|s| (*s).to_owned()).collect()
+    }
+
+    fn read_http_request(stream: &mut TcpStream) -> String {
+        stream
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        let mut raw = Vec::new();
+        let mut buf = [0u8; 4096];
+        let mut header_end: Option<usize> = None;
+        let mut content_length = 0usize;
+        loop {
+            if let Some(pos) = header_end
+                && raw.len() >= pos + 4 + content_length
+            {
+                break;
+            }
+            let n = stream.read(&mut buf).unwrap();
+            if n == 0 {
+                break;
+            }
+            raw.extend_from_slice(&buf[..n]);
+            if header_end.is_none()
+                && let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n")
+            {
+                header_end = Some(pos);
+                let headers = std::str::from_utf8(&raw[..pos]).unwrap();
+                for line in headers.lines().skip(1) {
+                    if let Some((k, v)) = line.split_once(':')
+                        && k.trim().eq_ignore_ascii_case("content-length")
+                    {
+                        content_length = v.trim().parse::<usize>().unwrap();
+                    }
+                }
+            }
+        }
+        String::from_utf8(raw).unwrap()
+    }
+
+    fn write_http_json_response(stream: &mut TcpStream, body: &str) {
+        write!(
+            stream,
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}",
+            body.len()
+        )
+        .unwrap();
+        stream.flush().unwrap();
+        let _ = stream.shutdown(Shutdown::Write);
+        let mut drain = [0u8; 64];
+        while matches!(stream.read(&mut drain), Ok(n) if n > 0) {}
     }
 
     fn write_iceberg_metadata_version(
@@ -727,9 +778,7 @@ mod tests {
         let server = thread::spawn(move || {
             for seq in 1..=3u64 {
                 let (mut s, _) = listener.accept().unwrap();
-                let mut buf = [0u8; 16384];
-                let n = s.read(&mut buf).unwrap();
-                let req = String::from_utf8_lossy(&buf[..n]).into_owned();
+                let req = read_http_request(&mut s);
                 captured_srv.lock().unwrap().push(req.clone());
                 let body = if req.starts_with("POST /api/v1/jobs/validate-workspace") {
                     r#"{"valid":true,"declarations":1}"#.to_owned()
@@ -738,12 +787,7 @@ mod tests {
                         r#"{{"job_id":{seq},"state":"SUCCEEDED","total_rows":42,"wall_ms":4.5}}"#
                     )
                 };
-                write!(
-                    s,
-                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
-                    body.len()
-                )
-                .unwrap();
+                write_http_json_response(&mut s, &body);
             }
         });
 
@@ -882,15 +926,9 @@ mod tests {
         let endpoint = format!("http://{}", listener.local_addr().unwrap());
         let server_thread = thread::spawn(move || {
             let (mut s, _) = listener.accept().unwrap();
-            let mut buf = [0u8; 16384];
-            let _ = s.read(&mut buf).unwrap();
+            let _ = read_http_request(&mut s);
             let body = r#"{"job_id":1,"state":"SUCCEEDED","total_rows":1,"wall_ms":1.0}"#;
-            write!(
-                s,
-                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
-                body.len()
-            )
-            .unwrap();
+            write_http_json_response(&mut s, body);
         });
         let up_res = run_flock_cli(
             "up",
@@ -994,15 +1032,9 @@ mod tests {
         let endpoint = format!("http://{}", listener.local_addr().unwrap());
         let server = thread::spawn(move || {
             let (mut s, _) = listener.accept().unwrap();
-            let mut buf = [0u8; 16384];
-            let _ = s.read(&mut buf).unwrap();
+            let _ = read_http_request(&mut s);
             let body = r#"{"job_id":7,"state":"SUCCEEDED","total_rows":10,"wall_ms":2.0}"#;
-            write!(
-                s,
-                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
-                body.len()
-            )
-            .unwrap();
+            write_http_json_response(&mut s, body);
         });
 
         let live = run_flock_cli(
@@ -1073,9 +1105,6 @@ mod tests {
     }
     #[test]
     fn missing_audit_count_blocks_publication_and_is_visible_in_status() -> FlockResult<()> {
-        use std::io::BufRead;
-        use std::io::BufReader;
-
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("state.json");
         let sql = dir.path().join("tables.sql");
@@ -1097,34 +1126,13 @@ mod tests {
             .enumerate()
             {
                 let (mut socket, _) = listener.accept().unwrap();
-                let mut reader = BufReader::new(&socket);
-                let size = reader
-                    .by_ref()
-                    .lines()
-                    .map(|l| l.unwrap())
-                    .take_while(|l| !l.is_empty())
-                    .find_map(|l| {
-                        l.strip_prefix("Content-Length: ")
-                            .map(|v| v.parse::<usize>().unwrap())
-                    })
-                    .unwrap();
-                for line in reader.by_ref().lines() {
-                    if line.unwrap().is_empty() {
-                        break;
-                    }
-                }
-                let mut buf = vec![0; size];
-                reader.read_exact(&mut buf).unwrap();
-                let request: Value = serde_json::from_slice(&buf).unwrap();
+                let raw_req = read_http_request(&mut socket);
+                let (_, req_body) = raw_req.split_once("\r\n\r\n").unwrap();
+                let request: Value = serde_json::from_str(req_body).unwrap();
                 if i == 1 {
                     assert_eq!(request["inputs"]["gf_candidate"], "job_A");
                 }
-                write!(
-                    socket,
-                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{body}",
-                    body.len()
-                )
-                .unwrap();
+                write_http_json_response(&mut socket, body);
             }
         });
         let args = vec_str(&[

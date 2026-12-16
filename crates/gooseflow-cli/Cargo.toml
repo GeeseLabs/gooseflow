@@ -15,7 +15,6 @@
 [package]
 description.workspace = true
 edition.workspace = true
-homepage.workspace = true
 license.workspace = true
 name = "gooseflow-cli"
 readme.workspace = true

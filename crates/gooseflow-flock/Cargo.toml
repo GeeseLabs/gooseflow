@@ -15,7 +15,6 @@
 [package]
 description = "GooseFlow Flock Client for Dynamic Table SQL planning, Z-set delta rewrites, and job orchestration"
 edition.workspace = true
-homepage.workspace = true
 license.workspace = true
 name = "gooseflow-flock"
 readme.workspace = true

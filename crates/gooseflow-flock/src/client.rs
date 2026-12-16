@@ -274,14 +274,11 @@ impl HttpFlockClient {
             head.push_str(&format!("Authorization: Bearer {tok}\r\n"));
         }
         head.push_str("\r\n");
+        let mut request_bytes = head.into_bytes();
+        request_bytes.extend_from_slice(payload);
         stream
-            .write_all(head.as_bytes())
-            .or_raise(|| FlockError::new("writing Flock HTTP request headers"))?;
-        if !payload.is_empty() {
-            stream
-                .write_all(payload)
-                .or_raise(|| FlockError::new("writing Flock HTTP request body"))?;
-        }
+            .write_all(&request_bytes)
+            .or_raise(|| FlockError::new("writing Flock HTTP request"))?;
         stream
             .flush()
             .or_raise(|| FlockError::new("flushing Flock HTTP request"))?;
@@ -551,9 +548,55 @@ mod tests {
     use std::collections::BTreeMap;
     use std::io::Read;
     use std::io::Write;
+    use std::net::Shutdown;
     use std::net::TcpListener;
+    use std::net::TcpStream;
     use std::thread;
     use std::time::Duration;
+
+    fn read_http_request(stream: &mut TcpStream) -> String {
+        stream
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        let mut raw = Vec::new();
+        let mut buf = [0u8; 4096];
+        let mut header_end: Option<usize> = None;
+        let mut content_length = 0usize;
+        loop {
+            if let Some(pos) = header_end
+                && raw.len() >= pos + 4 + content_length
+            {
+                break;
+            }
+            let n = stream.read(&mut buf).unwrap();
+            if n == 0 {
+                break;
+            }
+            raw.extend_from_slice(&buf[..n]);
+            if header_end.is_none()
+                && let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n")
+            {
+                header_end = Some(pos);
+                let headers = std::str::from_utf8(&raw[..pos]).unwrap();
+                for line in headers.lines().skip(1) {
+                    if let Some((k, v)) = line.split_once(':')
+                        && k.trim().eq_ignore_ascii_case("content-length")
+                    {
+                        content_length = v.trim().parse::<usize>().unwrap();
+                    }
+                }
+            }
+        }
+        String::from_utf8(raw).unwrap()
+    }
+
+    fn write_http_response(stream: &mut TcpStream, response: &str) {
+        stream.write_all(response.as_bytes()).unwrap();
+        stream.flush().unwrap();
+        let _ = stream.shutdown(Shutdown::Write);
+        let mut drain = [0u8; 64];
+        while matches!(stream.read(&mut drain), Ok(n) if n > 0) {}
+    }
 
     use crate::cascade::*;
     use crate::client::*;
@@ -746,32 +789,31 @@ mod tests {
         let server = thread::spawn(move || {
             // 1. Accept POST /api/v1/jobs -> return 202 RUNNING
             let (mut s1, _) = listener.accept().unwrap();
-            let mut buf = [0u8; 4096];
-            let n = s1.read(&mut buf).unwrap();
-            let req1 = String::from_utf8_lossy(&buf[..n]);
+            let req1 = read_http_request(&mut s1);
             assert!(req1.starts_with("POST /api/v1/jobs HTTP/1.1"));
             assert!(req1.contains("X-Tenant-Id: gooseflow-p0"));
             let body1 = r#"{"job_id":42,"state":"RUNNING","tenant_id":"gooseflow-p0"}"#;
-            write!(
-                s1,
-                "HTTP/1.1 202 Accepted\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body1}",
-                body1.len()
-            )
-            .unwrap();
+            write_http_response(
+                &mut s1,
+                &format!(
+                    "HTTP/1.1 202 Accepted\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body1}",
+                    body1.len()
+                ),
+            );
             drop(s1);
 
             // 2. Accept GET /api/v1/jobs/42?wait_ms=... -> return 200 SUCCEEDED
             let (mut s2, _) = listener.accept().unwrap();
-            let n = s2.read(&mut buf).unwrap();
-            let req2 = String::from_utf8_lossy(&buf[..n]);
+            let req2 = read_http_request(&mut s2);
             assert!(req2.starts_with("GET /api/v1/jobs/42?wait_ms="));
             let body2 = r#"{"job_id":42,"state":"SUCCEEDED","tenant_id":"gooseflow-p0","total_rows":128,"wall_ms":12.5}"#;
-            write!(
-                s2,
-                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body2}",
-                body2.len()
-            )
-            .unwrap();
+            write_http_response(
+                &mut s2,
+                &format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body2}",
+                    body2.len()
+                ),
+            );
         });
 
         let client =
@@ -1027,17 +1069,17 @@ mod tests {
         let addr = listener.local_addr().unwrap();
         let server = thread::spawn(move || {
             let (mut s, _) = listener.accept().unwrap();
-            let mut buf = [0u8; 4096];
-            let _ = s.read(&mut buf).unwrap();
+            let _ = read_http_request(&mut s);
             let p1 = r#"{"job_id":99,"state":"#;
             let p2 = r#""SUCCEEDED","total_rows":7,"wall_ms":3.25}"#;
-            write!(
-                s,
-                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\n\r\n{:x}\r\n{p1}\r\n{:x};ext=1\r\n{p2}\r\n0\r\nX-Trailer: ok\r\n\r\n",
-                p1.len(),
-                p2.len()
-            )
-            .unwrap();
+            write_http_response(
+                &mut s,
+                &format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\nTransfer-Encoding: chunked\r\n\r\n{:x}\r\n{p1}\r\n{:x};ext=1\r\n{p2}\r\n0\r\nX-Trailer: ok\r\n\r\n",
+                    p1.len(),
+                    p2.len()
+                ),
+            );
         });
 
         let client =

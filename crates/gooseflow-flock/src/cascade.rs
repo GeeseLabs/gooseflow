@@ -614,6 +614,7 @@ pub fn build_cascade_plan(
     // 5. Determine which DTs need a refresh wave and their exact refresh mode + SQL.
     let mut blockers = BTreeMap::<String, String>::new();
     let mut planned_modes: BTreeMap<String, CascadeMode> = BTreeMap::new();
+    let mut compaction_advanced: BTreeSet<String> = BTreeSet::new();
     let mut waves = Vec::new();
     for name in &topo {
         let m = by_name[name];
@@ -772,13 +773,19 @@ pub fn build_cascade_plan(
             max_upstream_change_pct,
         );
 
+        let upstream_compaction_advanced = canon_sources
+            .iter()
+            .any(|s| compaction_advanced.contains(s));
         let watermark_advance_only = mode_reason.mode == CascadeMode::NoOp
-            && any_upstream_advanced
+            && (any_upstream_advanced || upstream_compaction_advanced)
             && all_compaction_only
             && self_state.current_snapshot_id.is_some()
             && !self_state.force_full_recompute
             && !query_changed
             && !missing_target_lineage;
+        if watermark_advance_only {
+            compaction_advanced.insert(name.clone());
+        }
 
         if self_state.force_full_recompute {
             mode_reason = CascadeModeReason {

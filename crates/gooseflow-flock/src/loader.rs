@@ -184,16 +184,6 @@ pub fn load_catalog_state_file(path: &Path) -> Result<BTreeMap<String, TableCata
     Ok(state)
 }
 
-fn write_and_sync_file(path: &Path, bytes: &[u8]) -> Result<()> {
-    let mut file = std::fs::File::create(path)
-        .or_raise(|| FlockError::new(format!("creating temporary file {}", path.display())))?;
-    file.write_all(bytes)
-        .or_raise(|| FlockError::new(format!("writing temporary file {}", path.display())))?;
-    file.sync_all()
-        .or_raise(|| FlockError::new(format!("syncing temporary file {}", path.display())))?;
-    Ok(())
-}
-
 fn sync_directory(dir: &Path) {
     if let Ok(handle) = std::fs::File::open(dir) {
         let _ = handle.sync_all();
@@ -201,8 +191,8 @@ fn sync_directory(dir: &Path) {
 }
 
 /// Atomically and durably writes a JSON map of `table_name -> TableCatalogState`
-/// via write + `sync_all()` + rename + parent-directory fsync so interrupted runs
-/// never leave torn state.
+/// via `O_CREAT | O_EXCL` uniquely named temp file + `sync_all()` + atomic rename
+/// + parent-directory fsync so concurrent or interrupted runs never tear state.
 pub fn save_catalog_state_file_atomic(
     path: &Path,
     state: &BTreeMap<String, TableCatalogState>,
@@ -217,8 +207,9 @@ pub fn save_catalog_state_file_atomic(
     }
     let bytes = serde_json::to_vec_pretty(state)
         .or_raise(|| FlockError::new("serializing catalog state JSON"))?;
-    let tmp = path.with_extension(format!("json.tmp.{}", std::process::id()));
-    write_and_sync_file(&tmp, &bytes)?;
+    let seq = TMP_FILE_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let tmp = path.with_extension(format!("json.tmp.{}.{seq}", std::process::id()));
+    write_and_sync_new_file(&tmp, &bytes)?;
     std::fs::rename(&tmp, path).or_raise(|| {
         let _ = std::fs::remove_file(&tmp);
         FlockError::new(format!(

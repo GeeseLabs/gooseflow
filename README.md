@@ -1,5 +1,9 @@
 # GooseFlow
 
+> [!WARNING]
+> **Work in Progress — Early Development (Not Production Ready).**
+> GooseFlow is under active construction. End-to-end Iceberg materialization, Flock protocol execution, incremental rewrite correctness, and CLI ergonomics are actively being completed and hardened. APIs, CLI flags, SQL syntax, and on-disk state formats may change without notice.
+
 **Incremental dataflow and Dynamic Tables over Apache Iceberg.**
 
 GooseFlow maintains declarative, continuously refreshed materialized views ("Dynamic Tables") directly on open **Apache Iceberg v2/v3** tables. It pairs a narrow, mathematically exact **DBSP Z-set incremental engine** with an automatic **cost- and operator-driven full-refresh fallback** (`REFRESH_MODE = AUTO`), closing the open-lakehouse loop:

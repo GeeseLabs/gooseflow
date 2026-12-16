@@ -52,15 +52,24 @@ use gooseflow_flock::FlockJobRequest;
 use gooseflow_flock::FlockJobState;
 use gooseflow_flock::FlockSinkSummary;
 use gooseflow_flock::HttpFlockClient;
+use gooseflow_flock::IcebergLineageSummary;
+use gooseflow_flock::InMemoryFlockExecutor;
+use gooseflow_flock::QueryKind;
 use gooseflow_flock::Result;
+use gooseflow_flock::SnapshotSummaryEntry;
 use gooseflow_flock::TableCatalogState;
 use gooseflow_flock::TenantPriorityMap;
 use gooseflow_flock::UpstreamTransition;
 use gooseflow_flock::WarehouseLayout;
+use gooseflow_flock::advance_iceberg_watermark_metadata;
 use gooseflow_flock::build_cascade_plan;
 use gooseflow_flock::catalog_state_from_iceberg_metadata;
+use gooseflow_flock::commit_iceberg_lineage_summary;
 use gooseflow_flock::load_local_iceberg_metadata;
+use gooseflow_flock::load_local_iceberg_metadata_versioned;
 use gooseflow_flock::parse_models_sql;
+use gooseflow_flock::sql_ast::classify_query_ast;
+use gooseflow_flock::sql_ast::parse_select_query;
 
 type Data = Vec<Vec<ScalarValue>>;
 type Cat = BTreeMap<String, TableCatalogState>;
@@ -75,6 +84,7 @@ struct EmbeddedFlockExecutor {
     warehouse_dir: PathBuf,
     next_job_id: AtomicU64,
     results: Mutex<BTreeMap<String, (Schema, Vec<RowVector>)>>,
+    submitted: Mutex<Vec<FlockJobRequest>>,
 }
 
 impl EmbeddedFlockExecutor {
@@ -94,6 +104,7 @@ impl EmbeddedFlockExecutor {
             warehouse_dir,
             next_job_id: AtomicU64::new(1),
             results: Mutex::new(BTreeMap::new()),
+            submitted: Mutex::new(Vec::new()),
         }
     }
 
@@ -118,6 +129,7 @@ impl EmbeddedFlockExecutor {
 
 impl FlockExecutor for EmbeddedFlockExecutor {
     fn submit(&self, req: &FlockJobRequest) -> Result<FlockJobRecord> {
+        self.submitted.lock().unwrap().push(req.clone());
         let job_id = self.next_job_id.fetch_add(1, Ordering::SeqCst);
         let mut ctx = self.ctx.lock().unwrap();
         for (alias, input) in &req.inputs {
@@ -357,7 +369,9 @@ fn apply_zset(old: &Data, output: Batch, mode: CascadeMode) -> std::result::Resu
         return Ok(rows);
     }
     let cols: Vec<_> = s.fields().iter().map(|f| f.name.as_str()).collect();
-    if cols.last() != Some(&"_weight") || cols.iter().filter(|n| **n == "_weight").count() != 1 {
+    if cols.last() != Some(&"__gf_zset_weight")
+        || cols.iter().filter(|n| **n == "__gf_zset_weight").count() != 1
+    {
         return Err(format!("bad_delta_schema={cols:?}"));
     }
     let mut counts: BTreeMap<_, (Vec<ScalarValue>, i64)> = BTreeMap::new();
@@ -785,13 +799,26 @@ fn true_compaction_history_walk_and_watermark_advance() -> Result<()> {
     })
     .with_warehouse_layout(layout);
 
+    // First materialize `dt` at snapshot `b` so a real local Iceberg table exists on disk.
+    let mut cat_init = Cat::from([("orders".into(), source_state(b))]);
+    let r_init = controller.run_tick(
+        1,
+        &["orders"],
+        &model,
+        &mut cat_init,
+        10_000,
+        &FlockControlOptions::default(),
+    )?;
+    assert_eq!(r_init.executed.len(), 1);
+    let dt_snap = cat_init["dt"].current_snapshot_id.unwrap();
+
     // Case 1: Pure compaction (`prev == b`, only replace snapshot in `(b, head]`)
     let mut cat_pure = Cat::from([
         ("orders".into(), head.clone()),
-        ("dt".into(), target_state(71, &[("orders", b)])),
+        ("dt".into(), cat_init["dt"].clone()),
     ]);
     let r1 = controller.run_tick(
-        1,
+        2,
         &["orders"],
         &model,
         &mut cat_pure,
@@ -808,12 +835,21 @@ fn true_compaction_history_walk_and_watermark_advance() -> Result<()> {
         head.current_snapshot_id,
         "pure compaction must advance watermark to compaction head"
     );
+    // Verify the on-disk Iceberg metadata of `dt` also persisted the advanced watermark!
+    let dt_meta_after = catalog_state_from_iceberg_metadata(
+        &load_local_iceberg_metadata(&dir.path().join("dt"))?.unwrap(),
+    );
+    assert_eq!(dt_meta_after.current_snapshot_id, Some(dt_snap));
+    assert_eq!(
+        dt_meta_after.upstream_watermarks.get("orders").copied(),
+        head.current_snapshot_id
+    );
 
     // Case 2: Unconsumed append hidden before OPTIMIZE (`prev == a`, interval `(a, head]` contains
     // `b`!)
     let mut cat_missed = Cat::from([
         ("orders".into(), head.clone()),
-        ("dt".into(), target_state(71, &[("orders", a)])),
+        ("dt".into(), target_state(dt_snap, &[("orders", a)])),
     ]);
     let r2 = controller.run_tick(
         1,
@@ -1075,6 +1111,933 @@ fn same_wave_full_parent_strict_incremental_and_monotonic_clock() -> Result<()> 
     )?;
     assert_eq!(pc_cat["p"].last_refresh_ms, Some(14_000));
     assert_eq!(pc_cat["c"].last_refresh_ms, Some(14_000));
+    Ok(())
+}
+
+/// Regression suite covering P1 findings:
+/// - Case-insensitive base-table collision rejection
+/// - Expression subqueries (`IN (SELECT ...)`, `EXISTS`) tracked & snapshot-pinned
+/// - Empty `snapshot_history` refuses metadata-only `CompactionOnly` skip
+/// - `UNION ALL` wildcard-followed-by-expression degrades to `FULL` (exact parity)
+/// - User `_weight` column preserved intact; reserved `__gf_zset_weight` degrades to `FULL`
+/// - Model edit `A -> B -> A` gets distinct idempotency keys & publishes fresh snapshot
+/// - Unchecked refresh runs in ONE direct server-side CTAS job (no `gf_candidate` cap)
+/// - Volatile functions (`CURRENT_TIMESTAMP`, `RANDOM()`) degrade to `FULL`
+#[test]
+fn codex_p1_regressions_collision_subqueries_weight_union_volatile_and_aba_edit() -> Result<()> {
+    // 1. Case-insensitive base-table collision rejected!
+    let collide = parse_models_sql(
+        "CREATE DYNAMIC TABLE ORDERS TARGET_LAG='1 second' AS SELECT id FROM orders;",
+    )?;
+    let err = build_cascade_plan(&["orders"], &collide, &Cat::new()).unwrap_err();
+    assert!(
+        err.to_string().contains("collides with base table"),
+        "unexpected error: {err}"
+    );
+
+    // 2. Expression subqueries (`IN (SELECT ...)`, `EXISTS`, scalar) tracked AND pinned!
+    let subq_models = parse_models_sql(
+        "CREATE DYNAMIC TABLE dt TARGET_LAG='1 second' AS \
+         SELECT id, amt FROM orders WHERE uid IN (SELECT uid FROM dim);",
+    )?;
+    let subq_cat = Cat::from([
+        ("orders".into(), source_state(10)),
+        ("dim".into(), source_state(20)),
+    ]);
+    let subq_plan = build_cascade_plan(&["orders", "dim"], &subq_models, &subq_cat)?;
+    assert_eq!(subq_plan.waves[0].pinned_sources.len(), 2);
+    assert!(
+        subq_plan.waves[0].sql.contains("orders VERSION AS OF 10"),
+        "{}",
+        subq_plan.waves[0].sql
+    );
+    assert!(
+        subq_plan.waves[0].sql.contains("dim VERSION AS OF 20"),
+        "{}",
+        subq_plan.waves[0].sql
+    );
+
+    // 3. Empty `snapshot_history` MUST NOT authorize metadata-only `CompactionOnly` skip!
+    let comp_models = parse_models_sql(
+        "CREATE DYNAMIC TABLE dt TARGET_LAG='1 second' AS SELECT id FROM orders;",
+    )?;
+    let comp_cat = Cat::from([
+        (
+            "orders".into(),
+            TableCatalogState {
+                current_snapshot_id: Some(11),
+                last_transition: UpstreamTransition::CompactionOnly,
+                snapshot_history: Vec::new(),
+                ..Default::default()
+            },
+        ),
+        ("dt".into(), target_state(5, &[("orders", 10)])),
+    ]);
+    let comp_plan = build_cascade_plan(&["orders"], &comp_models, &comp_cat)?;
+    assert_ne!(
+        comp_plan.waves[0].mode.mode,
+        CascadeMode::NoOp,
+        "empty snapshot_history must never skip as CompactionOnly"
+    );
+
+    // 4. Volatile functions degrade to FULL!
+    for volatile_sql in [
+        "SELECT id, CURRENT_TIMESTAMP AS ts FROM orders",
+        "SELECT id, NOW() AS ts FROM orders",
+        "SELECT id, RANDOM() AS r FROM orders",
+        "SELECT id, UUID() AS u FROM orders",
+    ] {
+        let q = parse_select_query(volatile_sql)?;
+        assert_eq!(
+            classify_query_ast(&q).kind,
+            QueryKind::FullOnly,
+            "expected FullOnly for volatile query `{volatile_sql}`"
+        );
+    }
+
+    // 5. Real embedded Iceberg execution:
+    //    - User `_weight` column preserved across incremental append!
+    //    - Unchecked wave executes in ONE direct CTAS job (empty `inputs`)!
+    //    - `UNION ALL` with `SELECT *, 10 AS k` degrades to FULL with exact parity!
+    //    - Model edit `A -> B -> A` submits a fresh CTAS with distinct idempotency key!
+    let dir = tempfile::tempdir().unwrap();
+    let exec = EmbeddedFlockExecutor::new(dir.path().to_path_buf());
+    let layout = exec.warehouse_layout();
+    let controller = FlockController::new(CascadeOrchestrator {
+        executor: exec,
+        tenant_map: TenantPriorityMap::default(),
+        workspace_dsl: None,
+    })
+    .with_warehouse_layout(layout);
+
+    let s1 = save_iceberg(
+        &mut controller.orchestrator.executor.ctx.lock().unwrap(),
+        dir.path(),
+        "orders",
+        &columns(),
+        &triple_rows(&[(1, Some(10), Some(42)), (2, Some(20), Some(99))]),
+        false,
+    );
+
+    let m_weight = parse_models_sql(
+        "CREATE DYNAMIC TABLE dt_w TARGET_LAG='1 second' AS SELECT id, amt AS _weight FROM orders;",
+    )?;
+    let mut state = Cat::from([("orders".into(), source_state(s1))]);
+    let r1 = controller.run_tick(
+        1,
+        &["orders"],
+        &m_weight,
+        &mut state,
+        10_000,
+        &FlockControlOptions::default(),
+    )?;
+    assert_eq!(r1.executed.len(), 1);
+    {
+        let submitted = controller.orchestrator.executor.submitted.lock().unwrap();
+        assert_eq!(
+            submitted.len(),
+            1,
+            "unchecked wave must submit ONE direct CTAS job"
+        );
+        assert!(submitted[0].inputs.is_empty());
+        assert!(submitted[0].sql.starts_with("CREATE OR REPLACE TABLE dt_w"));
+    }
+
+    let s2 = save_iceberg(
+        &mut controller.orchestrator.executor.ctx.lock().unwrap(),
+        dir.path(),
+        "orders",
+        &columns(),
+        &triple_rows(&[(3, Some(30), Some(77))]),
+        true,
+    );
+    state.insert(
+        "orders".into(),
+        catalog_state_from_iceberg_metadata(
+            &load_local_iceberg_metadata(&dir.path().join("orders"))?.unwrap(),
+        ),
+    );
+    let r2 = controller.run_tick(
+        2,
+        &["orders"],
+        &m_weight,
+        &mut state,
+        20_000,
+        &FlockControlOptions::default(),
+    )?;
+    assert_eq!(r2.executed[0].mode, CascadeMode::IncrementalDelta);
+    {
+        let submitted = controller.orchestrator.executor.submitted.lock().unwrap();
+        assert_eq!(
+            submitted.len(),
+            2,
+            "unchecked incremental wave must also run as ONE direct CTAS job"
+        );
+        assert!(submitted[1].inputs.is_empty());
+    }
+    let got_w = controller
+        .orchestrator
+        .executor
+        .query_rows("SELECT id, _weight FROM dt_w ORDER BY id");
+    let exp_w = controller
+        .orchestrator
+        .executor
+        .query_rows("SELECT id, amt AS _weight FROM orders ORDER BY id");
+    assert_eq!(bag(&got_w), bag(&exp_w), "user `_weight` column corrupted!");
+
+    // Reserved internal weight column degrades to FULL cleanly
+    let q_res = parse_select_query("SELECT id, amt AS __gf_zset_weight FROM orders")?;
+    assert_eq!(classify_query_ast(&q_res).kind, QueryKind::FullOnly);
+
+    // `UNION ALL` with `SELECT *, 10 AS k` degrades to FULL and matches exact parity
+    let m_union = parse_models_sql(
+        "CREATE DYNAMIC TABLE dt_u TARGET_LAG='1 second' AS \
+         SELECT *, 10 AS k FROM orders UNION ALL SELECT id, uid, amt, 20 AS k FROM orders;",
+    )?;
+    assert_eq!(m_union[0].capability.kind, QueryKind::FullOnly);
+    let mut u_state = Cat::from([("orders".into(), source_state(s2))]);
+    let ru = controller.run_tick(
+        1,
+        &["orders"],
+        &m_union,
+        &mut u_state,
+        30_000,
+        &FlockControlOptions::default(),
+    )?;
+    assert_eq!(ru.executed[0].mode, CascadeMode::Full);
+    let got_u = controller
+        .orchestrator
+        .executor
+        .query_rows("SELECT * FROM dt_u");
+    let exp_u = controller.orchestrator.executor.query_rows(
+        "SELECT *, 10 AS k FROM orders UNION ALL SELECT id, uid, amt, 20 AS k FROM orders",
+    );
+    assert_eq!(bag(&got_u), bag(&exp_u));
+
+    // Model edit A -> B -> A must produce distinct idempotency keys and fresh publish
+    let m_a = parse_models_sql(
+        "CREATE DYNAMIC TABLE dt_aba TARGET_LAG='1 second' AS SELECT id FROM orders WHERE amt > 50;",
+    )?;
+    let m_b = parse_models_sql(
+        "CREATE DYNAMIC TABLE dt_aba TARGET_LAG='1 second' AS SELECT id FROM orders WHERE amt <= 50;",
+    )?;
+    let mut aba_state = Cat::from([("orders".into(), source_state(s2))]);
+    let ra1 = controller.run_tick(
+        1,
+        &["orders"],
+        &m_a,
+        &mut aba_state,
+        10_000,
+        &FlockControlOptions::default(),
+    )?;
+    let rb = controller.run_tick(
+        2,
+        &["orders"],
+        &m_b,
+        &mut aba_state,
+        20_000,
+        &FlockControlOptions::default(),
+    )?;
+    let ra2 = controller.run_tick(
+        3,
+        &["orders"],
+        &m_a,
+        &mut aba_state,
+        30_000,
+        &FlockControlOptions::default(),
+    )?;
+    assert_ne!(
+        ra1.executed[0].committed_snapshot_id,
+        ra2.executed[0].committed_snapshot_id
+    );
+    assert_ne!(
+        rb.executed[0].committed_snapshot_id,
+        ra2.executed[0].committed_snapshot_id
+    );
+    let key_a1 = ra1.executed[0]
+        .lineage
+        .as_ref()
+        .unwrap()
+        .properties
+        .get("gooseflow.idempotency_key")
+        .unwrap();
+    let key_a2 = ra2.executed[0]
+        .lineage
+        .as_ref()
+        .unwrap()
+        .properties
+        .get("gooseflow.idempotency_key")
+        .unwrap();
+    assert_ne!(
+        key_a1, key_a2,
+        "A -> B -> A must not collide idempotency keys"
+    );
+    let got_aba = controller
+        .orchestrator
+        .executor
+        .query_rows("SELECT id FROM dt_aba ORDER BY id");
+    let exp_aba = controller
+        .orchestrator
+        .executor
+        .query_rows("SELECT id FROM orders WHERE amt > 50 ORDER BY id");
+    assert_eq!(bag(&got_aba), bag(&exp_aba));
+    Ok(())
+}
+
+/// Regression suite covering P1 fail-closed publication, CAS, external target
+/// `OPTIMIZE` / `INSERT OVERWRITE`, and bit-exact floating-point signed-zero parity.
+#[test]
+fn codex_p1_fail_closed_remote_sink_receipt_cas_target_optimize_and_signed_zero() -> Result<()> {
+    // 1. Remote sink (`s3://...`), missing `snapshot_id`, and unchanged `snapshot_id` all fail
+    //    closed!
+    struct CustomSinkExec {
+        sink: Option<FlockSinkSummary>,
+    }
+    impl FlockExecutor for CustomSinkExec {
+        fn submit(&self, req: &FlockJobRequest) -> Result<FlockJobRecord> {
+            Ok(FlockJobRecord {
+                job_id: "job-1".into(),
+                state: FlockJobState::Succeeded,
+                tenant_id: req.tenant_id.clone().unwrap_or_default(),
+                sql: req.sql.clone(),
+                idempotency_key: req.idempotency_key.clone(),
+                total_rows: 1,
+                bytes_scanned: 0,
+                pruned_files: 0,
+                needed_workers: 1,
+                wall_ms: 1.0,
+                columns: Vec::new(),
+                sink_summary: self.sink.clone(),
+                result_uri: None,
+                error: None,
+                error_code: None,
+            })
+        }
+        fn poll(&self, _id: &str, _w: u64, _t: Option<&str>) -> Result<FlockJobRecord> {
+            unreachable!()
+        }
+        fn cancel(&self, _id: &str, _t: Option<&str>) -> Result<FlockJobRecord> {
+            unreachable!()
+        }
+    }
+
+    let model = parse_models_sql(
+        "CREATE DYNAMIC TABLE dt TARGET_LAG='1 second' AS SELECT id FROM orders;",
+    )?;
+
+    // 1a. Remote `s3://` sink fails closed (never silently skips lineage!)
+    let remote_ctrl = FlockController::new(CascadeOrchestrator {
+        executor: CustomSinkExec {
+            sink: Some(FlockSinkSummary {
+                target_path: Some("s3://bucket/warehouse/dt".into()),
+                snapshot_id: Some(9001),
+                rows_written: 1,
+                files_written: 1,
+                bytes_written: 100,
+                format_version: Some(3),
+            }),
+        },
+        tenant_map: TenantPriorityMap::default(),
+        workspace_dsl: None,
+    });
+    let mut cat_remote = Cat::from([("orders".into(), source_state(1))]);
+    let err_remote = remote_ctrl
+        .run_tick(
+            1,
+            &["orders"],
+            &model,
+            &mut cat_remote,
+            10_000,
+            &FlockControlOptions::default(),
+        )
+        .unwrap_err();
+    assert!(
+        err_remote.to_string().contains("remote sink"),
+        "expected fail-closed remote sink error, got: {err_remote}"
+    );
+    assert!(cat_remote["dt"].current_snapshot_id.is_none());
+
+    // 1b. Missing `sink_summary.snapshot_id` fails closed!
+    let missing_ctrl = FlockController::new(CascadeOrchestrator {
+        executor: CustomSinkExec { sink: None },
+        tenant_map: TenantPriorityMap::default(),
+        workspace_dsl: None,
+    });
+    let mut cat_missing = Cat::from([("orders".into(), source_state(1))]);
+    let err_missing = missing_ctrl
+        .run_tick(
+            1,
+            &["orders"],
+            &model,
+            &mut cat_missing,
+            10_000,
+            &FlockControlOptions::default(),
+        )
+        .unwrap_err();
+    assert!(
+        err_missing.to_string().contains("snapshot_id"),
+        "expected missing snapshot receipt error, got: {err_missing}"
+    );
+
+    // 1c. Unchanged `sink_summary.snapshot_id == target_prev_snapshot_id` fails closed!
+    let unchanged_ctrl = FlockController::new(CascadeOrchestrator {
+        executor: CustomSinkExec {
+            sink: Some(FlockSinkSummary {
+                target_path: None,
+                snapshot_id: Some(77),
+                rows_written: 1,
+                files_written: 1,
+                bytes_written: 100,
+                format_version: Some(3),
+            }),
+        },
+        tenant_map: TenantPriorityMap::default(),
+        workspace_dsl: None,
+    });
+    let mut cat_unchanged = Cat::from([
+        ("orders".into(), source_state(2)),
+        (
+            "dt".into(),
+            TableCatalogState {
+                current_snapshot_id: Some(77),
+                upstream_watermarks: BTreeMap::from([("orders".into(), 1)]),
+                force_full_recompute: true,
+                ..Default::default()
+            },
+        ),
+    ]);
+    let err_unchanged = unchanged_ctrl
+        .run_tick(
+            1,
+            &["orders"],
+            &model,
+            &mut cat_unchanged,
+            10_000,
+            &FlockControlOptions::default(),
+        )
+        .unwrap_err();
+    assert!(
+        err_unchanged.to_string().contains("unchanged snapshot ID"),
+        "expected unchanged snapshot error, got: {err_unchanged}"
+    );
+
+    // 2. Non-overwriting CAS for local metadata & NOOP expected-head check!
+    let dir = tempfile::tempdir().unwrap();
+    let exec = EmbeddedFlockExecutor::new(dir.path().to_path_buf());
+    let layout = exec.warehouse_layout();
+    let controller = FlockController::new(CascadeOrchestrator {
+        executor: exec,
+        tenant_map: TenantPriorityMap::default(),
+        workspace_dsl: None,
+    })
+    .with_warehouse_layout(layout);
+
+    let s1 = save_iceberg(
+        &mut controller.orchestrator.executor.ctx.lock().unwrap(),
+        dir.path(),
+        "orders",
+        &columns(),
+        &triple_rows(&[(1, Some(10), Some(5)), (2, Some(20), Some(10))]),
+        false,
+    );
+    let mut state = Cat::from([("orders".into(), source_state(s1))]);
+    controller.run_tick(
+        1,
+        &["orders"],
+        &model,
+        &mut state,
+        10_000,
+        &FlockControlOptions::default(),
+    )?;
+    let dt_dir = dir.path().join("dt");
+    let (cur_ver, _) = load_local_iceberg_metadata_versioned(&dt_dir)?.unwrap();
+    let dt_snap = state["dt"].current_snapshot_id.unwrap();
+
+    // Wrong expected snapshot on NOOP watermark advance MUST fail closed!
+    assert!(
+        advance_iceberg_watermark_metadata(
+            &dt_dir,
+            dt_snap + 999,
+            &BTreeMap::from([("orders".into(), s1)]),
+            &BTreeMap::from([("orders".into(), s1)]),
+            &model[0].query_hash(),
+        )
+        .is_err()
+    );
+
+    // Pre-create conflicting `v<cur_ver+1>.metadata.json` -> hard_link CAS MUST NOT overwrite it!
+    let conflict_path = dt_dir
+        .join("metadata")
+        .join(format!("v{}.metadata.json", cur_ver + 1));
+    std::fs::write(&conflict_path, b"SENTINEL_CONCURRENT_WRITER").unwrap();
+    let dummy_lineage = IcebergLineageSummary::build(
+        &BTreeMap::from([("orders".into(), s1)]),
+        &BTreeMap::from([("orders".into(), s1)]),
+        CascadeMode::Full,
+        "j1",
+        "k1",
+        &model[0].query_hash(),
+    );
+    assert!(commit_iceberg_lineage_summary(&dt_dir, dt_snap, &dummy_lineage).is_err());
+    assert_eq!(
+        std::fs::read(&conflict_path).unwrap(),
+        b"SENTINEL_CONCURRENT_WRITER",
+        "CAS failure must never overwrite existing metadata version file"
+    );
+    std::fs::remove_file(&conflict_path).unwrap();
+
+    // 3. External `OPTIMIZE TABLE dt (DATA, FORCE)` recovers lineage & refreshes accurately!
+    {
+        let mut ctx = controller.orchestrator.executor.ctx.lock().unwrap();
+        ctx.execute_etl_sql("OPTIMIZE TABLE dt (DATA, FORCE)")
+            .unwrap();
+        ctx.register_iceberg("dt", &dt_dir, None).unwrap();
+    }
+    let dt_after_opt =
+        catalog_state_from_iceberg_metadata(&load_local_iceberg_metadata(&dt_dir)?.unwrap());
+    assert_eq!(
+        dt_after_opt.upstream_watermarks.get("orders"),
+        Some(&s1),
+        "compacted target must recover upstream watermark from pre-compaction ancestor"
+    );
+    assert_eq!(dt_after_opt.query_hash, Some(model[0].query_hash()));
+
+    let _s2 = save_iceberg(
+        &mut controller.orchestrator.executor.ctx.lock().unwrap(),
+        dir.path(),
+        "orders",
+        &columns(),
+        &triple_rows(&[(3, Some(30), Some(15))]),
+        true,
+    );
+    let mut state_after_opt = Cat::from([
+        (
+            "orders".into(),
+            catalog_state_from_iceberg_metadata(
+                &load_local_iceberg_metadata(&dir.path().join("orders"))?.unwrap(),
+            ),
+        ),
+        ("dt".into(), dt_after_opt),
+    ]);
+    let r_opt = controller.run_tick(
+        2,
+        &["orders"],
+        &model,
+        &mut state_after_opt,
+        gooseflow_flock::current_utc_ms() + 10_000,
+        &FlockControlOptions::default(),
+    )?;
+    assert_eq!(r_opt.executed[0].mode, CascadeMode::IncrementalDelta);
+    let got_opt = controller
+        .orchestrator
+        .executor
+        .query_rows("SELECT id FROM dt ORDER BY id");
+    let exp_opt = controller
+        .orchestrator
+        .executor
+        .query_rows("SELECT id FROM orders ORDER BY id");
+    assert_eq!(
+        bag(&got_opt),
+        bag(&exp_opt),
+        "OPTIMIZE TABLE dt must not duplicate rows on subsequent incremental refresh"
+    );
+
+    // 4. External `INSERT OVERWRITE dt` invalidates lineage -> forces FULL rebuild!
+    {
+        let mut ctx = controller.orchestrator.executor.ctx.lock().unwrap();
+        ctx.execute_etl_sql("INSERT OVERWRITE dt SELECT CAST(999 AS BIGINT) AS id")
+            .unwrap();
+        ctx.register_iceberg("dt", &dt_dir, None).unwrap();
+    }
+    let dt_tampered =
+        catalog_state_from_iceberg_metadata(&load_local_iceberg_metadata(&dt_dir)?.unwrap());
+    assert!(
+        dt_tampered.query_hash.is_none() && dt_tampered.upstream_watermarks.is_empty(),
+        "external logical overwrite must invalidate GooseFlow lineage"
+    );
+    let mut state_tampered = Cat::from([
+        (
+            "orders".into(),
+            catalog_state_from_iceberg_metadata(
+                &load_local_iceberg_metadata(&dir.path().join("orders"))?.unwrap(),
+            ),
+        ),
+        ("dt".into(), dt_tampered),
+    ]);
+    let r_rebuild = controller.run_tick(
+        3,
+        &["orders"],
+        &model,
+        &mut state_tampered,
+        gooseflow_flock::current_utc_ms() + 20_000,
+        &FlockControlOptions::default(),
+    )?;
+    assert_eq!(
+        r_rebuild.executed[0].mode,
+        CascadeMode::Full,
+        "external overwrite must force FULL rebuild"
+    );
+    let got_rebuild = controller
+        .orchestrator
+        .executor
+        .query_rows("SELECT id FROM dt ORDER BY id");
+    assert_eq!(bag(&got_rebuild), bag(&exp_opt));
+
+    // 5. Floating-point signed-zero (`+0.0` vs `-0.0`) degrades to FULL & preserves exact bits!
+    let flt_schema = Schema::new(vec![
+        Field::new("id", DataType::Int64, false),
+        Field::new("x", DataType::Float64, true),
+    ]);
+    let f1 = save_iceberg(
+        &mut controller.orchestrator.executor.ctx.lock().unwrap(),
+        dir.path(),
+        "floats",
+        &flt_schema,
+        &vec![vec![ScalarValue::Int64(1), ScalarValue::Float64(0.0)]],
+        false,
+    );
+    let f_model = parse_models_sql(
+        "CREATE DYNAMIC TABLE dt_f TARGET_LAG='1 second' AS SELECT id, x FROM floats;",
+    )?;
+    let mut f_state = Cat::from([(
+        "floats".into(),
+        catalog_state_from_iceberg_metadata(
+            &load_local_iceberg_metadata(&dir.path().join("floats"))?.unwrap(),
+        ),
+    )]);
+    assert!(f_state["floats"].has_float_columns);
+    assert_eq!(f_state["floats"].current_snapshot_id, Some(f1));
+    controller.run_tick(
+        1,
+        &["floats"],
+        &f_model,
+        &mut f_state,
+        10_000,
+        &FlockControlOptions::default(),
+    )?;
+    let _f2 = save_iceberg(
+        &mut controller.orchestrator.executor.ctx.lock().unwrap(),
+        dir.path(),
+        "floats",
+        &flt_schema,
+        &vec![vec![ScalarValue::Int64(1), ScalarValue::Float64(-0.0)]],
+        false,
+    );
+    let mut f2_meta = catalog_state_from_iceberg_metadata(
+        &load_local_iceberg_metadata(&dir.path().join("floats"))?.unwrap(),
+    );
+    f2_meta.estimated_change_pct = 10;
+    if let Some(last) = f2_meta.snapshot_history.last_mut() {
+        last.estimated_change_pct = 10;
+    }
+    f_state.insert("floats".into(), f2_meta);
+    let rf2 = controller.run_tick(
+        2,
+        &["floats"],
+        &f_model,
+        &mut f_state,
+        20_000,
+        &FlockControlOptions::default(),
+    )?;
+    assert_eq!(
+        rf2.executed[0].mode,
+        CascadeMode::Full,
+        "float tables must degrade to FULL for bit-exact signed-zero parity"
+    );
+    let got_f = controller
+        .orchestrator
+        .executor
+        .query_rows("SELECT id, x FROM dt_f");
+    let exp_f = controller
+        .orchestrator
+        .executor
+        .query_rows("SELECT id, x FROM floats");
+    assert_eq!(bag(&got_f), bag(&exp_f), "signed-zero bit parity failed!");
+    Ok(())
+}
+
+/// Regression suite covering P2 findings:
+/// - `LEFT(...)` / `RIGHT(...)` scalar functions parse cleanly
+/// - CTE shadowing `WITH orders AS (SELECT * FROM orders ...) SELECT * FROM orders`
+/// - Self-join `orders a JOIN orders b` degrades to `FULL`
+/// - Additional aggregates (`COUNT_IF`, `APPROX_MEDIAN`) degrade to `FULL`
+/// - Reserved/spaced identifiers (`"group"`, `"o x"`) execute incrementally accurately
+/// - `GROUP BY` projection alias (`SELECT uid AS k, COUNT(*) AS n ... GROUP BY k`)
+/// - Pending parent with expired child watermark history triggers safe `FULL`
+/// - Uncertain transport failure preserves `failed_attempts == 0` while terminal `Failed` bumps it
+#[test]
+fn codex_p2_regressions_ast_quoting_self_join_cte_shadow_and_retry_key() -> Result<()> {
+    // 1. LEFT() / RIGHT() scalar functions parse cleanly
+    let q_lr = parse_select_query("SELECT LEFT(name, 2) AS a, RIGHT(name, 2) AS b FROM orders")?;
+    assert_eq!(classify_query_ast(&q_lr).kind, QueryKind::SelectFilter);
+
+    // 2. Self-join degrades to FULL
+    let q_self =
+        parse_select_query("SELECT a.id, b.amt FROM orders a INNER JOIN orders b ON a.id = b.id")?;
+    assert_eq!(classify_query_ast(&q_self).kind, QueryKind::FullOnly);
+
+    // 3. Additional aggregates degrade to FULL
+    for agg_sql in [
+        "SELECT uid, COUNT_IF(amt > 0) AS c FROM orders GROUP BY uid",
+        "SELECT uid, SUM_IF(amt, amt > 0) AS s FROM orders GROUP BY uid",
+        "SELECT uid, APPROX_MEDIAN(amt) AS m FROM orders GROUP BY uid",
+    ] {
+        let q = parse_select_query(agg_sql)?;
+        assert_eq!(
+            classify_query_ast(&q).kind,
+            QueryKind::FullOnly,
+            "expected FullOnly for `{agg_sql}`"
+        );
+    }
+
+    // 4. CTE shadowing `orders` pins ONLY inner physical `orders` and NOT outer CTE ref
+    let cte_models = parse_models_sql(
+        "CREATE DYNAMIC TABLE dt TARGET_LAG='1 second' AS \
+         WITH orders AS (SELECT id FROM orders WHERE amt > 0) SELECT id FROM orders;",
+    )?;
+    let cte_plan = build_cascade_plan(
+        &["orders"],
+        &cte_models,
+        &Cat::from([("orders".into(), source_state(7))]),
+    )?;
+    let cte_sql = &cte_plan.waves[0].sql;
+    assert_eq!(
+        cte_sql.matches("VERSION AS OF 7").count(),
+        1,
+        "must pin only physical `orders` inside CTE, not shadowing outer CTE ref: {cte_sql}"
+    );
+
+    // 5. Pending parent with expired child watermark history forces safe FULL on child
+    let pc_models = parse_models_sql(
+        "CREATE DYNAMIC TABLE p TARGET_LAG=DOWNSTREAM AS SELECT id, amt FROM orders;
+         CREATE DYNAMIC TABLE c TARGET_LAG='1 second' AS SELECT id, amt FROM p;",
+    )?;
+    let pc_cat = Cat::from([
+        (
+            "orders".into(),
+            TableCatalogState {
+                current_snapshot_id: Some(2),
+                snapshot_history: vec![
+                    SnapshotSummaryEntry {
+                        snapshot_id: 1,
+                        parent_snapshot_id: None,
+                        transition: UpstreamTransition::IncrementalDelta,
+                        estimated_change_pct: 10,
+                    },
+                    SnapshotSummaryEntry {
+                        snapshot_id: 2,
+                        parent_snapshot_id: Some(1),
+                        transition: UpstreamTransition::IncrementalDelta,
+                        estimated_change_pct: 10,
+                    },
+                ],
+                ..Default::default()
+            },
+        ),
+        (
+            "p".into(),
+            TableCatalogState {
+                current_snapshot_id: Some(20),
+                upstream_watermarks: BTreeMap::from([("orders".into(), 1)]),
+                // Note: snapshot 10 (child's watermark) was EXPIRED from p's history!
+                snapshot_history: vec![SnapshotSummaryEntry {
+                    snapshot_id: 20,
+                    parent_snapshot_id: Some(15),
+                    transition: UpstreamTransition::IncrementalDelta,
+                    estimated_change_pct: 10,
+                }],
+                query_hash: Some(pc_models[0].query_hash()),
+                ..Default::default()
+            },
+        ),
+        (
+            "c".into(),
+            TableCatalogState {
+                current_snapshot_id: Some(30),
+                upstream_watermarks: BTreeMap::from([("p".into(), 10)]),
+                query_hash: Some(pc_models[1].query_hash()),
+                ..Default::default()
+            },
+        ),
+    ]);
+    let pc_plan = build_cascade_plan(&["orders"], &pc_models, &pc_cat)?;
+    assert_eq!(pc_plan.waves[0].mode.mode, CascadeMode::IncrementalDelta);
+    assert_eq!(
+        pc_plan.waves[1].mode.mode,
+        CascadeMode::Full,
+        "child with expired parent watermark must degrade to FULL even when parent wave is incremental"
+    );
+
+    // 6. Real embedded Iceberg execution:
+    //    - Reserved keyword column `"group"` + spaced table alias `"o x"`!
+    //    - `GROUP BY` projection alias (`SELECT uid AS k, COUNT(*) AS n ... GROUP BY k`)!
+    let dir = tempfile::tempdir().unwrap();
+    let exec = EmbeddedFlockExecutor::new(dir.path().to_path_buf());
+    let layout = exec.warehouse_layout();
+    let controller = FlockController::new(CascadeOrchestrator {
+        executor: exec,
+        tenant_map: TenantPriorityMap::default(),
+        workspace_dsl: None,
+    })
+    .with_warehouse_layout(layout);
+
+    let s1 = save_iceberg(
+        &mut controller.orchestrator.executor.ctx.lock().unwrap(),
+        dir.path(),
+        "orders",
+        &columns(),
+        &triple_rows(&[(1, Some(10), Some(5)), (2, Some(10), Some(7))]),
+        false,
+    );
+    let m_special = parse_models_sql(
+        "CREATE DYNAMIC TABLE dt_quoted TARGET_LAG='1 second' AS \
+           SELECT \"o x\".id, \"o x\".uid AS \"group\" FROM orders AS \"o x\";
+         CREATE DYNAMIC TABLE dt_gb_alias TARGET_LAG='1 second' AS \
+           SELECT uid AS k, COUNT(*) AS n, SUM(amt) AS s FROM orders GROUP BY k;",
+    )?;
+    let mut state = Cat::from([("orders".into(), source_state(s1))]);
+    controller.run_tick(
+        1,
+        &["orders"],
+        &m_special,
+        &mut state,
+        10_000,
+        &FlockControlOptions::default(),
+    )?;
+
+    let _s2 = save_iceberg(
+        &mut controller.orchestrator.executor.ctx.lock().unwrap(),
+        dir.path(),
+        "orders",
+        &columns(),
+        &triple_rows(&[(3, Some(10), Some(8)), (4, Some(20), Some(1))]),
+        true,
+    );
+    state.insert(
+        "orders".into(),
+        catalog_state_from_iceberg_metadata(
+            &load_local_iceberg_metadata(&dir.path().join("orders"))?.unwrap(),
+        ),
+    );
+    let r2 = controller.run_tick(
+        2,
+        &["orders"],
+        &m_special,
+        &mut state,
+        20_000,
+        &FlockControlOptions::default(),
+    )?;
+    assert_eq!(r2.executed[0].mode, CascadeMode::IncrementalDelta);
+    assert_eq!(r2.executed[1].mode, CascadeMode::IncrementalDelta);
+    let got_q = controller
+        .orchestrator
+        .executor
+        .query_rows("SELECT id, \"group\" FROM dt_quoted");
+    let exp_q = controller
+        .orchestrator
+        .executor
+        .query_rows("SELECT \"o x\".id, \"o x\".uid AS \"group\" FROM orders AS \"o x\"");
+    assert_eq!(bag(&got_q), bag(&exp_q));
+
+    let got_gb = controller
+        .orchestrator
+        .executor
+        .query_rows("SELECT k, n, s FROM dt_gb_alias");
+    let exp_gb = controller
+        .orchestrator
+        .executor
+        .query_rows("SELECT uid AS k, COUNT(*) AS n, SUM(amt) AS s FROM orders GROUP BY uid");
+    assert_eq!(bag(&got_gb), bag(&exp_gb));
+
+    // 7. Uncertain transport error on publish preserves `failed_attempts == 0` while confirmed
+    //    terminal `Failed` publish job increments `failed_attempts == 1`!
+    struct FaultExec {
+        terminal_failed: bool,
+    }
+    impl FlockExecutor for FaultExec {
+        fn submit(&self, req: &FlockJobRequest) -> Result<FlockJobRecord> {
+            if self.terminal_failed {
+                Ok(FlockJobRecord {
+                    job_id: "j-fail".into(),
+                    state: FlockJobState::Failed,
+                    tenant_id: req.tenant_id.clone().unwrap_or_default(),
+                    sql: req.sql.clone(),
+                    idempotency_key: req.idempotency_key.clone(),
+                    total_rows: 0,
+                    bytes_scanned: 0,
+                    pruned_files: 0,
+                    needed_workers: 1,
+                    wall_ms: 1.0,
+                    columns: Vec::new(),
+                    sink_summary: None,
+                    result_uri: None,
+                    error: Some("syntax error".into()),
+                    error_code: None,
+                })
+            } else {
+                Err(FlockError::new("simulated HTTP read timeout").into())
+            }
+        }
+        fn poll(&self, _id: &str, _w: u64, _t: Option<&str>) -> Result<FlockJobRecord> {
+            unreachable!()
+        }
+        fn cancel(&self, _id: &str, _t: Option<&str>) -> Result<FlockJobRecord> {
+            unreachable!()
+        }
+    }
+
+    let simple = parse_models_sql(
+        "CREATE DYNAMIC TABLE dt TARGET_LAG='1 second' AS SELECT id FROM orders;",
+    )?;
+    let mut cat_timeout = Cat::from([("orders".into(), source_state(1))]);
+    let timeout_ctrl = FlockController::new(CascadeOrchestrator {
+        executor: FaultExec {
+            terminal_failed: false,
+        },
+        tenant_map: TenantPriorityMap::default(),
+        workspace_dsl: None,
+    });
+    assert!(
+        timeout_ctrl
+            .run_tick(
+                1,
+                &["orders"],
+                &simple,
+                &mut cat_timeout,
+                10_000,
+                &FlockControlOptions::default(),
+            )
+            .is_err()
+    );
+    assert_eq!(
+        cat_timeout["dt"].failed_attempts, 0,
+        "uncertain transport error must preserve idempotency key (failed_attempts == 0)"
+    );
+
+    let failed_ctrl = FlockController::new(CascadeOrchestrator {
+        executor: FaultExec {
+            terminal_failed: true,
+        },
+        tenant_map: TenantPriorityMap::default(),
+        workspace_dsl: None,
+    });
+    assert!(
+        failed_ctrl
+            .run_tick(
+                2,
+                &["orders"],
+                &simple,
+                &mut cat_timeout,
+                11_000,
+                &FlockControlOptions::default(),
+            )
+            .is_err()
+    );
+    assert_eq!(
+        cat_timeout["dt"].failed_attempts, 1,
+        "confirmed terminal Failed job must bump failed_attempts for fresh retry key"
+    );
+    let _ = InMemoryFlockExecutor::default();
     Ok(())
 }
 

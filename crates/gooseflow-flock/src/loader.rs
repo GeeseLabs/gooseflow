@@ -21,8 +21,12 @@ use std::collections::BTreeSet;
 use std::io::Write;
 use std::path::Path;
 use std::path::PathBuf;
+use std::sync::atomic::AtomicU64;
+use std::sync::atomic::Ordering;
 
 use serde_json::Value;
+
+static TMP_FILE_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 use crate::cascade::IcebergLineageSummary;
 use crate::cascade::SnapshotSummaryEntry;
@@ -325,12 +329,14 @@ pub fn catalog_state_from_iceberg_metadata(metadata: &Value) -> TableCatalogStat
     chain_rev.reverse();
 
     let snapshot = by_id.get(&cur_id).copied();
+    let has_float_columns = iceberg_schema_has_float_columns(metadata);
     let mut state = TableCatalogState {
         current_snapshot_id: Some(cur_id),
         last_refresh_ms: snapshot
             .and_then(|s| s.get("timestamp-ms"))
             .and_then(Value::as_i64),
         snapshot_history: chain_rev,
+        has_float_columns,
         ..Default::default()
     };
 
@@ -360,7 +366,102 @@ pub fn catalog_state_from_iceberg_metadata(metadata: &Value) -> TableCatalogStat
         }
     }
 
+    // If an external physical compaction (e.g. `OPTIMIZE TABLE dt`) wrote a
+    // pure `replace` snapshot on top of a GooseFlow-managed snapshot without
+    // copying `gooseflow.*` summary keys, recover lineage from the nearest
+    // ancestor separated ONLY by consecutive pure-compaction snapshots.
+    // Never cross a non-compaction snapshot lacking GooseFlow lineage (e.g. an
+    // external `INSERT OVERWRITE dt`), so external logical mutations force a
+    // FULL rebuild instead of merging stale deltas.
+    if (state.query_hash.is_none() || state.upstream_watermarks.is_empty())
+        && state.last_transition == UpstreamTransition::CompactionOnly
+    {
+        for entry in state.snapshot_history.iter().rev().skip(1) {
+            let Some(ancestor_summary) = by_id
+                .get(&entry.snapshot_id)
+                .and_then(|s| s.get("summary"))
+                .and_then(Value::as_object)
+            else {
+                break;
+            };
+            let ancestor_wm = ancestor_summary
+                .get("gooseflow.upstream_watermarks")
+                .and_then(Value::as_str)
+                .map(parse_kv_watermarks)
+                .unwrap_or_default();
+            let ancestor_rc = ancestor_summary
+                .get("gooseflow.root_cut")
+                .and_then(Value::as_str)
+                .map(parse_kv_watermarks)
+                .unwrap_or_default();
+            let ancestor_qh = ancestor_summary
+                .get("gooseflow.query_hash")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned);
+            if ancestor_qh.is_some() || !ancestor_wm.is_empty() {
+                if state.upstream_watermarks.is_empty() {
+                    state.upstream_watermarks = ancestor_wm;
+                }
+                if state.root_cut.is_empty() {
+                    state.root_cut = ancestor_rc;
+                }
+                if state.query_hash.is_none() {
+                    state.query_hash = ancestor_qh;
+                }
+                break;
+            }
+            if entry.transition != UpstreamTransition::CompactionOnly {
+                break;
+            }
+        }
+    }
+
     state
+}
+
+fn iceberg_schema_has_float_columns(meta: &Value) -> bool {
+    let cur_schema_id = meta.get("current-schema-id").and_then(Value::as_i64);
+    let schema = meta
+        .get("schemas")
+        .and_then(Value::as_array)
+        .and_then(|schemas| {
+            if let Some(id) = cur_schema_id {
+                schemas
+                    .iter()
+                    .find(|s| s.get("schema-id").and_then(Value::as_i64) == Some(id))
+            } else {
+                schemas.last()
+            }
+        });
+    schema
+        .and_then(|s| s.get("fields"))
+        .and_then(Value::as_array)
+        .is_some_and(|fields| {
+            fields
+                .iter()
+                .any(|f| f.get("type").is_some_and(iceberg_type_contains_float))
+        })
+}
+
+fn iceberg_type_contains_float(ty: &Value) -> bool {
+    match ty {
+        Value::String(s) => s.eq_ignore_ascii_case("float") || s.eq_ignore_ascii_case("double"),
+        Value::Object(obj) => {
+            obj.get("element").is_some_and(iceberg_type_contains_float)
+                || obj.get("key").is_some_and(iceberg_type_contains_float)
+                || obj.get("value").is_some_and(iceberg_type_contains_float)
+                || obj
+                    .get("fields")
+                    .and_then(Value::as_array)
+                    .is_some_and(|fields| {
+                        fields
+                            .iter()
+                            .any(|f| f.get("type").is_some_and(iceberg_type_contains_float))
+                    })
+        }
+        _ => false,
+    }
 }
 
 fn parse_summary_u64(summary: &serde_json::Map<String, Value>, key: &str) -> Option<u64> {
@@ -423,6 +524,13 @@ pub struct WarehouseLayout {
 impl WarehouseLayout {
     pub fn table_dir(&self, table: &str) -> Option<PathBuf> {
         if let Some(p) = self.configured_paths.get(table) {
+            return Some(p.clone());
+        }
+        if let Some((_, p)) = self
+            .configured_paths
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case(table))
+        {
             return Some(p.clone());
         }
         self.warehouse_root.as_ref().map(|root| root.join(table))
@@ -604,12 +712,14 @@ pub fn iceberg_schema_column_names(table_dir: &Path) -> Result<Vec<String>> {
 /// Atomically records GooseFlow lineage summary properties (`gooseflow.upstream_watermarks`,
 /// `gooseflow.root_cut`, `gooseflow.query_hash`, `gooseflow.refresh_mode`, etc.) into a
 /// local Apache Iceberg table's committed snapshot metadata (`v<N+1>.metadata.json` +
-/// `version-hint.text`) using fsynced temp files and atomic renames.
+/// `version-hint.text`) using an exclusive per-table lock, fsynced temp files,
+/// non-overwriting atomic `hard_link` CAS, and version-hint verification.
 pub fn commit_iceberg_lineage_summary(
     table_dir: &Path,
     expected_snapshot_id: i64,
     lineage: &IcebergLineageSummary,
 ) -> Result<()> {
+    let _lock = acquire_table_metadata_lock(table_dir)?;
     let Some((cur_ver, mut meta)) = load_local_iceberg_metadata_versioned(table_dir)? else {
         bail!(FlockError::new(format!(
             "cannot record Iceberg lineage summary: no Iceberg metadata at {}",
@@ -689,28 +799,45 @@ pub fn commit_iceberg_lineage_summary(
         }
     }
 
-    publish_next_local_metadata_version(table_dir, cur_ver + 1, &meta)
+    publish_next_local_metadata_version(table_dir, cur_ver, cur_ver + 1, &meta)
 }
 
 /// Atomically updates a local Iceberg table's current snapshot watermarks
 /// (`gooseflow.upstream_watermarks` and `gooseflow.root_cut`) on a pure
 /// compaction-only NOOP watermark advance without rewriting Parquet files.
+/// Fails closed if the on-disk head snapshot no longer matches
+/// `expected_snapshot_id`.
 pub fn advance_iceberg_watermark_metadata(
     table_dir: &Path,
+    expected_snapshot_id: i64,
     upstream_watermarks: &BTreeMap<String, i64>,
     root_cut: &BTreeMap<String, i64>,
     query_hash: &str,
 ) -> Result<()> {
+    let _lock = acquire_table_metadata_lock(table_dir)?;
     let Some((cur_ver, mut meta)) = load_local_iceberg_metadata_versioned(table_dir)? else {
-        return Ok(());
+        bail!(FlockError::new(format!(
+            "cannot advance Iceberg watermarks: no Iceberg metadata at {}",
+            table_dir.display()
+        )));
     };
-    let Some(cur_snap_id) = meta
+    let cur_snap_id = meta
         .get("current-snapshot-id")
         .and_then(Value::as_i64)
         .filter(|&id| id > 0)
-    else {
-        return Ok(());
-    };
+        .ok_or_raise(|| {
+            FlockError::new(format!(
+                "cannot advance Iceberg watermarks: {} has no committed current-snapshot-id",
+                table_dir.display()
+            ))
+        })?;
+    ensure!(
+        cur_snap_id == expected_snapshot_id,
+        FlockError::new(format!(
+            "Iceberg snapshot mismatch during watermark advance at {}: expected {expected_snapshot_id}, found {cur_snap_id}",
+            table_dir.display()
+        ))
+    );
     let now_ms = crate::current_utc_ms();
     let prev_ts = meta
         .get("last-updated-ms")
@@ -730,30 +857,38 @@ pub fn advance_iceberg_watermark_metadata(
         )
     };
 
-    if let Some(snapshots) = meta.get_mut("snapshots").and_then(Value::as_array_mut)
-        && let Some(target_snap) = snapshots
-            .iter_mut()
-            .find(|s| s.get("snapshot-id").and_then(Value::as_i64) == Some(cur_snap_id))
-        && let Some(snap_obj) = target_snap.as_object_mut()
-        && let Some(summary_obj) = snap_obj
-            .entry("summary")
-            .or_insert_with(|| Value::Object(serde_json::Map::new()))
-            .as_object_mut()
-    {
+    let snapshots = meta
+        .get_mut("snapshots")
+        .and_then(Value::as_array_mut)
+        .ok_or_raise(|| FlockError::new("Iceberg metadata missing `snapshots` array"))?;
+    let target_snap = snapshots
+        .iter_mut()
+        .find(|s| s.get("snapshot-id").and_then(Value::as_i64) == Some(cur_snap_id))
+        .ok_or_raise(|| {
+            FlockError::new(format!(
+                "Iceberg metadata missing current snapshot {cur_snap_id}"
+            ))
+        })?;
+    let summary_obj = target_snap
+        .as_object_mut()
+        .ok_or_raise(|| FlockError::new("Iceberg snapshot entry is not a JSON object"))?
+        .entry("summary")
+        .or_insert_with(|| Value::Object(serde_json::Map::new()))
+        .as_object_mut()
+        .ok_or_raise(|| FlockError::new("Iceberg snapshot summary is not a JSON object"))?;
+    summary_obj.insert(
+        "gooseflow.upstream_watermarks".to_owned(),
+        Value::String(format_root_cut(upstream_watermarks)),
+    );
+    summary_obj.insert(
+        "gooseflow.root_cut".to_owned(),
+        Value::String(format_root_cut(root_cut)),
+    );
+    if !query_hash.is_empty() {
         summary_obj.insert(
-            "gooseflow.upstream_watermarks".to_owned(),
-            Value::String(format_root_cut(upstream_watermarks)),
+            "gooseflow.query_hash".to_owned(),
+            Value::String(query_hash.to_owned()),
         );
-        summary_obj.insert(
-            "gooseflow.root_cut".to_owned(),
-            Value::String(format_root_cut(root_cut)),
-        );
-        if !query_hash.is_empty() {
-            summary_obj.insert(
-                "gooseflow.query_hash".to_owned(),
-                Value::String(query_hash.to_owned()),
-            );
-        }
     }
 
     if let Some(root_obj) = meta.as_object_mut() {
@@ -769,40 +904,97 @@ pub fn advance_iceberg_watermark_metadata(
         }
     }
 
-    publish_next_local_metadata_version(table_dir, cur_ver + 1, &meta)
+    publish_next_local_metadata_version(table_dir, cur_ver, cur_ver + 1, &meta)
+}
+
+fn acquire_table_metadata_lock(table_dir: &Path) -> Result<std::fs::File> {
+    let meta_dir = table_dir.join("metadata");
+    ensure!(
+        meta_dir.is_dir(),
+        FlockError::new(format!(
+            "Iceberg metadata directory does not exist: {}",
+            meta_dir.display()
+        ))
+    );
+    let lock_path = meta_dir.join(".gooseflow.lock");
+    let lock_file = std::fs::OpenOptions::new()
+        .create(true)
+        .read(true)
+        .write(true)
+        .truncate(false)
+        .open(&lock_path)
+        .or_raise(|| {
+            FlockError::new(format!(
+                "opening Iceberg metadata lock {}",
+                lock_path.display()
+            ))
+        })?;
+    lock_file.lock().or_raise(|| {
+        FlockError::new(format!(
+            "locking Iceberg metadata lock {}",
+            lock_path.display()
+        ))
+    })?;
+    Ok(lock_file)
+}
+
+fn write_and_sync_new_file(path: &Path, bytes: &[u8]) -> Result<()> {
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(path)
+        .or_raise(|| FlockError::new(format!("creating temp file {}", path.display())))?;
+    file.write_all(bytes)
+        .or_raise(|| FlockError::new(format!("writing temp file {}", path.display())))?;
+    file.sync_all()
+        .or_raise(|| FlockError::new(format!("syncing temp file {}", path.display())))?;
+    Ok(())
 }
 
 fn publish_next_local_metadata_version(
     table_dir: &Path,
+    expected_cur_ver: u64,
     next_ver: u64,
     meta: &Value,
 ) -> Result<()> {
     let meta_dir = table_dir.join("metadata");
     let next_meta_path = meta_dir.join(format!("v{next_ver}.metadata.json"));
-    ensure!(
-        !next_meta_path.exists(),
-        FlockError::new(format!(
-            "Iceberg metadata version conflict: {} already exists",
-            next_meta_path.display()
-        ))
-    );
+    let hint_path = meta_dir.join("version-hint.text");
+
     let bytes = serde_json::to_vec_pretty(meta)
         .or_raise(|| FlockError::new("serializing updated Iceberg metadata JSON"))?;
     let pid = std::process::id();
-    let meta_tmp = meta_dir.join(format!(".v{next_ver}.metadata.json.tmp.{pid}"));
-    write_and_sync_file(&meta_tmp, &bytes)?;
-    std::fs::rename(&meta_tmp, &next_meta_path).or_raise(|| {
-        let _ = std::fs::remove_file(&meta_tmp);
+    let seq = TMP_FILE_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let meta_tmp = meta_dir.join(format!(".v{next_ver}.metadata.json.tmp.{pid}.{seq}"));
+    write_and_sync_new_file(&meta_tmp, &bytes)?;
+
+    // Non-overwriting atomic CAS via hard_link (`link(2)` fails with AlreadyExists
+    // if another writer concurrently created `v<N+1>.metadata.json`).
+    let link_res = std::fs::hard_link(&meta_tmp, &next_meta_path);
+    let _ = std::fs::remove_file(&meta_tmp);
+    link_res.or_raise(|| {
         FlockError::new(format!(
-            "publishing Iceberg metadata {}",
+            "Iceberg metadata version conflict publishing {}",
             next_meta_path.display()
         ))
     })?;
     sync_directory(&meta_dir);
 
-    let hint_path = meta_dir.join("version-hint.text");
-    let hint_tmp = meta_dir.join(format!(".version-hint.tmp.{pid}"));
-    write_and_sync_file(&hint_tmp, format!("{next_ver}\n").as_bytes())?;
+    // Re-verify version-hint.text did not advance concurrently before moving the pointer.
+    if let Ok(raw_hint) = std::fs::read_to_string(&hint_path) {
+        let cur_hint = raw_hint.trim().parse::<u64>().ok();
+        if cur_hint != Some(expected_cur_ver) {
+            let _ = std::fs::remove_file(&next_meta_path);
+            bail!(FlockError::new(format!(
+                "Iceberg version-hint.text changed concurrently at {}: expected v{expected_cur_ver}, found `{}`",
+                hint_path.display(),
+                raw_hint.trim()
+            )));
+        }
+    }
+
+    let hint_tmp = meta_dir.join(format!(".version-hint.tmp.{pid}.{seq}"));
+    write_and_sync_new_file(&hint_tmp, format!("{next_ver}\n").as_bytes())?;
     std::fs::rename(&hint_tmp, &hint_path).or_raise(|| {
         let _ = std::fs::remove_file(&hint_tmp);
         FlockError::new(format!(

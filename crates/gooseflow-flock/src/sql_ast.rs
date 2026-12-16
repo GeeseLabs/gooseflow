@@ -461,10 +461,131 @@ pub enum FuncArg {
     Expr(Expr),
 }
 
+/// Internal Z-set delta multiplicity column name used by GooseFlow's IVM
+/// planner and publication queries. Chosen with a double-underscore prefix so
+/// user tables and queries with ordinary `_weight` columns never collide.
+pub const INTERNAL_WEIGHT_COL: &str = "__gf_zset_weight";
+
+/// Formats a single SQL identifier (column name or alias), double-quoting and
+/// escaping embedded quotes whenever the identifier is a reserved SQL keyword,
+/// contains spaces/punctuation, or has mixed/uppercase characters.
+pub fn quote_sql_ident(ident: &str) -> String {
+    if is_safe_unquoted_sql_ident(ident) {
+        ident.to_owned()
+    } else {
+        format!("\"{}\"", ident.replace('"', "\"\""))
+    }
+}
+
+/// Formats a potentially schema/catalog-qualified SQL relation name
+/// (`orders`, `main.orders`, `main.group`), quoting any segment that requires
+/// SQL identifier quoting.
+pub fn quote_sql_relation(name: &str) -> String {
+    name.split('.')
+        .map(quote_sql_ident)
+        .collect::<Vec<_>>()
+        .join(".")
+}
+
+fn is_safe_unquoted_sql_ident(ident: &str) -> bool {
+    let mut chars = ident.chars();
+    let Some(first) = chars.next() else {
+        return false;
+    };
+    if !(first.is_ascii_lowercase() || first == '_') {
+        return false;
+    }
+    if !chars.all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_') {
+        return false;
+    }
+    !is_reserved_sql_ident_kw(ident)
+}
+
+fn is_reserved_sql_ident_kw(ident: &str) -> bool {
+    matches!(
+        ident.to_ascii_uppercase().as_str(),
+        "ALL"
+            | "ALTER"
+            | "AND"
+            | "ANTI"
+            | "AS"
+            | "ASC"
+            | "BETWEEN"
+            | "BY"
+            | "CASE"
+            | "CAST"
+            | "CHECK"
+            | "CREATE"
+            | "CROSS"
+            | "CURRENT_DATE"
+            | "CURRENT_TIME"
+            | "CURRENT_TIMESTAMP"
+            | "CURRENT_USER"
+            | "DEFAULT"
+            | "DELETE"
+            | "DESC"
+            | "DISTINCT"
+            | "DROP"
+            | "ELSE"
+            | "END"
+            | "EXCEPT"
+            | "EXISTS"
+            | "FALSE"
+            | "FETCH"
+            | "FILTER"
+            | "FOR"
+            | "FROM"
+            | "FULL"
+            | "GROUP"
+            | "HAVING"
+            | "IN"
+            | "INNER"
+            | "INSERT"
+            | "INTERSECT"
+            | "INTO"
+            | "IS"
+            | "JOIN"
+            | "LEFT"
+            | "LIKE"
+            | "LIMIT"
+            | "LOCALTIME"
+            | "LOCALTIMESTAMP"
+            | "NATURAL"
+            | "NOT"
+            | "NULL"
+            | "OFFSET"
+            | "ON"
+            | "OR"
+            | "ORDER"
+            | "OUTER"
+            | "OVER"
+            | "QUALIFY"
+            | "RECURSIVE"
+            | "RIGHT"
+            | "SELECT"
+            | "SEMI"
+            | "SESSION_USER"
+            | "SET"
+            | "TABLE"
+            | "THEN"
+            | "TRUE"
+            | "UNION"
+            | "UPDATE"
+            | "USER"
+            | "USING"
+            | "VALUES"
+            | "WHEN"
+            | "WHERE"
+            | "WINDOW"
+            | "WITH"
+    )
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Expr {
     Ident(Vec<String>),
     Literal,
+    FloatLiteral,
     UnaryOp {
         expr: Box<Expr>,
     },
@@ -487,6 +608,7 @@ pub enum Expr {
     },
     Cast {
         expr: Box<Expr>,
+        is_float: bool,
     },
     IsNull {
         expr: Box<Expr>,
@@ -521,6 +643,13 @@ const AGGREGATE_FUNCTIONS: &[&str] = &[
     "AVG",
     "MIN",
     "MAX",
+    "COUNT_IF",
+    "COUNTIF",
+    "SUM_IF",
+    "SUMIF",
+    "AVG_IF",
+    "MIN_IF",
+    "MAX_IF",
     "BOOL_AND",
     "BOOL_OR",
     "EVERY",
@@ -528,23 +657,102 @@ const AGGREGATE_FUNCTIONS: &[&str] = &[
     "ARRAY_AGG",
     "STRING_AGG",
     "LISTAGG",
+    "GROUP_CONCAT",
+    "LIST",
     "STDDEV",
     "STDDEV_POP",
     "STDDEV_SAMP",
     "VARIANCE",
     "VAR_POP",
     "VAR_SAMP",
+    "COVAR_POP",
+    "COVAR_SAMP",
+    "CORR",
     "MEDIAN",
+    "QUANTILE",
+    "QUANTILE_CONT",
+    "QUANTILE_DISC",
     "PERCENTILE_CONT",
     "PERCENTILE_DISC",
     "APPROX_COUNT_DISTINCT",
+    "APPROX_PERCENTILE_CONT",
+    "APPROX_MEDIAN",
+    "APPROX_QUANTILE",
+    "HLL",
     "ARG_MIN",
     "ARG_MAX",
+    "MIN_BY",
+    "MAX_BY",
     "FIRST",
     "LAST",
+    "FIRST_VALUE",
+    "LAST_VALUE",
     "BIT_AND",
     "BIT_OR",
     "BIT_XOR",
+    "HISTOGRAM",
+    "MODE",
+    "ENTROPY",
+    "KURTOSIS",
+    "SKEWNESS",
+    "PRODUCT",
+    "GEOMETRIC_MEAN",
+    "CHECKSUM",
+    "REGR_AVGX",
+    "REGR_AVGY",
+    "REGR_COUNT",
+    "REGR_INTERCEPT",
+    "REGR_R2",
+    "REGR_SLOPE",
+    "REGR_SXX",
+    "REGR_SXY",
+    "REGR_SYY",
+];
+
+const VOLATILE_IDENTIFIERS: &[&str] = &[
+    "CURRENT_TIMESTAMP",
+    "CURRENT_DATE",
+    "CURRENT_TIME",
+    "LOCALTIME",
+    "LOCALTIMESTAMP",
+    "SYSDATE",
+    "CURRENT_USER",
+    "SESSION_USER",
+    "USER",
+];
+
+const VOLATILE_FUNCTIONS: &[&str] = &[
+    "NOW",
+    "CURRENT_TIMESTAMP",
+    "CURRENT_DATE",
+    "CURRENT_TIME",
+    "LOCALTIME",
+    "LOCALTIMESTAMP",
+    "CLOCK_TIMESTAMP",
+    "STATEMENT_TIMESTAMP",
+    "TRANSACTION_TIMESTAMP",
+    "TIMEOFDAY",
+    "RANDOM",
+    "RAND",
+    "UUID",
+    "UUID4",
+    "UUID7",
+    "GEN_RANDOM_UUID",
+    "NEWID",
+    "GETDATE",
+    "GETUTCDATE",
+    "SYSDATE",
+    "SYSDATETIME",
+    "UNIX_TIMESTAMP",
+    "EPOCH_MS",
+    "TODAY",
+    "CURRENT_CATALOG",
+    "CURRENT_DATABASE",
+    "CURRENT_SCHEMA",
+    "CURRENT_SCHEMAS",
+    "CURRENT_USER",
+    "SESSION_USER",
+    "VERSION",
 ];
 
 fn is_aggregate_name(name: &str) -> bool {
@@ -552,12 +760,22 @@ fn is_aggregate_name(name: &str) -> bool {
     AGGREGATE_FUNCTIONS.contains(&upper.as_str())
 }
 
+fn is_volatile_ident(name: &str) -> bool {
+    let upper = name.to_ascii_uppercase();
+    VOLATILE_IDENTIFIERS.contains(&upper.as_str())
+}
+
+fn is_volatile_function(name: &str) -> bool {
+    let upper = name.to_ascii_uppercase();
+    VOLATILE_FUNCTIONS.contains(&upper.as_str())
+}
+
 impl Expr {
     pub fn contains_window(&self) -> bool {
         match self {
-            Self::Ident(_) | Self::Literal => false,
+            Self::Ident(_) | Self::Literal | Self::FloatLiteral => false,
             Self::UnaryOp { expr }
-            | Self::Cast { expr }
+            | Self::Cast { expr, .. }
             | Self::IsNull { expr }
             | Self::Nested(expr) => expr.contains_window(),
             Self::BinaryOp { left, right, .. } | Self::IsDistinctFrom { left, right } => {
@@ -597,9 +815,9 @@ impl Expr {
 
     pub fn contains_subquery(&self) -> bool {
         match self {
-            Self::Ident(_) | Self::Literal => false,
+            Self::Ident(_) | Self::Literal | Self::FloatLiteral => false,
             Self::UnaryOp { expr }
-            | Self::Cast { expr }
+            | Self::Cast { expr, .. }
             | Self::IsNull { expr }
             | Self::Nested(expr) => expr.contains_subquery(),
             Self::BinaryOp { left, right, .. } | Self::IsDistinctFrom { left, right } => {
@@ -633,11 +851,96 @@ impl Expr {
         }
     }
 
+    pub fn contains_volatile(&self) -> bool {
+        match self {
+            Self::Ident(parts) => parts.len() == 1 && is_volatile_ident(&parts[0]),
+            Self::Literal | Self::FloatLiteral => false,
+            Self::UnaryOp { expr }
+            | Self::Cast { expr, .. }
+            | Self::IsNull { expr }
+            | Self::Nested(expr) => expr.contains_volatile(),
+            Self::BinaryOp { left, right, .. } | Self::IsDistinctFrom { left, right } => {
+                left.contains_volatile() || right.contains_volatile()
+            }
+            Self::Function {
+                name, args, filter, ..
+            } => {
+                is_volatile_function(name)
+                    || filter.as_deref().is_some_and(Self::contains_volatile)
+                    || args.iter().any(|a| match a {
+                        FuncArg::Wildcard => false,
+                        FuncArg::Expr(e) => e.contains_volatile(),
+                    })
+            }
+            Self::Case {
+                operand,
+                branches,
+                else_expr,
+            } => {
+                operand.as_deref().is_some_and(Self::contains_volatile)
+                    || branches
+                        .iter()
+                        .any(|(w, t)| w.contains_volatile() || t.contains_volatile())
+                    || else_expr.as_deref().is_some_and(Self::contains_volatile)
+            }
+            Self::Between { expr, low, high } => {
+                expr.contains_volatile() || low.contains_volatile() || high.contains_volatile()
+            }
+            Self::InList { expr, list } => {
+                expr.contains_volatile() || list.iter().any(Self::contains_volatile)
+            }
+            Self::InSubquery { expr, .. } => expr.contains_volatile(),
+            Self::Exists { .. } | Self::Subquery(_) => false,
+        }
+    }
+
+    pub fn contains_float_expr(&self) -> bool {
+        match self {
+            Self::FloatLiteral => true,
+            Self::Ident(_) | Self::Literal => false,
+            Self::Cast { expr, is_float } => *is_float || expr.contains_float_expr(),
+            Self::UnaryOp { expr } | Self::IsNull { expr } | Self::Nested(expr) => {
+                expr.contains_float_expr()
+            }
+            Self::BinaryOp { left, right, .. } | Self::IsDistinctFrom { left, right } => {
+                left.contains_float_expr() || right.contains_float_expr()
+            }
+            Self::Function { args, filter, .. } => {
+                filter.as_deref().is_some_and(Self::contains_float_expr)
+                    || args.iter().any(|a| match a {
+                        FuncArg::Wildcard => false,
+                        FuncArg::Expr(e) => e.contains_float_expr(),
+                    })
+            }
+            Self::Case {
+                operand,
+                branches,
+                else_expr,
+            } => {
+                operand.as_deref().is_some_and(Self::contains_float_expr)
+                    || branches
+                        .iter()
+                        .any(|(w, t)| w.contains_float_expr() || t.contains_float_expr())
+                    || else_expr.as_deref().is_some_and(Self::contains_float_expr)
+            }
+            Self::Between { expr, low, high } => {
+                expr.contains_float_expr()
+                    || low.contains_float_expr()
+                    || high.contains_float_expr()
+            }
+            Self::InList { expr, list } => {
+                expr.contains_float_expr() || list.iter().any(Self::contains_float_expr)
+            }
+            Self::InSubquery { expr, .. } => expr.contains_float_expr(),
+            Self::Exists { .. } | Self::Subquery(_) => false,
+        }
+    }
+
     pub fn contains_any_aggregate(&self) -> bool {
         match self {
-            Self::Ident(_) | Self::Literal => false,
+            Self::Ident(_) | Self::Literal | Self::FloatLiteral => false,
             Self::UnaryOp { expr }
-            | Self::Cast { expr }
+            | Self::Cast { expr, .. }
             | Self::IsNull { expr }
             | Self::Nested(expr) => expr.contains_any_aggregate(),
             Self::BinaryOp { left, right, .. } | Self::IsDistinctFrom { left, right } => {
@@ -690,9 +993,9 @@ impl Expr {
     /// `OVER`, or nested aggregates). Returns `Ok(())` or a plain explanation.
     fn check_only_linear_aggregates(&self) -> std::result::Result<(), String> {
         match self {
-            Self::Ident(_) | Self::Literal => Ok(()),
+            Self::Ident(_) | Self::Literal | Self::FloatLiteral => Ok(()),
             Self::UnaryOp { expr }
-            | Self::Cast { expr }
+            | Self::Cast { expr, .. }
             | Self::IsNull { expr }
             | Self::Nested(expr) => expr.check_only_linear_aggregates(),
             Self::BinaryOp { left, right, .. } | Self::IsDistinctFrom { left, right } => {
@@ -1662,9 +1965,10 @@ impl<'a> Parser<'a> {
         }
         let mut expr = self.parse_primary()?;
         while self.eat_sym("::") {
-            self.parse_data_type()?;
+            let is_float = self.parse_data_type()?;
             expr = Expr::Cast {
                 expr: Box::new(expr),
+                is_float,
             };
         }
         Ok(expr)
@@ -1728,10 +2032,11 @@ impl<'a> Parser<'a> {
             self.expect_sym("(")?;
             let expr = self.parse_expr()?;
             self.expect_kw("AS")?;
-            self.parse_data_type()?;
+            let is_float = self.parse_data_type()?;
             self.expect_sym(")")?;
             return Ok(Expr::Cast {
                 expr: Box::new(expr),
+                is_float,
             });
         }
         if self.eat_kw("EXISTS") {
@@ -1786,11 +2091,24 @@ impl<'a> Parser<'a> {
             bail!(FlockError::new("unexpected end of SQL expression"));
         };
         match tok.kind {
-            TokenKind::Number(_) | TokenKind::StringLit(_) => {
+            TokenKind::Number(ref raw) => {
+                let is_float = raw.contains('.') || raw.contains('e') || raw.contains('E');
+                self.pos += 1;
+                if is_float {
+                    Ok(Expr::FloatLiteral)
+                } else {
+                    Ok(Expr::Literal)
+                }
+            }
+            TokenKind::StringLit(_) => {
                 self.pos += 1;
                 Ok(Expr::Literal)
             }
-            TokenKind::Word(ref w) if is_disallowed_expr_start_kw(w) => {
+            TokenKind::Word(ref w)
+                if is_disallowed_expr_start_kw(w)
+                    && !(matches!(w.to_ascii_uppercase().as_str(), "LEFT" | "RIGHT")
+                        && self.peek_at(1).is_some_and(|t| t.is_sym("("))) =>
+            {
                 bail!(FlockError::new(format!(
                     "unexpected SQL keyword `{w}` in expression"
                 )))
@@ -1870,8 +2188,20 @@ impl<'a> Parser<'a> {
         }
     }
 
-    fn parse_data_type(&mut self) -> Result<()> {
-        let _base = self.parse_ident_text()?;
+    fn parse_data_type(&mut self) -> Result<bool> {
+        let base = self.parse_ident_text()?;
+        let is_float = matches!(
+            base.to_ascii_uppercase().as_str(),
+            "FLOAT"
+                | "FLOAT4"
+                | "FLOAT8"
+                | "DOUBLE"
+                | "REAL"
+                | "BINARY_FLOAT"
+                | "BINARY_DOUBLE"
+                | "F32"
+                | "F64"
+        );
         // Multi-word SQL types like `DOUBLE PRECISION`, `CHARACTER VARYING`, `TIMESTAMP WITH TIME
         // ZONE`
         while self.is_kw("PRECISION")
@@ -1886,7 +2216,7 @@ impl<'a> Parser<'a> {
         if self.eat_sym("(") {
             self.skip_balanced_parens_inner()?;
         }
-        Ok(())
+        Ok(is_float)
     }
 
     fn skip_balanced_parens_inner(&mut self) -> Result<()> {
@@ -2057,11 +2387,28 @@ fn collect_query_sources(
 fn collect_set_expr_sources(expr: &SetExpr, cte_names: &[String], out: &mut Vec<SourceReference>) {
     match expr {
         SetExpr::Select(sel) => {
+            for item in &sel.items {
+                if let SelectItem::Expr { expr, .. } = item {
+                    collect_expr_sources(expr, cte_names, out);
+                }
+            }
             for twj in &sel.from {
                 collect_table_factor_sources(&twj.relation, cte_names, out);
                 for join in &twj.joins {
                     collect_table_factor_sources(&join.relation, cte_names, out);
+                    if let Some(on_expr) = &join.on_expr {
+                        collect_expr_sources(on_expr, cte_names, out);
+                    }
                 }
+            }
+            if let Some((where_expr, _)) = &sel.where_clause {
+                collect_expr_sources(where_expr, cte_names, out);
+            }
+            for (group_expr, _) in &sel.group_by {
+                collect_expr_sources(group_expr, cte_names, out);
+            }
+            if let Some(having_expr) = &sel.having {
+                collect_expr_sources(having_expr, cte_names, out);
             }
         }
         SetExpr::SetOperation { left, right, .. } => {
@@ -2071,6 +2418,66 @@ fn collect_set_expr_sources(expr: &SetExpr, cte_names: &[String], out: &mut Vec<
         SetExpr::Query(q) => {
             let mut nested = cte_names.to_vec();
             collect_query_sources(q, &mut nested, out);
+        }
+    }
+}
+
+fn collect_expr_sources(expr: &Expr, cte_names: &[String], out: &mut Vec<SourceReference>) {
+    match expr {
+        Expr::Ident(_) | Expr::Literal | Expr::FloatLiteral => {}
+        Expr::UnaryOp { expr }
+        | Expr::Cast { expr, .. }
+        | Expr::IsNull { expr }
+        | Expr::Nested(expr) => collect_expr_sources(expr, cte_names, out),
+        Expr::BinaryOp { left, right, .. } | Expr::IsDistinctFrom { left, right } => {
+            collect_expr_sources(left, cte_names, out);
+            collect_expr_sources(right, cte_names, out);
+        }
+        Expr::Function { args, filter, .. } => {
+            for arg in args {
+                if let FuncArg::Expr(e) = arg {
+                    collect_expr_sources(e, cte_names, out);
+                }
+            }
+            if let Some(f) = filter {
+                collect_expr_sources(f, cte_names, out);
+            }
+        }
+        Expr::Case {
+            operand,
+            branches,
+            else_expr,
+        } => {
+            if let Some(op) = operand {
+                collect_expr_sources(op, cte_names, out);
+            }
+            for (w, t) in branches {
+                collect_expr_sources(w, cte_names, out);
+                collect_expr_sources(t, cte_names, out);
+            }
+            if let Some(el) = else_expr {
+                collect_expr_sources(el, cte_names, out);
+            }
+        }
+        Expr::Between { expr, low, high } => {
+            collect_expr_sources(expr, cte_names, out);
+            collect_expr_sources(low, cte_names, out);
+            collect_expr_sources(high, cte_names, out);
+        }
+        Expr::InList { expr, list } => {
+            collect_expr_sources(expr, cte_names, out);
+            for item in list {
+                collect_expr_sources(item, cte_names, out);
+            }
+        }
+        Expr::InSubquery { expr, query } => {
+            collect_expr_sources(expr, cte_names, out);
+            let mut nested = cte_names.to_vec();
+            collect_query_sources(query, &mut nested, out);
+        }
+        Expr::Exists { query } | Expr::Subquery(query) => {
+            let mut nested = cte_names.to_vec();
+            collect_query_sources(query, &mut nested, out);
         }
     }
 }
@@ -2193,20 +2600,66 @@ fn classify_select_core(sel: &SelectCore) -> IvmCapability {
     {
         return full_only("subqueries degrade to FULL refresh");
     }
+    if sel.items.iter().any(select_item_has_volatile)
+        || sel
+            .where_clause
+            .as_ref()
+            .is_some_and(|(e, _)| e.contains_volatile())
+        || sel.group_by.iter().any(|(e, _)| e.contains_volatile())
+    {
+        return full_only(
+            "volatile expressions (CURRENT_TIMESTAMP/NOW/RANDOM/UUID/etc.) degrade to FULL refresh",
+        );
+    }
+    if sel.items.iter().any(select_item_has_float)
+        || sel
+            .where_clause
+            .as_ref()
+            .is_some_and(|(e, _)| e.contains_float_expr())
+        || sel.group_by.iter().any(|(e, _)| e.contains_float_expr())
+    {
+        return full_only(
+            "floating-point expressions degrade to FULL refresh for bit-exact signed-zero/NaN parity",
+        );
+    }
+    if sel.items.iter().any(select_item_uses_reserved_weight) {
+        return full_only(format!(
+            "query projects reserved internal column `{INTERNAL_WEIGHT_COL}`; degrades to FULL refresh"
+        ));
+    }
+    for (idx, item) in sel.items.iter().enumerate() {
+        if matches!(
+            item,
+            SelectItem::Wildcard | SelectItem::QualifiedWildcard { .. }
+        ) && idx + 1 < sel.items.len()
+        {
+            return full_only(
+                "wildcard followed by additional projections degrades to FULL refresh to preserve internal weight column alignment",
+            );
+        }
+    }
 
     // Inspect FROM / JOIN clauses
     if sel.from.len() != 1 {
         return full_only("comma joins or missing FROM clauses degrade to FULL refresh");
     }
     let twj = &sel.from[0];
-    if !matches!(twj.relation, TableFactor::Table { .. }) {
+    let TableFactor::Table {
+        name: first_table_name,
+        ..
+    } = &twj.relation
+    else {
         return full_only("FROM subqueries degrade to FULL refresh");
-    }
-    let mut table_count = 1usize;
+    };
+    let mut table_names = vec![first_table_name.as_str()];
     for join in &twj.joins {
-        if !matches!(join.relation, TableFactor::Table { .. }) {
+        let TableFactor::Table {
+            name: join_table_name,
+            ..
+        } = &join.relation
+        else {
             return full_only("JOIN subqueries degrade to FULL refresh");
-        }
+        };
         match join.join_type {
             JoinType::Inner => {
                 if join.on_expr.is_none() {
@@ -2214,14 +2667,17 @@ fn classify_select_core(sel: &SelectCore) -> IvmCapability {
                         "INNER JOIN without ON predicate (e.g. USING) degrades to FULL refresh",
                     );
                 }
-                if join
-                    .on_expr
-                    .as_ref()
-                    .is_some_and(|e| e.contains_subquery() || e.contains_window())
-                {
-                    return full_only("subqueries or window functions in JOIN ON degrade to FULL");
+                if join.on_expr.as_ref().is_some_and(|e| {
+                    e.contains_subquery()
+                        || e.contains_window()
+                        || e.contains_volatile()
+                        || e.contains_float_expr()
+                }) {
+                    return full_only(
+                        "subqueries, windows, volatile, or floating-point expressions in JOIN ON degrade to FULL",
+                    );
                 }
-                table_count += 1;
+                table_names.push(join_table_name.as_str());
             }
             JoinType::LeftOuter | JoinType::RightOuter | JoinType::FullOuter => {
                 return full_only(
@@ -2239,6 +2695,7 @@ fn classify_select_core(sel: &SelectCore) -> IvmCapability {
             }
         }
     }
+    let table_count = table_names.len();
 
     let has_any_agg = sel.items.iter().any(|item| match item {
         SelectItem::Expr { expr, .. } => expr.contains_any_aggregate(),
@@ -2254,10 +2711,29 @@ fn classify_select_core(sel: &SelectCore) -> IvmCapability {
                 "GROUP BY over joined tables degrades to FULL refresh; split join and aggregate into cascading DTs",
             );
         }
-        if sel.group_by.iter().any(|(e, _)| {
-            e.contains_subquery() || e.contains_window() || e.contains_any_aggregate()
-        }) {
-            return full_only("complex GROUP BY expressions degrade to FULL refresh");
+        for (g_expr, _) in &sel.group_by {
+            if matches!(g_expr, Expr::Literal | Expr::FloatLiteral) {
+                return full_only(
+                    "positional or literal GROUP BY expressions degrade to FULL refresh",
+                );
+            }
+            if g_expr.contains_subquery()
+                || g_expr.contains_window()
+                || g_expr.contains_any_aggregate()
+            {
+                return full_only("complex GROUP BY expressions degrade to FULL refresh");
+            }
+            if let Some(resolved) = resolve_group_by_alias_expr(sel, g_expr)
+                && (resolved.contains_any_aggregate()
+                    || resolved.contains_subquery()
+                    || resolved.contains_window()
+                    || resolved.contains_volatile()
+                    || resolved.contains_float_expr())
+            {
+                return full_only(
+                    "GROUP BY alias referencing aggregate or non-deterministic expression degrades to FULL refresh",
+                );
+            }
         }
         for item in &sel.items {
             match item {
@@ -2279,8 +2755,13 @@ fn classify_select_core(sel: &SelectCore) -> IvmCapability {
     }
 
     if table_count == 2 {
+        if table_names[0].eq_ignore_ascii_case(table_names[1]) {
+            return full_only(
+                "self-joins degrade to FULL refresh (two-input bilinear join IVM requires distinct source tables)",
+            );
+        }
         // Bilinear join `UNION ALL` requires matching column order; wildcards like
-        // `o.*` place `_weight` mid-row in branch 1 vs end-of-row in branch 2.
+        // `o.*` place internal weight mid-row in branch 1 vs end-of-row in branch 2.
         if sel.items.iter().any(|item| {
             matches!(
                 item,
@@ -2325,8 +2806,72 @@ fn select_item_has_subquery(item: &SelectItem) -> bool {
     }
 }
 
-/// Returns whether a [`SelectCore`] already projects `_weight` (via `*`,
-/// `<delta_alias>.*`, or an explicit `_weight` column/alias).
+fn select_item_has_volatile(item: &SelectItem) -> bool {
+    match item {
+        SelectItem::Expr { expr, .. } => expr.contains_volatile(),
+        SelectItem::Wildcard | SelectItem::QualifiedWildcard { .. } => false,
+    }
+}
+
+fn select_item_has_float(item: &SelectItem) -> bool {
+    match item {
+        SelectItem::Expr { expr, .. } => expr.contains_float_expr(),
+        SelectItem::Wildcard | SelectItem::QualifiedWildcard { .. } => false,
+    }
+}
+
+fn select_item_uses_reserved_weight(item: &SelectItem) -> bool {
+    match item {
+        SelectItem::Expr { expr, alias, .. } => {
+            alias
+                .as_deref()
+                .is_some_and(|a| a.eq_ignore_ascii_case(INTERNAL_WEIGHT_COL))
+                || expr
+                    .output_column_name()
+                    .is_some_and(|c| c.eq_ignore_ascii_case(INTERNAL_WEIGHT_COL))
+        }
+        SelectItem::Wildcard | SelectItem::QualifiedWildcard { .. } => false,
+    }
+}
+
+fn resolve_group_by_alias_expr<'a>(sel: &'a SelectCore, g_expr: &Expr) -> Option<&'a Expr> {
+    let Expr::Ident(parts) = g_expr else {
+        return None;
+    };
+    if parts.len() != 1 {
+        return None;
+    }
+    let key = parts[0].as_str();
+    sel.items.iter().find_map(|item| match item {
+        SelectItem::Expr {
+            expr,
+            alias: Some(alias),
+            ..
+        } if alias.eq_ignore_ascii_case(key) => Some(expr),
+        _ => None,
+    })
+}
+
+fn resolve_group_by_alias_span(sel: &SelectCore, g_expr: &Expr) -> Option<Span> {
+    let Expr::Ident(parts) = g_expr else {
+        return None;
+    };
+    if parts.len() != 1 {
+        return None;
+    }
+    let key = parts[0].as_str();
+    sel.items.iter().find_map(|item| match item {
+        SelectItem::Expr {
+            expr_span,
+            alias: Some(alias),
+            ..
+        } if alias.eq_ignore_ascii_case(key) => Some(*expr_span),
+        _ => None,
+    })
+}
+
+/// Returns whether a [`SelectCore`] already projects [`INTERNAL_WEIGHT_COL`]
+/// (via `*`, `<delta_alias>.*`, or an explicit internal weight column/alias).
 pub fn select_core_projects_weight(sel: &SelectCore, delta_alias: Option<&str>) -> bool {
     for item in &sel.items {
         match item {
@@ -2339,14 +2884,14 @@ pub fn select_core_projects_weight(sel: &SelectCore, delta_alias: Option<&str>) 
             SelectItem::Expr { expr, alias, .. } => {
                 if alias
                     .as_deref()
-                    .is_some_and(|a| a.eq_ignore_ascii_case("_weight"))
+                    .is_some_and(|a| a.eq_ignore_ascii_case(INTERNAL_WEIGHT_COL))
                 {
                     return true;
                 }
                 if alias.is_none()
                     && expr
                         .output_column_name()
-                        .is_some_and(|c| c.eq_ignore_ascii_case("_weight"))
+                        .is_some_and(|c| c.eq_ignore_ascii_case(INTERNAL_WEIGHT_COL))
                 {
                     return true;
                 }
@@ -2391,7 +2936,7 @@ fn check_factor_alias(factor: &TableFactor, table: &str, out: &mut Option<String
         return;
     }
     if let TableFactor::Table { name, alias, .. } = factor
-        && name == table
+        && name.eq_ignore_ascii_case(table)
     {
         let eff = alias
             .clone()
@@ -2409,8 +2954,9 @@ pub struct TableRewrite {
     pub preserve_alias: bool,
 }
 
-/// Performs span-accurate table reference rewriting AND optional `_weight`
-/// projection insertion in a single non-overlapping pass over the original SQL.
+/// Performs span-accurate table reference rewriting AND optional internal
+/// weight projection insertion in a single non-overlapping pass over the
+/// original SQL.
 pub fn rewrite_query_spans(
     sql: &str,
     query: &Query,
@@ -2419,7 +2965,14 @@ pub fn rewrite_query_spans(
 ) -> String {
     // Collect `(start, end, replacement)` edits; all spans are disjoint in AST.
     let mut edits: Vec<(usize, usize, String)> = Vec::new();
-    collect_rewrite_edits(query, table_rewrites, inject_weight, &mut edits);
+    let mut cte_names: Vec<String> = Vec::new();
+    collect_rewrite_edits(
+        query,
+        table_rewrites,
+        inject_weight,
+        &mut cte_names,
+        &mut edits,
+    );
     edits.sort_by_key(|(start, end, _)| (*start, *end));
 
     let mut out = String::with_capacity(sql.len() + 64);
@@ -2440,18 +2993,23 @@ fn collect_rewrite_edits(
     query: &Query,
     table_rewrites: &BTreeMap<String, TableRewrite>,
     inject_weight: Option<Option<&str>>,
+    cte_names: &mut Vec<String>,
     edits: &mut Vec<(usize, usize, String)>,
 ) {
+    let base_len = cte_names.len();
     for cte in &query.ctes {
-        collect_rewrite_edits(&cte.query, table_rewrites, None, edits);
+        collect_rewrite_edits(&cte.query, table_rewrites, None, cte_names, edits);
+        cte_names.push(cte.name.to_ascii_lowercase());
     }
-    collect_set_expr_edits(&query.body, table_rewrites, inject_weight, edits);
+    collect_set_expr_edits(&query.body, table_rewrites, inject_weight, cte_names, edits);
+    cte_names.truncate(base_len);
 }
 
 fn collect_set_expr_edits(
     expr: &SetExpr,
     table_rewrites: &BTreeMap<String, TableRewrite>,
     inject_weight: Option<Option<&str>>,
+    cte_names: &[String],
     edits: &mut Vec<(usize, usize, String)>,
 ) {
     match expr {
@@ -2469,25 +3027,111 @@ fn collect_set_expr_edits(
                 });
                 if !select_core_projects_weight(sel, effective_delta_alias) {
                     let expr_sql = match qualifier {
-                        Some(q) => format!(", {q}._weight AS _weight"),
-                        None => ", _weight".to_owned(),
+                        Some(q) => {
+                            let q_quoted = quote_sql_ident(q);
+                            format!(", {q_quoted}.{INTERNAL_WEIGHT_COL} AS {INTERNAL_WEIGHT_COL}")
+                        }
+                        None => format!(", {INTERNAL_WEIGHT_COL}"),
                     };
                     edits.push((sel.select_list_end, sel.select_list_end, expr_sql));
                 }
             }
-            for twj in &sel.from {
-                collect_factor_edits(&twj.relation, table_rewrites, edits);
-                for join in &twj.joins {
-                    collect_factor_edits(&join.relation, table_rewrites, edits);
+            for item in &sel.items {
+                if let SelectItem::Expr { expr, .. } = item {
+                    collect_expr_edits(expr, table_rewrites, cte_names, edits);
                 }
+            }
+            for twj in &sel.from {
+                collect_factor_edits(&twj.relation, table_rewrites, cte_names, edits);
+                for join in &twj.joins {
+                    collect_factor_edits(&join.relation, table_rewrites, cte_names, edits);
+                    if let Some(on_expr) = &join.on_expr {
+                        collect_expr_edits(on_expr, table_rewrites, cte_names, edits);
+                    }
+                }
+            }
+            if let Some((where_expr, _)) = &sel.where_clause {
+                collect_expr_edits(where_expr, table_rewrites, cte_names, edits);
+            }
+            for (group_expr, _) in &sel.group_by {
+                collect_expr_edits(group_expr, table_rewrites, cte_names, edits);
+            }
+            if let Some(having_expr) = &sel.having {
+                collect_expr_edits(having_expr, table_rewrites, cte_names, edits);
             }
         }
         SetExpr::SetOperation { left, right, .. } => {
-            collect_set_expr_edits(left, table_rewrites, inject_weight, edits);
-            collect_set_expr_edits(right, table_rewrites, inject_weight, edits);
+            collect_set_expr_edits(left, table_rewrites, inject_weight, cte_names, edits);
+            collect_set_expr_edits(right, table_rewrites, inject_weight, cte_names, edits);
         }
         SetExpr::Query(q) => {
-            collect_rewrite_edits(q, table_rewrites, inject_weight, edits);
+            let mut nested = cte_names.to_vec();
+            collect_rewrite_edits(q, table_rewrites, inject_weight, &mut nested, edits);
+        }
+    }
+}
+
+fn collect_expr_edits(
+    expr: &Expr,
+    table_rewrites: &BTreeMap<String, TableRewrite>,
+    cte_names: &[String],
+    edits: &mut Vec<(usize, usize, String)>,
+) {
+    match expr {
+        Expr::Ident(_) | Expr::Literal | Expr::FloatLiteral => {}
+        Expr::UnaryOp { expr }
+        | Expr::Cast { expr, .. }
+        | Expr::IsNull { expr }
+        | Expr::Nested(expr) => collect_expr_edits(expr, table_rewrites, cte_names, edits),
+        Expr::BinaryOp { left, right, .. } | Expr::IsDistinctFrom { left, right } => {
+            collect_expr_edits(left, table_rewrites, cte_names, edits);
+            collect_expr_edits(right, table_rewrites, cte_names, edits);
+        }
+        Expr::Function { args, filter, .. } => {
+            for arg in args {
+                if let FuncArg::Expr(e) = arg {
+                    collect_expr_edits(e, table_rewrites, cte_names, edits);
+                }
+            }
+            if let Some(f) = filter {
+                collect_expr_edits(f, table_rewrites, cte_names, edits);
+            }
+        }
+        Expr::Case {
+            operand,
+            branches,
+            else_expr,
+        } => {
+            if let Some(op) = operand {
+                collect_expr_edits(op, table_rewrites, cte_names, edits);
+            }
+            for (w, t) in branches {
+                collect_expr_edits(w, table_rewrites, cte_names, edits);
+                collect_expr_edits(t, table_rewrites, cte_names, edits);
+            }
+            if let Some(el) = else_expr {
+                collect_expr_edits(el, table_rewrites, cte_names, edits);
+            }
+        }
+        Expr::Between { expr, low, high } => {
+            collect_expr_edits(expr, table_rewrites, cte_names, edits);
+            collect_expr_edits(low, table_rewrites, cte_names, edits);
+            collect_expr_edits(high, table_rewrites, cte_names, edits);
+        }
+        Expr::InList { expr, list } => {
+            collect_expr_edits(expr, table_rewrites, cte_names, edits);
+            for item in list {
+                collect_expr_edits(item, table_rewrites, cte_names, edits);
+            }
+        }
+        Expr::InSubquery { expr, query } => {
+            collect_expr_edits(expr, table_rewrites, cte_names, edits);
+            let mut nested = cte_names.to_vec();
+            collect_rewrite_edits(query, table_rewrites, None, &mut nested, edits);
+        }
+        Expr::Exists { query } | Expr::Subquery(query) => {
+            let mut nested = cte_names.to_vec();
+            collect_rewrite_edits(query, table_rewrites, None, &mut nested, edits);
         }
     }
 }
@@ -2495,6 +3139,7 @@ fn collect_set_expr_edits(
 fn collect_factor_edits(
     factor: &TableFactor,
     table_rewrites: &BTreeMap<String, TableRewrite>,
+    cte_names: &[String],
     edits: &mut Vec<(usize, usize, String)>,
 ) {
     match factor {
@@ -2504,18 +3149,28 @@ fn collect_factor_edits(
             alias,
             ..
         } => {
-            if let Some(rw) = table_rewrites.get(name) {
+            if cte_names.iter().any(|c| c.eq_ignore_ascii_case(name)) {
+                return;
+            }
+            let rw = table_rewrites.get(name).or_else(|| {
+                table_rewrites
+                    .iter()
+                    .find(|(k, _)| k.eq_ignore_ascii_case(name))
+                    .map(|(_, v)| v)
+            });
+            if let Some(rw) = rw {
                 let mut rep = rw.replacement.clone();
                 if rw.preserve_alias && alias.is_none() {
                     let base = name.rsplit('.').next().unwrap_or(name.as_str());
                     rep.push_str(" AS ");
-                    rep.push_str(base);
+                    rep.push_str(&quote_sql_ident(base));
                 }
                 edits.push((name_span.start, name_span.end, rep));
             }
         }
         TableFactor::Subquery { query, .. } => {
-            collect_rewrite_edits(query, table_rewrites, None, edits);
+            let mut nested = cte_names.to_vec();
+            collect_rewrite_edits(query, table_rewrites, None, &mut nested, edits);
         }
     }
 }
@@ -2524,8 +3179,8 @@ fn collect_factor_edits(
 /// `GROUP BY` [`QueryKind::LinearAggregate`] query.
 ///
 /// For every group key touched in `__gf_delta_0`, emits:
-/// - New aggregate state from `src VERSION AS OF <to_tok>` with `_weight = +1`
-/// - Old aggregate state from `src VERSION AS OF <from_id>` with `_weight = -1`
+/// - New aggregate state from `src VERSION AS OF <to_tok>` with `__gf_zset_weight = +1`
+/// - Old aggregate state from `src VERSION AS OF <from_id>` with `__gf_zset_weight = -1`
 ///
 /// Matching uses SQL null-safe `IS NOT DISTINCT FROM` so `NULL` group keys,
 /// `NULL` aggregate values (`SUM` over all-NULL rows), zero-out groups, empty
@@ -2550,9 +3205,12 @@ pub fn build_linear_aggregate_delta_sql(
         return None;
     }
 
-    let effective_alias = alias
-        .as_deref()
-        .unwrap_or_else(|| src_table.rsplit('.').next().unwrap_or(src_table));
+    let effective_alias = quote_sql_ident(
+        alias
+            .as_deref()
+            .unwrap_or_else(|| src_table.rsplit('.').next().unwrap_or(src_table)),
+    );
+    let quoted_src_table = quote_sql_relation(src_table);
     let select_list = sql[sel.select_list_start..sel.select_list_end].trim();
     let where_sql = sel
         .where_clause
@@ -2561,7 +3219,10 @@ pub fn build_linear_aggregate_delta_sql(
     let group_exprs: Vec<&str> = sel
         .group_by
         .iter()
-        .map(|(_, span)| sql[span.start..span.end].trim())
+        .map(|(g_expr, span)| {
+            let resolved_span = resolve_group_by_alias_span(sel, g_expr).unwrap_or(*span);
+            sql[resolved_span.start..resolved_span.end].trim()
+        })
         .collect();
     let group_by_list = group_exprs.join(", ");
 
@@ -2587,12 +3248,12 @@ pub fn build_linear_aggregate_delta_sql(
     );
 
     let new_branch = format!(
-        "SELECT {select_list}, CAST(1 AS BIGINT) AS _weight\nFROM {src_table} VERSION AS OF {to_tok} AS {effective_alias}\nINNER JOIN __gf_keys AS __gf_k ON {key_join_cond}{where_clause_str}\nGROUP BY {group_by_list}"
+        "SELECT {select_list}, CAST(1 AS BIGINT) AS {INTERNAL_WEIGHT_COL}\nFROM {quoted_src_table} VERSION AS OF {to_tok} AS {effective_alias}\nINNER JOIN __gf_keys AS __gf_k ON {key_join_cond}{where_clause_str}\nGROUP BY {group_by_list}"
     );
 
     if let Some(from_id) = from_snap {
         let old_branch = format!(
-            "SELECT {select_list}, CAST(-1 AS BIGINT) AS _weight\nFROM {src_table} VERSION AS OF {from_id} AS {effective_alias}\nINNER JOIN __gf_keys AS __gf_k ON {key_join_cond}{where_clause_str}\nGROUP BY {group_by_list}"
+            "SELECT {select_list}, CAST(-1 AS BIGINT) AS {INTERNAL_WEIGHT_COL}\nFROM {quoted_src_table} VERSION AS OF {from_id} AS {effective_alias}\nINNER JOIN __gf_keys AS __gf_k ON {key_join_cond}{where_clause_str}\nGROUP BY {group_by_list}"
         );
         Some(format!(
             "-- GOOSEFLOW INCREMENTAL LINEAR AGGREGATE ({model_name})\nWITH {delta_cte_sql},\n{keys_cte}\n{new_branch}\nUNION ALL\n{old_branch}"
@@ -2611,7 +3272,7 @@ mod tests {
     #[test]
     fn rejects_invalid_and_non_select_sql() {
         for bad in [
-            "SELEKT * FROM orders",
+            "BADSQL * FROM orders",
             "SELECT FROM orders",
             "SELECT id FROM orders WHERE (",
             "DELETE FROM orders",

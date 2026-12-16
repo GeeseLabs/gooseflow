@@ -874,7 +874,7 @@ mod tests {
         assert!(
             plan_small.waves[0]
                 .sql
-                .contains("CAST(-1 AS BIGINT) AS _weight")
+                .contains("CAST(-1 AS BIGINT) AS __gf_zset_weight")
         );
 
         // Large upstream FULL replacement (80% changed >= 50%) -> cleanly degrades to FULL!
@@ -955,7 +955,8 @@ mod tests {
         let leaf_models = parse_models_sql(leaf_sql).unwrap();
         assert!(build_cascade_plan(&["base_t"], &leaf_models, &BTreeMap::new()).is_err());
 
-        // 3. Compaction-only upstream transition produces NoOp (zero compute!)
+        // 3. Compaction-only upstream transition produces NoOp (zero compute!) when backed by an
+        //    explicit unbroken snapshot ancestry chain.
         let ok_sql = r#"
             CREATE DYNAMIC TABLE filtered TARGET_LAG = '1 minute' AS SELECT id FROM base_t WHERE id > 0;
         "#;
@@ -966,6 +967,20 @@ mod tests {
             TableCatalogState {
                 current_snapshot_id: Some(11),
                 last_transition: UpstreamTransition::CompactionOnly,
+                snapshot_history: vec![
+                    crate::cascade::SnapshotSummaryEntry {
+                        snapshot_id: 10,
+                        parent_snapshot_id: None,
+                        transition: UpstreamTransition::IncrementalDelta,
+                        estimated_change_pct: 100,
+                    },
+                    crate::cascade::SnapshotSummaryEntry {
+                        snapshot_id: 11,
+                        parent_snapshot_id: Some(10),
+                        transition: UpstreamTransition::CompactionOnly,
+                        estimated_change_pct: 0,
+                    },
+                ],
                 ..Default::default()
             },
         );
@@ -996,8 +1011,9 @@ mod tests {
         "#;
         let models = parse_models_sql(sql).unwrap();
 
-        // 1. Incremental bilinear join where `users` has no prior watermark (`B_old = ∅`). Must
-        //    emit ONLY single branch2 (no UNION ALL double counting!) and keep `AS users` alias +
+        // 1. Existing target missing `users` watermark MUST safely degrade to FULL in
+        //    `build_cascade_plan` (preventing duplicate rows from lost lineage), while direct
+        //    `rewrite_refresh_sql` with `B_old = ∅` omits empty branch1 and preserves aliases +
         //    UTF-8.
         let mut init_cat = BTreeMap::new();
         init_cat.insert(
@@ -1023,7 +1039,28 @@ mod tests {
             },
         );
         let init_plan = build_cascade_plan(&["orders", "users"], &models, &init_cat).unwrap();
-        let init_sql = &init_plan.waves[0].sql;
+        assert_eq!(init_plan.waves[0].mode.mode, CascadeMode::Full);
+
+        let init_sql = crate::cascade::rewrite_refresh_sql(
+            &models[0],
+            CascadeMode::IncrementalDelta,
+            &[
+                crate::cascade::SnapshotRef {
+                    table: "orders".into(),
+                    from_snapshot_id: Some(9),
+                    to_snapshot_id: 10,
+                    transition: UpstreamTransition::IncrementalDelta,
+                },
+                crate::cascade::SnapshotRef {
+                    table: "users".into(),
+                    from_snapshot_id: None,
+                    to_snapshot_id: 20,
+                    transition: UpstreamTransition::IncrementalDelta,
+                },
+            ],
+            &[],
+            Some(1),
+        );
         assert!(
             !init_sql.contains("UNION ALL"),
             "initial bilinear join must omit empty branch1: {init_sql}"
@@ -1051,8 +1088,8 @@ mod tests {
             raw_plan.waves[0].sql
         );
 
-        // 1b. Both upstreams missing prior watermark on incremental refresh (`A_old = ∅, B_old =
-        // ∅`):
+        // 1b. Both upstreams missing prior watermark on existing target -> safe FULL (no double
+        // count):
         let mut both_none_cat = init_cat.clone();
         both_none_cat.insert(
             "joined_dt".into(),
@@ -1064,9 +1101,10 @@ mod tests {
         );
         let both_none_plan =
             build_cascade_plan(&["orders", "users"], &models, &both_none_cat).unwrap();
+        assert_eq!(both_none_plan.waves[0].mode.mode, CascadeMode::Full);
         assert!(
             !both_none_plan.waves[0].sql.contains("UNION ALL"),
-            "initial incremental join with both from=None must not double count: {}",
+            "initial join with missing watermarks must not double count: {}",
             both_none_plan.waves[0].sql
         );
 
@@ -1088,8 +1126,14 @@ mod tests {
         assert!(inc_sql.contains("users VERSION AS OF 19"), "{inc_sql}");
         assert!(inc_sql.contains("__gf_delta_1 AS users"), "{inc_sql}");
         assert!(inc_sql.contains("orders VERSION AS OF 10"), "{inc_sql}");
-        assert!(inc_sql.contains("orders._weight AS _weight"), "{inc_sql}");
-        assert!(inc_sql.contains("users._weight AS _weight"), "{inc_sql}");
+        assert!(
+            inc_sql.contains("orders.__gf_zset_weight AS __gf_zset_weight"),
+            "{inc_sql}"
+        );
+        assert!(
+            inc_sql.contains("users.__gf_zset_weight AS __gf_zset_weight"),
+            "{inc_sql}"
+        );
 
         // 3. Explicit aliases and SELECT * / UNION ALL weight projection rules:
         let alias_sql = r#"
@@ -1143,16 +1187,24 @@ mod tests {
             .iter()
             .find(|w| w.table == "aliased_join")
             .unwrap();
-        assert!(aj.sql.contains("o._weight AS _weight"), "{}", aj.sql);
-        assert!(aj.sql.contains("u._weight AS _weight"), "{}", aj.sql);
+        assert!(
+            aj.sql.contains("o.__gf_zset_weight AS __gf_zset_weight"),
+            "{}",
+            aj.sql
+        );
+        assert!(
+            aj.sql.contains("u.__gf_zset_weight AS __gf_zset_weight"),
+            "{}",
+            aj.sql
+        );
         let sf = extra_plan
             .waves
             .iter()
             .find(|w| w.table == "star_filter")
             .unwrap();
         assert!(
-            !sf.sql.contains("*, _weight"),
-            "SELECT * must not duplicate _weight: {}",
+            !sf.sql.contains("*, __gf_zset_weight"),
+            "SELECT * must not duplicate __gf_zset_weight: {}",
             sf.sql
         );
         let up = extra_plan
@@ -1161,9 +1213,9 @@ mod tests {
             .find(|w| w.table == "union_proj")
             .unwrap();
         assert_eq!(
-            up.sql.matches(", _weight FROM").count(),
+            up.sql.matches(", __gf_zset_weight FROM").count(),
             2,
-            "both UNION ALL branches must project _weight: {}",
+            "both UNION ALL branches must project __gf_zset_weight: {}",
             up.sql
         );
     }

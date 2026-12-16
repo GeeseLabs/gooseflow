@@ -927,15 +927,16 @@ mod tests {
         assert_eq!(dry["dry_run"].as_bool(), Some(true));
         assert_eq!(dry["plan"]["waves"].as_array().map(Vec::len), Some(2));
 
-        // 2. Live loopback mock Flock HTTP server (handles /api/v1/workspaces/validate + 2 waves x
-        //    (compute + publish)).
+        // 2. Live loopback mock Flock HTTP server (handles /api/v1/workspaces/validate + 2 direct
+        //    CTAS waves).
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
         let captured = Arc::new(Mutex::new(Vec::<String>::new()));
         let captured_srv = Arc::clone(&captured);
+        let dir_srv = dir.path().to_path_buf();
         let server = thread::spawn(move || {
             let mut next_snap = 500i64;
-            for seq in 1..=5u64 {
+            for seq in 1..=3u64 {
                 let (mut s, _) = listener.accept().unwrap();
                 let req = read_http_request(&mut s);
                 captured_srv.lock().unwrap().push(req.clone());
@@ -943,9 +944,25 @@ mod tests {
                     r#"{"valid":true,"declarations":1}"#.to_owned()
                 } else if req.contains("CREATE OR REPLACE TABLE") {
                     next_snap += 1;
-                    format!(
-                        r#"{{"job_id":{seq},"state":"SUCCEEDED","total_rows":42,"wall_ms":2.0,"sink_summary":{{"snapshot_id":{next_snap},"rows_written":42}}}}"#
-                    )
+                    let tbl_name = if req.contains("CREATE OR REPLACE TABLE clean_orders") {
+                        "clean_orders"
+                    } else {
+                        "user_totals"
+                    };
+                    let tbl_dir = dir_srv.join(tbl_name);
+                    write_iceberg_metadata_version(&tbl_dir, 1, next_snap, 1_700_000_000_000);
+                    serde_json::to_string(&json!({
+                        "job_id": seq,
+                        "state": "SUCCEEDED",
+                        "total_rows": 42,
+                        "wall_ms": 2.0,
+                        "sink_summary": {
+                            "target_path": tbl_dir.to_string_lossy(),
+                            "snapshot_id": next_snap,
+                            "rows_written": 42
+                        }
+                    }))
+                    .unwrap()
                 } else {
                     format!(
                         r#"{{"job_id":{seq},"state":"SUCCEEDED","total_rows":42,"wall_ms":4.5,"schema":[{{"name":"id"}},{{"name":"uid"}},{{"name":"amt"}}]}}"#
@@ -992,19 +1009,20 @@ mod tests {
         assert_eq!(executed[0]["table"].as_str(), Some("clean_orders"));
         assert_eq!(executed[1]["table"].as_str(), Some("user_totals"));
 
-        // Verify Goosefile workspace was sent on compute + publish jobs and second wave
+        // Verify Goosefile workspace was sent on direct CTAS jobs and second wave
         // substituted the concrete snapshot ID committed by wave 1!
         let reqs = captured.lock().unwrap();
-        assert_eq!(reqs.len(), 5);
+        assert_eq!(reqs.len(), 3);
         assert!(reqs[1].contains("CATALOG lake TYPE ICEBERG"));
-        assert!(reqs[2].contains("CREATE OR REPLACE TABLE clean_orders USING ICEBERG"));
-        assert!(reqs[3].contains("CATALOG lake TYPE ICEBERG"));
+        assert!(reqs[1].contains("CREATE OR REPLACE TABLE clean_orders USING ICEBERG"));
+        assert!(reqs[2].contains("CATALOG lake TYPE ICEBERG"));
+        assert!(reqs[2].contains("CREATE OR REPLACE TABLE user_totals USING ICEBERG"));
         let snap1 = executed[0]["committed_snapshot_id"].as_i64().unwrap();
         assert_eq!(snap1, 501);
         assert!(
-            reqs[3].contains(&format!("VERSION AS OF {snap1}")),
+            reqs[2].contains(&format!("VERSION AS OF {snap1}")),
             "downstream wave must pin concrete upstream snapshot {snap1}: {}",
-            reqs[3]
+            reqs[2]
         );
 
         // 3. Second `plan` with persisted state must report NoOp for both tables!
@@ -1087,28 +1105,29 @@ mod tests {
         .unwrap();
         let state_path = dir.path().join("catalog_state.json");
 
-        // Round 1: execute `up` against mock Flock server (compute + publish) and persist
-        // state.json.
+        // Round 1: execute `up` against mock Flock server (single direct CTAS job) and persist
+        // state.json + real Iceberg lineage metadata.
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let endpoint = format!("http://{}", listener.local_addr().unwrap());
+        let dt_dir_srv = dir.path().join("orders_dt");
         let server_thread = thread::spawn(move || {
-            for (job_id, body) in [
-                (
-                    1,
-                    r#"{"job_id":1,"state":"SUCCEEDED","total_rows":1,"wall_ms":1.0,"schema":[{"name":"id"},{"name":"amt"}]}"#,
-                ),
-                (
-                    2,
-                    r#"{"job_id":2,"state":"SUCCEEDED","total_rows":1,"wall_ms":1.0,"sink_summary":{"snapshot_id":3001,"rows_written":1}}"#,
-                ),
-            ] {
-                let (mut s, _) = listener.accept().unwrap();
-                let req = read_http_request(&mut s);
-                if job_id == 2 {
-                    assert!(req.contains("CREATE OR REPLACE TABLE orders_dt USING ICEBERG"));
+            let (mut s, _) = listener.accept().unwrap();
+            let req = read_http_request(&mut s);
+            assert!(req.contains("CREATE OR REPLACE TABLE orders_dt USING ICEBERG"));
+            write_iceberg_metadata_version(&dt_dir_srv, 1, 3001, 1_700_000_000_500);
+            let body = serde_json::to_string(&json!({
+                "job_id": 1,
+                "state": "SUCCEEDED",
+                "total_rows": 1,
+                "wall_ms": 1.0,
+                "sink_summary": {
+                    "target_path": dt_dir_srv.to_string_lossy(),
+                    "snapshot_id": 3001,
+                    "rows_written": 1
                 }
-                write_http_json_response(&mut s, body);
-            }
+            }))
+            .unwrap();
+            write_http_json_response(&mut s, &body);
         });
         let up_res = run_flock_cli(
             "up",
@@ -1206,19 +1225,18 @@ mod tests {
             Some(1)
         );
 
-        // Live control loop: tick 1 executes compute + publish, tick 2 sees NoOp and stops via
-        // --stop-when-idle.
+        // Live control loop: tick 1 executes a single direct CTAS job, tick 2 sees NoOp and stops
+        // via --stop-when-idle.
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let endpoint = format!("http://{}", listener.local_addr().unwrap());
         let server = thread::spawn(move || {
-            for body in [
-                r#"{"job_id":7,"state":"SUCCEEDED","total_rows":10,"wall_ms":2.0,"schema":[{"name":"id"},{"name":"amt"}]}"#,
-                r#"{"job_id":8,"state":"SUCCEEDED","total_rows":10,"wall_ms":1.5,"sink_summary":{"snapshot_id":4001,"rows_written":10}}"#,
-            ] {
-                let (mut s, _) = listener.accept().unwrap();
-                let _ = read_http_request(&mut s);
-                write_http_json_response(&mut s, body);
-            }
+            let (mut s, _) = listener.accept().unwrap();
+            let req = read_http_request(&mut s);
+            assert!(req.contains("CREATE OR REPLACE TABLE orders_dt USING ICEBERG"));
+            write_http_json_response(
+                &mut s,
+                r#"{"job_id":7,"state":"SUCCEEDED","total_rows":10,"wall_ms":1.5,"sink_summary":{"snapshot_id":4001,"rows_written":10}}"#,
+            );
         });
 
         let live = run_flock_cli(
@@ -1387,7 +1405,7 @@ mod tests {
 
         // 3. Invalid SQL models are rejected during validate
         for bad_sql in [
-            "CREATE DYNAMIC TABLE dt TARGET_LAG='1 second' AS SELEKT * FROM orders;",
+            "CREATE DYNAMIC TABLE dt TARGET_LAG='1 second' AS BADSQL * FROM orders;",
             "CREATE DYNAMIC TABLE dt TARGET_LAG='1 second' AS SELECT FROM orders;",
             "CREATE DYNAMIC TABLE dt TARGET_LAG='1 second' AS SELECT id FROM orders WHERE (;",
             "CREATE DYNAMIC TABLE dt TARGET_LAG='1 second' AS DELETE FROM orders;",

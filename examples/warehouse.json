@@ -1,0 +1,6 @@
+{
+  "sources": {
+    "orders": "warehouse/orders"
+  },
+  "tables": []
+}

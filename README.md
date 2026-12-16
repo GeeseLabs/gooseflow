@@ -1,0 +1,81 @@
+# GooseFlow
+
+> [!WARNING]
+> **Work in Progress — Early Development (Not Production Ready).**
+> GooseFlow is under active construction. End-to-end Iceberg materialization, Flock protocol execution, incremental rewrite correctness, and CLI ergonomics are actively being completed and hardened. APIs, CLI flags, SQL syntax, and on-disk state formats may change without notice.
+
+**Incremental dataflow and Flow Tables over Apache Iceberg.**
+
+GooseFlow maintains declarative, continuously refreshed materialized views (**Flow Tables**) directly on open **Apache Iceberg v2/v3** tables. It pairs a narrow, mathematically exact **DBSP Z-set incremental engine** with an automatic **cost- and operator-driven full-refresh fallback** (`REFRESH_MODE = AUTO`), closing the open-lakehouse loop:
+
+```text
+PostgreSQL / ETL  ──▶  Postberg (CDC)  ──▶  Apache Iceberg v2/v3
+                                                  │
+                                                  ▼
+                                        GooseFlow (Flow Tables)
+                                       [Z-Set IVM  <->  AUTO Full]
+                                                  │
+                                                  ▼
+                                   Apache Iceberg v2/v3 Target Tables
+                                                  │
+                                                  ▼
+                                    GooseDB / DuckDB / Spark (Zero-Plugin Read)
+```
+
+## Core Design Principles
+
+1. **Standard Apache Iceberg Output**: Every Flow Table is a plain Iceberg v2/v3 table (Parquet data files with explicit field IDs + Position Delete Files / Puffin Deletion Vectors). Any Iceberg reader (`GooseDB`, `DuckDB`, `Spark`, `Trino`) reads it natively with zero custom plugins.
+2. **Atomic Snapshot Watermarks**: Each target Iceberg snapshot atomically records consumed upstream watermarks (`gooseflow.upstream_watermarks`), aligned root cut (`gooseflow.root_cut`), query fingerprint (`gooseflow.query_hash`), and refresh mode (`gooseflow.refresh_mode`) in Iceberg snapshot metadata via non-overwriting CAS.
+3. **Compaction-Aware Watermark Advance**: Iceberg compaction (`operation = replace`) preserves logical rows. When every unconsumed snapshot in `(watermark, head]` is a verified pure compaction, a Flow Table advances its watermark metadata with zero compute.
+4. **Hybrid `REFRESH_MODE = AUTO` (Never "DBSP Everywhere")**:
+   - **Incremental DBSP Z-set path** for `Filter`, `Project`, `UNION ALL`, linear `GROUP BY` `COUNT`/`SUM` aggregations, and inner equi-joins over distinct non-floating-point sources when churn stays below threshold.
+   - **Automatic Full Refresh fallback** for unsupported operators (`WINDOW`, `AVG`/`MIN`/`MAX`, `DISTINCT`, outer joins, `LIMIT`/`OFFSET`/`FETCH`, volatile functions, floating-point columns, subqueries, self-joins, `HAVING`) or high-churn full replacements.
+5. **Cascading Flow Table DAGs**: Flow Tables can consume other Flow Tables in topological order with `FRESHNESS = DOWNSTREAM` inheritance and diamond `CONSISTENT_ROOT_CUT` coordination.
+
+## Flock Client CLI
+
+GooseFlow is a lightweight **Flock Client** that parses declarative `CREATE FLOW TABLE` SQL models, plans cascading Flow Table waves with diamond-consistent root cuts and `DOWNSTREAM` freshness/priority inheritance, rewrites incremental signed Z-set deltas, and dispatches execution to `goose serve` (`/api/v1/jobs`).
+
+```text
+gooseflow flock validate examples/models.sql --goosefile examples/Goosefile
+gooseflow flock plan examples/models.sql --warehouse examples/warehouse.json
+gooseflow flock up examples/models.sql --warehouse examples/warehouse.json --endpoint http://127.0.0.1:8080 --catalog-state state.json
+gooseflow flock control examples/models.sql --warehouse examples/warehouse.json --endpoint http://127.0.0.1:8080 --catalog-state state.json --once
+gooseflow flock status examples/models.sql --catalog-state state.json
+gooseflow flock pause examples/models.sql clean_orders --reason maintenance --catalog-state state.json
+gooseflow flock recompute examples/models.sql clean_orders --cascade --catalog-state state.json
+gooseflow flock resume examples/models.sql clean_orders --catalog-state state.json
+gooseflow simulate examples/scenario.json
+```
+
+All commands emit structured JSON to stdout and diagnostics to stderr. Run `gooseflow --help`, `gooseflow --version`, or `gooseflow flock <subcommand> --help` for full flag details. See [examples/README.md](examples/README.md) for a complete runnable end-to-end walkthrough against `goose serve`.
+
+### Declarative Flow Tables & Pre-Publication Quality Checks
+
+```sql
+CREATE FLOW TABLE clean_orders
+  FRESHNESS = DOWNSTREAM
+  CHECK (positive_amount: amt > 0)
+  ASSERT (uid IS NOT NULL) ON FAILURE WARN
+AS
+SELECT id, uid, amt FROM orders;
+
+CREATE FLOW TABLE customer_totals
+  FRESHNESS = '1m'
+AS
+SELECT uid, COUNT(*) AS order_cnt, SUM(amt) AS total_amt
+FROM clean_orders
+GROUP BY uid;
+```
+
+- `FRESHNESS` accepts compact durations (`'30s'`, `'1m'`, `'2h'`), long durations (`'30 seconds'`, `'1 minute'`, `'2 hours'`), or `DOWNSTREAM` (inherit tightest downstream freshness).
+- `CHECK` / `ASSERT` predicates must evaluate to true for every row. By default (`ON FAILURE BLOCK`), any violation or audit error blocks publication and its downstream branch. Use `ON FAILURE WARN` to record a warning and still publish. Checked Flow Tables materialize a full candidate for audit before publishing; unchecked Flow Tables publish directly via server-side `CREATE OR REPLACE TABLE ... USING ICEBERG`.
+- Use the same `--catalog-state` path for `up`, `control`, and operator commands (`status`, `pause`, `resume`, `recompute`). Pausing a Flow Table also fences its descendants. Recompute requests persist until publication succeeds; add `--cascade` to include all descendants.
+
+## Architecture & Roadmap
+
+See [RFC-0001: GooseFlow Architecture](docs/rfc-0001-gooseflow-architecture.md) and [RFC-0002: Runtime Scheduling](docs/rfc-0002-capacity-and-lag-scheduling.md) for the Z-set incremental view maintenance model, Iceberg snapshot lineage watermarks, `AUTO` cost model, and offline discrete-event scheduler simulation.
+
+## License
+
+Licensed under the [Elastic License 2.0 (ELv2)](LICENSE).

@@ -1,0 +1,105 @@
+// Copyright 2026 GooseFlow Developers
+//
+// Licensed under the Elastic License 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     https://www.elastic.co/licensing/elastic-license
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+//! Lightweight Flock Client and cascading Flow Table-on-Flow Table
+//! orchestration for GooseFlow.
+//!
+//! Responsibilities:
+//! - Parse declarative `CREATE FLOW TABLE ... AS SELECT ...` SQL models.
+//! - Compute cascading DAG topology, `DOWNSTREAM` freshness/priority inheritance, diamond
+//!   `CONSISTENT_ROOT_CUT` wave plans, and upstream `FULL`-fallback handling.
+//! - Rewrite Flow Table SQL into pinned-snapshot `FULL` or bilinear Z-set `__gf_zset_weight`
+//!   `INCREMENTAL` SQL for execution on Flock (`goose serve`).
+//! - Submit, poll, and cancel SQL jobs against Flock's `/api/v1/jobs` HTTP API while mapping
+//!   GooseFlow priorities to Flock tenant weights and producing canonical Iceberg snapshot lineage
+//!   properties.
+
+pub mod cascade;
+pub mod client;
+pub mod controller;
+pub mod error;
+pub mod loader;
+pub mod sql_ast;
+pub mod sql_model;
+
+pub use cascade::CascadeMode;
+pub use cascade::CascadeModeReason;
+pub use cascade::CascadeOrchestrator;
+pub use cascade::CascadePlan;
+pub use cascade::CascadeWave;
+pub use cascade::EffectivePolicy;
+pub use cascade::ExecutedWave;
+pub use cascade::IcebergLineageSummary;
+pub use cascade::LastRun;
+pub use cascade::QualityGateReport;
+pub use cascade::SnapshotRef;
+pub use cascade::SnapshotSummaryEntry;
+pub use cascade::SourceDeltaWindow;
+pub use cascade::TableCatalogState;
+pub use cascade::UpstreamTransition;
+pub use cascade::build_cascade_plan;
+pub use cascade::build_direct_iceberg_publish_sql;
+pub use cascade::build_iceberg_publish_sql;
+pub use cascade::format_root_cut;
+pub use cascade::rewrite_refresh_sql;
+pub use client::FlockClientConfig;
+pub use client::FlockColumnSchema;
+pub use client::FlockExecutor;
+pub use client::FlockJobRecord;
+pub use client::FlockJobRequest;
+pub use client::FlockJobState;
+pub use client::FlockSinkSummary;
+pub use client::HttpFlockClient;
+pub use client::InMemoryFlockExecutor;
+pub use client::TenantPriorityMap;
+pub use controller::DeferredWave;
+pub use controller::FlockControlOptions;
+pub use controller::FlockController;
+pub use controller::FlockTickPlan;
+pub use controller::FlockTickReport;
+pub use controller::current_utc_ms;
+pub use controller::format_utc_ms;
+pub use error::Exn;
+pub use error::FlockError;
+pub use error::Result;
+pub use loader::WarehouseLayout;
+pub use loader::advance_iceberg_watermark_metadata;
+pub use loader::catalog_state_from_iceberg_metadata;
+pub use loader::commit_iceberg_lineage_summary;
+pub use loader::iceberg_schema_column_names;
+pub use loader::load_catalog_state_file;
+pub use loader::load_goosefile;
+pub use loader::load_local_iceberg_metadata;
+pub use loader::load_local_iceberg_metadata_versioned;
+pub use loader::load_models_from_path;
+pub use loader::load_warehouse_catalog_state;
+pub use loader::load_warehouse_layout;
+pub use loader::parse_kv_watermarks;
+pub use loader::save_catalog_state_file_atomic;
+pub use loader::validate_catalog_state;
+pub use sql_ast::INTERNAL_WEIGHT_COL;
+pub use sql_ast::quote_sql_ident;
+pub use sql_ast::quote_sql_relation;
+pub use sql_model::DynamicTableModel;
+pub use sql_model::FailurePolicy;
+pub use sql_model::FlowTableModel;
+pub use sql_model::FreshnessSpec;
+pub use sql_model::IvmCapability;
+pub use sql_model::PriorityTier;
+pub use sql_model::QualityCheck;
+pub use sql_model::QueryKind;
+pub use sql_model::TargetLagSpec;
+pub use sql_model::parse_dynamic_table;
+pub use sql_model::parse_flow_table;
+pub use sql_model::parse_models_sql;

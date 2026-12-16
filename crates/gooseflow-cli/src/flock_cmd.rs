@@ -32,6 +32,7 @@ use gooseflow_flock::Result as FlockResult;
 use gooseflow_flock::TableCatalogState;
 use gooseflow_flock::TenantPriorityMap;
 use gooseflow_flock::build_cascade_plan;
+use gooseflow_flock::catalog_state_from_iceberg_metadata;
 use gooseflow_flock::current_utc_ms;
 use gooseflow_flock::error::OptionExt;
 use gooseflow_flock::error::ResultExt;
@@ -39,8 +40,9 @@ use gooseflow_flock::error::bail;
 use gooseflow_flock::error::ensure;
 use gooseflow_flock::load_catalog_state_file;
 use gooseflow_flock::load_goosefile;
+use gooseflow_flock::load_local_iceberg_metadata;
 use gooseflow_flock::load_models_from_path;
-use gooseflow_flock::load_warehouse_catalog_state;
+use gooseflow_flock::load_warehouse_layout;
 use gooseflow_flock::save_catalog_state_file_atomic;
 use serde_json::Value;
 use serde_json::json;
@@ -60,8 +62,48 @@ pub const FLOCK_HELP: &str = "Usage:
 Subcommands:
   validate  Parse SQL models, verify cascading DAG & IVM capability, and optionally validate Goosefile on Flock
   plan      Compute cascading wave plan, DOWNSTREAM lag inheritance, diamond CONSISTENT_ROOT_CUT, and rewritten SQL
-  up        Execute cascading Dynamic Table waves against Flock (/api/v1/jobs) and persist lineage watermarks
-  control   Run lag-driven continuous Dynamic Table reconciliation loop against Flock (/api/v1/jobs)";
+  up        Execute cascading Dynamic Table waves against Flock (/api/v1/jobs) and materialize Apache Iceberg targets
+  control   Run lag-driven continuous Dynamic Table reconciliation loop against Flock (/api/v1/jobs)
+  status    Inspect current snapshot, lag, SLA breaches, blockers, and quality gates
+  pause     Pause a Dynamic Table (and transitively fence its downstream consumers)
+  resume    Resume a paused Dynamic Table
+  recompute Request a forced FULL recomputation of a Dynamic Table (and optionally downstream with --cascade)";
+
+pub fn help_for_args(subcmd: &str, extra: &[String]) -> Option<&'static str> {
+    if matches!(subcmd, "--help" | "-h") {
+        return Some(FLOCK_HELP);
+    }
+    if extra.iter().any(|a| a == "--help" || a == "-h") {
+        return match subcmd {
+            "validate" => Some(
+                "Usage:\n  gooseflow flock validate MODELS_PATH [--base TABLE]... [--goosefile PATH] [--endpoint URL] [--token-env VAR] [--timeout-ms N]\n\nParse SQL models, verify cascading DAG & IVM capability, and optionally validate a Goosefile on Flock.",
+            ),
+            "plan" => Some(
+                "Usage:\n  gooseflow flock plan MODELS_PATH [--base TABLE]... [--catalog-state STATE.json] [--warehouse CONFIG.json]\n\nCompute cascading wave plan, DOWNSTREAM lag inheritance, diamond CONSISTENT_ROOT_CUT, and rewritten SQL.",
+            ),
+            "up" => Some(
+                "Usage:\n  gooseflow flock up MODELS_PATH --endpoint URL [--base TABLE]... [--goosefile PATH] [--catalog-state STATE.json] [--warehouse CONFIG.json] [--dry-run] [--token-env VAR] [--timeout-ms N]\n\nExecute cascading Dynamic Table waves against Flock (/api/v1/jobs), materialize Apache Iceberg tables, and persist lineage watermarks.",
+            ),
+            "control" => Some(
+                "Usage:\n  gooseflow flock control MODELS_PATH [--endpoint URL] [--base TABLE]... [--goosefile PATH] [--catalog-state STATE.json] [--warehouse CONFIG.json] [--once | --max-ticks N] [--poll-interval-ms N] [--stop-when-idle] [--force] [--dry-run] [--token-env VAR] [--timeout-ms N]\n\nRun lag-driven continuous Dynamic Table reconciliation loop against Flock (/api/v1/jobs).",
+            ),
+            "status" => Some(
+                "Usage:\n  gooseflow flock status MODELS_PATH [--base TABLE]... [--catalog-state STATE.json] [--warehouse CONFIG.json]\n\nInspect current snapshot, lag, SLA status, blockers, and quality gate results.",
+            ),
+            "pause" => Some(
+                "Usage:\n  gooseflow flock pause MODELS_PATH TABLE --catalog-state STATE.json [--base TABLE]... [--reason TEXT] [--dry-run]\n\nPause a Dynamic Table and fence downstream consumers.",
+            ),
+            "resume" => Some(
+                "Usage:\n  gooseflow flock resume MODELS_PATH TABLE --catalog-state STATE.json [--base TABLE]... [--dry-run]\n\nResume a paused Dynamic Table.",
+            ),
+            "recompute" => Some(
+                "Usage:\n  gooseflow flock recompute MODELS_PATH TABLE --catalog-state STATE.json [--base TABLE]... [--cascade] [--dry-run]\n\nSchedule a forced FULL recomputation for a Dynamic Table (and optionally downstream consumers with --cascade).",
+            ),
+            _ => None,
+        };
+    }
+    None
+}
 
 #[derive(Default)]
 struct FlockFlags {
@@ -181,6 +223,65 @@ fn parse_flock_flags(args: &[String]) -> FlockResult<FlockFlags> {
     Ok(flags)
 }
 
+fn validate_flags_for_subcommand(subcmd: &str, flags: &FlockFlags) -> FlockResult<()> {
+    ensure!(
+        !flags.cascade || subcmd == "recompute",
+        FlockError::new("--cascade requires recompute")
+    );
+    ensure!(
+        flags.reason.is_none() || subcmd == "pause",
+        FlockError::new("--reason requires pause")
+    );
+    let is_control = subcmd == "control";
+    ensure!(
+        !flags.once || is_control,
+        FlockError::new(format!("--once is not valid for `flock {subcmd}`"))
+    );
+    ensure!(
+        flags.max_ticks.is_none() || is_control,
+        FlockError::new(format!("--max-ticks is not valid for `flock {subcmd}`"))
+    );
+    ensure!(
+        flags.poll_interval_ms.is_none() || is_control,
+        FlockError::new(format!(
+            "--poll-interval-ms is not valid for `flock {subcmd}`"
+        ))
+    );
+    ensure!(
+        !flags.stop_when_idle || is_control,
+        FlockError::new(format!(
+            "--stop-when-idle is not valid for `flock {subcmd}`"
+        ))
+    );
+    ensure!(
+        !flags.force || is_control,
+        FlockError::new(format!("--force is not valid for `flock {subcmd}`"))
+    );
+    let allows_dry_run = matches!(subcmd, "up" | "control" | "pause" | "resume" | "recompute");
+    ensure!(
+        !flags.dry_run || allows_dry_run,
+        FlockError::new(format!("--dry-run is not valid for `flock {subcmd}`"))
+    );
+    let allows_endpoint = matches!(subcmd, "validate" | "up" | "control");
+    ensure!(
+        flags.endpoint.is_none() || allows_endpoint,
+        FlockError::new(format!("--endpoint is not valid for `flock {subcmd}`"))
+    );
+    ensure!(
+        flags.goosefile.is_none() || allows_endpoint,
+        FlockError::new(format!("--goosefile is not valid for `flock {subcmd}`"))
+    );
+    ensure!(
+        flags.token_env.is_none() || allows_endpoint,
+        FlockError::new(format!("--token-env is not valid for `flock {subcmd}`"))
+    );
+    ensure!(
+        flags.timeout_ms.is_none() || allows_endpoint,
+        FlockError::new(format!("--timeout-ms is not valid for `flock {subcmd}`"))
+    );
+    Ok(())
+}
+
 fn build_http_client(flags: &FlockFlags, endpoint: &str) -> FlockResult<HttpFlockClient> {
     let mut cfg = FlockClientConfig::new(endpoint);
     if let Some(ms) = flags.timeout_ms {
@@ -227,42 +328,63 @@ fn resolve_base_tables(
 
 /// Overlays live Iceberg snapshots from `--warehouse CONFIG.json` onto
 /// `state`, preserving lineage and refresh timestamp metadata from `state`
-/// whenever both refer to the exact same snapshot ID.
+/// whenever both refer to the exact same snapshot ID, and clearing stale
+/// cached snapshots when an explicitly configured table directory is absent.
 fn overlay_warehouse_state(
     state: &mut BTreeMap<String, TableCatalogState>,
     cfg_path: &Path,
     flags: &FlockFlags,
     models: &[DynamicTableModel],
 ) -> FlockResult<()> {
+    let layout = load_warehouse_layout(cfg_path)?;
     let mut candidate_tables: BTreeSet<String> = flags.base_tables.iter().cloned().collect();
+    for name in layout.configured_paths.keys() {
+        candidate_tables.insert(name.clone());
+    }
     for m in models {
         candidate_tables.insert(m.name.clone());
         for dep in m.source_names() {
             candidate_tables.insert(dep);
         }
     }
-    let live_map = load_warehouse_catalog_state(cfg_path, &candidate_tables)?;
-    for (table_name, mut live) in live_map {
-        if let Some(prev) = state.get(&table_name) {
-            live.paused = prev.paused;
-            live.pause_reason = prev.pause_reason.clone();
-            live.force_full_recompute = prev.force_full_recompute;
-            live.last_run = prev.last_run.clone();
+    for table_name in candidate_tables {
+        let Some(dir) = layout.table_dir(&table_name) else {
+            continue;
+        };
+        if let Some(meta) = load_local_iceberg_metadata(&dir)? {
+            let mut live = catalog_state_from_iceberg_metadata(&meta);
+            if let Some(prev) = state.get(&table_name) {
+                live.paused = prev.paused;
+                live.pause_reason = prev.pause_reason.clone();
+                live.force_full_recompute = prev.force_full_recompute;
+                live.last_run = prev.last_run.clone();
+                live.failed_attempts = prev.failed_attempts;
+            }
+            if let Some(prev) = state.get(&table_name)
+                && prev.current_snapshot_id == live.current_snapshot_id
+            {
+                if live.upstream_watermarks.is_empty() && !prev.upstream_watermarks.is_empty() {
+                    live.upstream_watermarks = prev.upstream_watermarks.clone();
+                }
+                if live.root_cut.is_empty() && !prev.root_cut.is_empty() {
+                    live.root_cut = prev.root_cut.clone();
+                }
+                if live.query_hash.is_none() {
+                    live.query_hash = prev.query_hash.clone();
+                }
+                if live.last_refresh_ms.is_none() {
+                    live.last_refresh_ms = prev.last_refresh_ms;
+                }
+            }
+            state.insert(table_name, live);
+        } else if layout.configured_paths.contains_key(&table_name) {
+            // Explicitly configured source/table directory is missing or empty:
+            // invalidate any stale cached snapshot from state.json.
+            if let Some(prev) = state.get_mut(&table_name) {
+                prev.current_snapshot_id = None;
+                prev.snapshot_history.clear();
+            }
         }
-        if let Some(prev) = state.get(&table_name)
-            && prev.current_snapshot_id == live.current_snapshot_id
-        {
-            if live.upstream_watermarks.is_empty() && !prev.upstream_watermarks.is_empty() {
-                live.upstream_watermarks = prev.upstream_watermarks.clone();
-            }
-            if live.root_cut.is_empty() && !prev.root_cut.is_empty() {
-                live.root_cut = prev.root_cut.clone();
-            }
-            if live.last_refresh_ms.is_none() {
-                live.last_refresh_ms = prev.last_refresh_ms;
-            }
-        }
-        state.insert(table_name, live);
     }
     Ok(())
 }
@@ -415,14 +537,7 @@ pub fn run_flock_cli(subcmd: &str, extra: &[String]) -> FlockResult<Value> {
         (None, flag_args)
     };
     let flags = parse_flock_flags(flag_args)?;
-    ensure!(
-        !flags.cascade || subcmd == "recompute",
-        FlockError::new("--cascade requires recompute")
-    );
-    ensure!(
-        flags.reason.is_none() || subcmd == "pause",
-        FlockError::new("--reason requires pause")
-    );
+    validate_flags_for_subcommand(subcmd, &flags)?;
     let models = load_models_from_path(Path::new(models_path))?;
 
     if let Some(table) = table {
@@ -508,8 +623,12 @@ pub fn run_flock_cli(subcmd: &str, extra: &[String]) -> FlockResult<Value> {
                 tenant_map: TenantPriorityMap::default(),
                 workspace_dsl,
             };
+            let mut controller = FlockController::new(orchestrator);
+            if let Some(cfg_path) = &flags.warehouse_config {
+                controller = controller.with_warehouse_layout(load_warehouse_layout(cfg_path)?);
+            }
 
-            let report = FlockController::new(orchestrator).run_tick_with_commit_hook(
+            let report = controller.run_tick_with_commit_hook(
                 1,
                 &base_refs,
                 &models,
@@ -527,6 +646,30 @@ pub fn run_flock_cli(subcmd: &str, extra: &[String]) -> FlockResult<Value> {
                 },
             )?;
             let executed = report.executed;
+            let all_missing_sources = executed.is_empty()
+                && report.plan.up_to_date.is_empty()
+                && !report.plan.deferred.is_empty()
+                && report
+                    .plan
+                    .deferred
+                    .iter()
+                    .all(|d| d.reason == "missing_source");
+            if all_missing_sources {
+                let missing_bases: Vec<&str> = bases
+                    .iter()
+                    .filter(|b| {
+                        catalog
+                            .get(b.as_str())
+                            .and_then(|s| s.current_snapshot_id)
+                            .is_none()
+                    })
+                    .map(String::as_str)
+                    .collect();
+                bail!(FlockError::new(format!(
+                    "cannot run `flock up`: source table(s) have no committed snapshot in warehouse or catalog state: {}",
+                    missing_bases.join(", ")
+                )));
+            }
             Ok(json!({
                 "dry_run": false,
                 "base_tables": bases,
@@ -582,11 +725,14 @@ pub fn run_flock_cli(subcmd: &str, extra: &[String]) -> FlockResult<Value> {
                 None => None,
             };
             let client = build_http_client(&flags, endpoint)?;
-            let controller = FlockController::new(CascadeOrchestrator {
+            let mut controller = FlockController::new(CascadeOrchestrator {
                 executor: client,
                 tenant_map: TenantPriorityMap::default(),
                 workspace_dsl,
             });
+            if let Some(cfg_path) = &flags.warehouse_config {
+                controller = controller.with_warehouse_layout(load_warehouse_layout(cfg_path)?);
+            }
             let reports = controller.run_loop_guarded(
                 &base_refs,
                 &models,
@@ -696,18 +842,29 @@ mod tests {
     ) {
         let meta_dir = table_dir.join("metadata");
         std::fs::create_dir_all(&meta_dir).unwrap();
+        let mut snapshots: Vec<Value> = Vec::new();
+        let mut parent_id: Option<i64> = None;
+        if let Ok(Some(prev)) = load_local_iceberg_metadata(table_dir) {
+            parent_id = prev.get("current-snapshot-id").and_then(Value::as_i64);
+            if let Some(arr) = prev.get("snapshots").and_then(Value::as_array) {
+                snapshots.extend(arr.iter().cloned());
+            }
+        }
+        let mut new_snap = json!({
+            "snapshot-id": snapshot_id,
+            "timestamp-ms": timestamp_ms,
+            "summary": { "operation": "append" }
+        });
+        if let Some(pid) = parent_id {
+            new_snap["parent-snapshot-id"] = json!(pid);
+        }
+        snapshots.push(new_snap);
         std::fs::write(
             meta_dir.join(format!("v{version}.metadata.json")),
             serde_json::to_vec(&json!({
                 "format-version": 2,
                 "current-snapshot-id": snapshot_id,
-                "snapshots": [
-                    {
-                        "snapshot-id": snapshot_id,
-                        "timestamp-ms": timestamp_ms,
-                        "summary": { "operation": "append" }
-                    }
-                ]
+                "snapshots": snapshots
             }))
             .unwrap(),
         )
@@ -770,21 +927,28 @@ mod tests {
         assert_eq!(dry["dry_run"].as_bool(), Some(true));
         assert_eq!(dry["plan"]["waves"].as_array().map(Vec::len), Some(2));
 
-        // 2. Live loopback mock Flock HTTP server (handles validate-workspace + 2 job waves).
+        // 2. Live loopback mock Flock HTTP server (handles /api/v1/workspaces/validate + 2 waves x
+        //    (compute + publish)).
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
         let captured = Arc::new(Mutex::new(Vec::<String>::new()));
         let captured_srv = Arc::clone(&captured);
         let server = thread::spawn(move || {
-            for seq in 1..=3u64 {
+            let mut next_snap = 500i64;
+            for seq in 1..=5u64 {
                 let (mut s, _) = listener.accept().unwrap();
                 let req = read_http_request(&mut s);
                 captured_srv.lock().unwrap().push(req.clone());
-                let body = if req.starts_with("POST /api/v1/jobs/validate-workspace") {
+                let body = if req.starts_with("POST /api/v1/workspaces/validate") {
                     r#"{"valid":true,"declarations":1}"#.to_owned()
+                } else if req.contains("CREATE OR REPLACE TABLE") {
+                    next_snap += 1;
+                    format!(
+                        r#"{{"job_id":{seq},"state":"SUCCEEDED","total_rows":42,"wall_ms":2.0,"sink_summary":{{"snapshot_id":{next_snap},"rows_written":42}}}}"#
+                    )
                 } else {
                     format!(
-                        r#"{{"job_id":{seq},"state":"SUCCEEDED","total_rows":42,"wall_ms":4.5}}"#
+                        r#"{{"job_id":{seq},"state":"SUCCEEDED","total_rows":42,"wall_ms":4.5,"schema":[{{"name":"id"}},{{"name":"uid"}},{{"name":"amt"}}]}}"#
                     )
                 };
                 write_http_json_response(&mut s, &body);
@@ -828,17 +992,19 @@ mod tests {
         assert_eq!(executed[0]["table"].as_str(), Some("clean_orders"));
         assert_eq!(executed[1]["table"].as_str(), Some("user_totals"));
 
-        // Verify Goosefile workspace was sent on both job submissions and second wave
+        // Verify Goosefile workspace was sent on compute + publish jobs and second wave
         // substituted the concrete snapshot ID committed by wave 1!
         let reqs = captured.lock().unwrap();
-        assert_eq!(reqs.len(), 3);
+        assert_eq!(reqs.len(), 5);
         assert!(reqs[1].contains("CATALOG lake TYPE ICEBERG"));
-        assert!(reqs[2].contains("CATALOG lake TYPE ICEBERG"));
+        assert!(reqs[2].contains("CREATE OR REPLACE TABLE clean_orders USING ICEBERG"));
+        assert!(reqs[3].contains("CATALOG lake TYPE ICEBERG"));
         let snap1 = executed[0]["committed_snapshot_id"].as_i64().unwrap();
+        assert_eq!(snap1, 501);
         assert!(
-            reqs[2].contains(&format!("VERSION AS OF {snap1}")),
+            reqs[3].contains(&format!("VERSION AS OF {snap1}")),
             "downstream wave must pin concrete upstream snapshot {snap1}: {}",
-            reqs[2]
+            reqs[3]
         );
 
         // 3. Second `plan` with persisted state must report NoOp for both tables!
@@ -921,14 +1087,28 @@ mod tests {
         .unwrap();
         let state_path = dir.path().join("catalog_state.json");
 
-        // Round 1: execute `up` against mock Flock server and persist state.json.
+        // Round 1: execute `up` against mock Flock server (compute + publish) and persist
+        // state.json.
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let endpoint = format!("http://{}", listener.local_addr().unwrap());
         let server_thread = thread::spawn(move || {
-            let (mut s, _) = listener.accept().unwrap();
-            let _ = read_http_request(&mut s);
-            let body = r#"{"job_id":1,"state":"SUCCEEDED","total_rows":1,"wall_ms":1.0}"#;
-            write_http_json_response(&mut s, body);
+            for (job_id, body) in [
+                (
+                    1,
+                    r#"{"job_id":1,"state":"SUCCEEDED","total_rows":1,"wall_ms":1.0,"schema":[{"name":"id"},{"name":"amt"}]}"#,
+                ),
+                (
+                    2,
+                    r#"{"job_id":2,"state":"SUCCEEDED","total_rows":1,"wall_ms":1.0,"sink_summary":{"snapshot_id":3001,"rows_written":1}}"#,
+                ),
+            ] {
+                let (mut s, _) = listener.accept().unwrap();
+                let req = read_http_request(&mut s);
+                if job_id == 2 {
+                    assert!(req.contains("CREATE OR REPLACE TABLE orders_dt USING ICEBERG"));
+                }
+                write_http_json_response(&mut s, body);
+            }
         });
         let up_res = run_flock_cli(
             "up",
@@ -1026,15 +1206,19 @@ mod tests {
             Some(1)
         );
 
-        // Live control loop: tick 1 executes 1 job, tick 2 sees NoOp and stops via
+        // Live control loop: tick 1 executes compute + publish, tick 2 sees NoOp and stops via
         // --stop-when-idle.
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let endpoint = format!("http://{}", listener.local_addr().unwrap());
         let server = thread::spawn(move || {
-            let (mut s, _) = listener.accept().unwrap();
-            let _ = read_http_request(&mut s);
-            let body = r#"{"job_id":7,"state":"SUCCEEDED","total_rows":10,"wall_ms":2.0}"#;
-            write_http_json_response(&mut s, body);
+            for body in [
+                r#"{"job_id":7,"state":"SUCCEEDED","total_rows":10,"wall_ms":2.0,"schema":[{"name":"id"},{"name":"amt"}]}"#,
+                r#"{"job_id":8,"state":"SUCCEEDED","total_rows":10,"wall_ms":1.5,"sink_summary":{"snapshot_id":4001,"rows_written":10}}"#,
+            ] {
+                let (mut s, _) = listener.accept().unwrap();
+                let _ = read_http_request(&mut s);
+                write_http_json_response(&mut s, body);
+            }
         });
 
         let live = run_flock_cli(
@@ -1153,6 +1337,113 @@ mod tests {
         let saved = load_catalog_state_file(&path)?;
         assert!(saved["a"].current_snapshot_id.is_none());
         assert!(!saved.contains_key("b"));
+        Ok(())
+    }
+
+    #[test]
+    fn cli_help_flag_validation_stale_warehouse_and_missing_source_rejection() -> FlockResult<()> {
+        // 1. All 8 leaf subcommands provide non-empty help text
+        for subcmd in [
+            "validate",
+            "plan",
+            "up",
+            "control",
+            "status",
+            "pause",
+            "resume",
+            "recompute",
+        ] {
+            let text = help_for_args(subcmd, &vec_str(&["--help"]));
+            assert!(text.is_some(), "missing --help text for `flock {subcmd}`");
+            assert!(text.unwrap().contains(&format!("flock {subcmd}")));
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let model_path = dir.path().join("m.sql");
+        std::fs::write(
+            &model_path,
+            "CREATE DYNAMIC TABLE dt TARGET_LAG = '30 seconds' AS SELECT id FROM orders;",
+        )
+        .unwrap();
+
+        // 2. Stray incompatible flags are rejected per subcommand
+        assert!(
+            run_flock_cli(
+                "validate",
+                &vec_str(&[model_path.to_str().unwrap(), "--force"])
+            )
+            .is_err()
+        );
+        assert!(
+            run_flock_cli("plan", &vec_str(&[model_path.to_str().unwrap(), "--once"])).is_err()
+        );
+        assert!(
+            run_flock_cli(
+                "status",
+                &vec_str(&[model_path.to_str().unwrap(), "--max-ticks", "3"])
+            )
+            .is_err()
+        );
+
+        // 3. Invalid SQL models are rejected during validate
+        for bad_sql in [
+            "CREATE DYNAMIC TABLE dt TARGET_LAG='1 second' AS SELEKT * FROM orders;",
+            "CREATE DYNAMIC TABLE dt TARGET_LAG='1 second' AS SELECT FROM orders;",
+            "CREATE DYNAMIC TABLE dt TARGET_LAG='1 second' AS SELECT id FROM orders WHERE (;",
+            "CREATE DYNAMIC TABLE dt TARGET_LAG='1 second' AS DELETE FROM orders;",
+        ] {
+            let p = dir.path().join("bad.sql");
+            std::fs::write(&p, bad_sql).unwrap();
+            assert!(
+                run_flock_cli("validate", &vec_str(&[p.to_str().unwrap()])).is_err(),
+                "expected validate to reject `{bad_sql}`"
+            );
+        }
+
+        // 4. Stale warehouse directory removed on disk invalidates cached state.json snapshot
+        let orders_dir = dir.path().join("orders");
+        write_iceberg_metadata_version(&orders_dir, 1, 55, 1_700_000_000_000);
+        let cfg_path = dir.path().join("warehouse.json");
+        std::fs::write(
+            &cfg_path,
+            serde_json::to_vec(&json!({ "sources": { "orders": "orders" }, "tables": [] }))
+                .unwrap(),
+        )
+        .unwrap();
+        let state_path = dir.path().join("state.json");
+        std::fs::write(&state_path, r#"{"orders":{"current_snapshot_id":55}}"#).unwrap();
+        std::fs::remove_dir_all(&orders_dir).unwrap();
+
+        let plan = run_flock_cli(
+            "plan",
+            &vec_str(&[
+                model_path.to_str().unwrap(),
+                "--warehouse",
+                cfg_path.to_str().unwrap(),
+                "--catalog-state",
+                state_path.to_str().unwrap(),
+            ]),
+        )?;
+        assert_eq!(
+            plan["waves"][0]["blocker"].as_str(),
+            Some("missing_source"),
+            "removed warehouse source directory must invalidate cached snapshot"
+        );
+
+        // 5. `flock up` fails closed when all sources are missing (instead of silently exiting 0)
+        let up_err = run_flock_cli(
+            "up",
+            &vec_str(&[
+                model_path.to_str().unwrap(),
+                "--warehouse",
+                cfg_path.to_str().unwrap(),
+                "--catalog-state",
+                state_path.to_str().unwrap(),
+                "--endpoint",
+                "http://127.0.0.1:1",
+            ]),
+        );
+        assert!(up_err.is_err());
         Ok(())
     }
 }

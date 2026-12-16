@@ -13,18 +13,24 @@
 // limitations under the License.
 
 //! File/directory loaders for `models/*.sql`, `Goosefile` workspace DSL,
-//! catalog-state persistence, and Iceberg metadata snapshot introspection.
+//! catalog-state persistence, and Apache Iceberg metadata snapshot introspection
+//! and atomic lineage commit.
 
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;
+use std::io::Write;
 use std::path::Path;
 use std::path::PathBuf;
 
 use serde_json::Value;
 
+use crate::cascade::IcebergLineageSummary;
+use crate::cascade::SnapshotSummaryEntry;
 use crate::cascade::TableCatalogState;
 use crate::cascade::UpstreamTransition;
+use crate::cascade::format_root_cut;
 use crate::error::FlockError;
+use crate::error::OptionExt;
 use crate::error::Result;
 use crate::error::ResultExt;
 use crate::error::bail;
@@ -73,7 +79,7 @@ pub fn load_models_from_path(path: &Path) -> Result<Vec<DynamicTableModel>> {
     }
 
     let mut models = Vec::new();
-    let mut seen = BTreeSet::new();
+    let mut seen_lower = BTreeSet::new();
     for file in files {
         let sql = std::fs::read_to_string(&file)
             .or_raise(|| FlockError::new(format!("reading SQL model file {}", file.display())))?;
@@ -81,7 +87,7 @@ pub fn load_models_from_path(path: &Path) -> Result<Vec<DynamicTableModel>> {
             .or_raise(|| FlockError::new(format!("parsing SQL model file {}", file.display())))?;
         for model in parsed {
             ensure!(
-                seen.insert(model.name.clone()),
+                seen_lower.insert(model.name.to_ascii_lowercase()),
                 FlockError::new(format!(
                     "duplicate dynamic table `{}` defined in {}",
                     model.name,
@@ -112,24 +118,92 @@ pub fn load_goosefile(path: &Path) -> Result<String> {
     Ok(text)
 }
 
+/// Validates semantic invariants on a loaded catalog state map.
+pub fn validate_catalog_state(state: &BTreeMap<String, TableCatalogState>) -> Result<()> {
+    for (table, entry) in state {
+        if let Some(id) = entry.current_snapshot_id {
+            ensure!(
+                id > 0,
+                FlockError::new(format!(
+                    "invalid negative or zero current_snapshot_id ({id}) for table `{table}`"
+                ))
+            );
+        }
+        for (src, &wm) in &entry.upstream_watermarks {
+            ensure!(
+                wm > 0,
+                FlockError::new(format!(
+                    "invalid negative or zero upstream watermark ({wm}) for `{table}` <- `{src}`"
+                ))
+            );
+        }
+        for (root, &cut) in &entry.root_cut {
+            ensure!(
+                cut > 0,
+                FlockError::new(format!(
+                    "invalid negative or zero root_cut ({cut}) for `{table}` <- `{root}`"
+                ))
+            );
+        }
+        ensure!(
+            entry.estimated_change_pct <= 100,
+            FlockError::new(format!(
+                "invalid estimated_change_pct ({}) for table `{table}`; expected 0..=100",
+                entry.estimated_change_pct
+            ))
+        );
+        for snap in &entry.snapshot_history {
+            ensure!(
+                snap.snapshot_id > 0,
+                FlockError::new(format!(
+                    "invalid negative or zero snapshot_history entry ({}) for table `{table}`",
+                    snap.snapshot_id
+                ))
+            );
+        }
+    }
+    Ok(())
+}
+
 /// Loads a JSON map of `table_name -> TableCatalogState` from disk.
 /// Returns an empty map if the file does not exist yet.
+/// Rejects unknown JSON fields, negative snapshot IDs, and out-of-range percentages.
 pub fn load_catalog_state_file(path: &Path) -> Result<BTreeMap<String, TableCatalogState>> {
     if !path.exists() {
         return Ok(BTreeMap::new());
     }
     let raw = std::fs::read(path)
         .or_raise(|| FlockError::new(format!("reading catalog state {}", path.display())))?;
-    serde_json::from_slice(&raw)
-        .or_raise(|| FlockError::new(format!("parsing catalog state JSON {}", path.display())))
+    let state: BTreeMap<String, TableCatalogState> = serde_json::from_slice(&raw)
+        .or_raise(|| FlockError::new(format!("parsing catalog state JSON {}", path.display())))?;
+    validate_catalog_state(&state)?;
+    Ok(state)
 }
 
-/// Atomically writes a JSON map of `table_name -> TableCatalogState` via
-/// write-to-sibling-temp + rename so interrupted runs never leave torn state.
+fn write_and_sync_file(path: &Path, bytes: &[u8]) -> Result<()> {
+    let mut file = std::fs::File::create(path)
+        .or_raise(|| FlockError::new(format!("creating temporary file {}", path.display())))?;
+    file.write_all(bytes)
+        .or_raise(|| FlockError::new(format!("writing temporary file {}", path.display())))?;
+    file.sync_all()
+        .or_raise(|| FlockError::new(format!("syncing temporary file {}", path.display())))?;
+    Ok(())
+}
+
+fn sync_directory(dir: &Path) {
+    if let Ok(handle) = std::fs::File::open(dir) {
+        let _ = handle.sync_all();
+    }
+}
+
+/// Atomically and durably writes a JSON map of `table_name -> TableCatalogState`
+/// via write + `sync_all()` + rename + parent-directory fsync so interrupted runs
+/// never leave torn state.
 pub fn save_catalog_state_file_atomic(
     path: &Path,
     state: &BTreeMap<String, TableCatalogState>,
 ) -> Result<()> {
+    validate_catalog_state(state)?;
     if let Some(parent) = path.parent()
         && !parent.as_os_str().is_empty()
     {
@@ -140,9 +214,7 @@ pub fn save_catalog_state_file_atomic(
     let bytes = serde_json::to_vec_pretty(state)
         .or_raise(|| FlockError::new("serializing catalog state JSON"))?;
     let tmp = path.with_extension(format!("json.tmp.{}", std::process::id()));
-    std::fs::write(&tmp, &bytes).or_raise(|| {
-        FlockError::new(format!("writing temporary catalog state {}", tmp.display()))
-    })?;
+    write_and_sync_file(&tmp, &bytes)?;
     std::fs::rename(&tmp, path).or_raise(|| {
         let _ = std::fs::remove_file(&tmp);
         FlockError::new(format!(
@@ -150,23 +222,61 @@ pub fn save_catalog_state_file_atomic(
             path.display()
         ))
     })?;
+    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        sync_directory(parent);
+    }
     Ok(())
 }
 
-/// Extracts [`TableCatalogState`] from an Iceberg table metadata JSON document
-/// (as returned by `gooseflow inspect` / `Table::metadata()`).
+fn classify_snapshot_summary(
+    summary: Option<&serde_json::Map<String, Value>>,
+) -> (UpstreamTransition, u8) {
+    let Some(summary) = summary else {
+        return (UpstreamTransition::IncrementalDelta, 0);
+    };
+    let op = summary
+        .get("operation")
+        .and_then(Value::as_str)
+        .unwrap_or("append");
+    let gf_mode = summary
+        .get("gooseflow.refresh_mode")
+        .and_then(Value::as_str);
+
+    let transition = match op {
+        "overwrite" => UpstreamTransition::FullReplacement,
+        "replace" => {
+            if gf_mode.is_some_and(|m| m.eq_ignore_ascii_case("FULL")) {
+                UpstreamTransition::FullReplacement
+            } else {
+                UpstreamTransition::CompactionOnly
+            }
+        }
+        _ => UpstreamTransition::IncrementalDelta,
+    };
+
+    let mut change_pct = 0u8;
+    let total_records = parse_summary_u64(summary, "total-records");
+    let added_records = parse_summary_u64(summary, "added-records").unwrap_or(0);
+    let deleted_records = parse_summary_u64(summary, "deleted-records").unwrap_or(0);
+    if let Some(total) = total_records
+        && total > 0
+    {
+        let pct = added_records
+            .saturating_add(deleted_records)
+            .saturating_mul(100)
+            / total;
+        change_pct = pct.min(100) as u8;
+    }
+
+    (transition, change_pct)
+}
+
+/// Extracts [`TableCatalogState`] from an Iceberg table metadata JSON document.
 ///
-/// Maps:
-/// - `current-snapshot-id` -> `current_snapshot_id`
-/// - latest snapshot `summary.operation`:
-///   - `"replace"` with `gooseflow.refresh_mode == "FULL"` ->
-///     [`UpstreamTransition::FullReplacement`]
-///   - `"replace"` without logical change (physical compaction) ->
-///     [`UpstreamTransition::CompactionOnly`]
-///   - `"overwrite"` -> [`UpstreamTransition::FullReplacement`]
-///   - `"append"` / `"delete"` -> [`UpstreamTransition::IncrementalDelta`]
-/// - `summary["gooseflow.upstream_watermarks"]` (`"a=1,b=2"`) -> `upstream_watermarks`
-/// - `summary["gooseflow.root_cut"]` -> `last_root_cut`
+/// Reconstructs the full active snapshot ancestry chain from `current-snapshot-id`
+/// walking `parent-snapshot-id` links (oldest to newest) so compaction detection
+/// inspects EVERY snapshot in `(committed_watermark, current_head]` instead of
+/// only the latest snapshot.
 pub fn catalog_state_from_iceberg_metadata(metadata: &Value) -> TableCatalogState {
     let current_snapshot_id = metadata
         .get("current-snapshot-id")
@@ -176,22 +286,51 @@ pub fn catalog_state_from_iceberg_metadata(metadata: &Value) -> TableCatalogStat
         return TableCatalogState::default();
     };
 
-    let snapshot = metadata
-        .get("snapshots")
-        .and_then(Value::as_array)
-        .and_then(|snaps| {
-            snaps.iter().find(|s| {
-                s.get("snapshot-id")
-                    .and_then(Value::as_i64)
-                    .is_some_and(|id| id == cur_id)
-            })
-        });
+    let mut by_id: BTreeMap<i64, &Value> = BTreeMap::new();
+    if let Some(snaps) = metadata.get("snapshots").and_then(Value::as_array) {
+        for s in snaps {
+            if let Some(id) = s.get("snapshot-id").and_then(Value::as_i64)
+                && id > 0
+            {
+                by_id.insert(id, s);
+            }
+        }
+    }
 
+    // Walk active parent lineage chain backwards from cur_id (cycle-safe).
+    let mut chain_rev: Vec<SnapshotSummaryEntry> = Vec::new();
+    let mut visited = BTreeSet::new();
+    let mut cursor = Some(cur_id);
+    while let Some(id) = cursor {
+        if !visited.insert(id) {
+            break;
+        }
+        let Some(&snap) = by_id.get(&id) else {
+            break;
+        };
+        let parent_id = snap
+            .get("parent-snapshot-id")
+            .and_then(Value::as_i64)
+            .filter(|&pid| pid > 0);
+        let (transition, estimated_change_pct) =
+            classify_snapshot_summary(snap.get("summary").and_then(Value::as_object));
+        chain_rev.push(SnapshotSummaryEntry {
+            snapshot_id: id,
+            parent_snapshot_id: parent_id,
+            transition,
+            estimated_change_pct,
+        });
+        cursor = parent_id;
+    }
+    chain_rev.reverse();
+
+    let snapshot = by_id.get(&cur_id).copied();
     let mut state = TableCatalogState {
         current_snapshot_id: Some(cur_id),
         last_refresh_ms: snapshot
             .and_then(|s| s.get("timestamp-ms"))
             .and_then(Value::as_i64),
+        snapshot_history: chain_rev,
         ..Default::default()
     };
 
@@ -199,25 +338,9 @@ pub fn catalog_state_from_iceberg_metadata(metadata: &Value) -> TableCatalogStat
         .and_then(|s| s.get("summary"))
         .and_then(Value::as_object)
     {
-        let op = summary
-            .get("operation")
-            .and_then(Value::as_str)
-            .unwrap_or("append");
-        let gf_mode = summary
-            .get("gooseflow.refresh_mode")
-            .and_then(Value::as_str);
-
-        state.last_transition = match op {
-            "overwrite" => UpstreamTransition::FullReplacement,
-            "replace" => {
-                if gf_mode.is_some_and(|m| m.eq_ignore_ascii_case("FULL")) {
-                    UpstreamTransition::FullReplacement
-                } else {
-                    UpstreamTransition::CompactionOnly
-                }
-            }
-            _ => UpstreamTransition::IncrementalDelta,
-        };
+        let (transition, change_pct) = classify_snapshot_summary(Some(summary));
+        state.last_transition = transition;
+        state.estimated_change_pct = change_pct;
 
         if let Some(wm_str) = summary
             .get("gooseflow.upstream_watermarks")
@@ -228,19 +351,12 @@ pub fn catalog_state_from_iceberg_metadata(metadata: &Value) -> TableCatalogStat
         if let Some(rc_str) = summary.get("gooseflow.root_cut").and_then(Value::as_str) {
             state.root_cut = parse_kv_watermarks(rc_str);
         }
-
-        // Estimate changed percentage (0..=100) from Iceberg summary totals when available.
-        let total_records = parse_summary_u64(summary, "total-records");
-        let added_records = parse_summary_u64(summary, "added-records").unwrap_or(0);
-        let deleted_records = parse_summary_u64(summary, "deleted-records").unwrap_or(0);
-        if let Some(total) = total_records
-            && total > 0
+        if let Some(qh_str) = summary
+            .get("gooseflow.query_hash")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
         {
-            let pct = added_records
-                .saturating_add(deleted_records)
-                .saturating_mul(100)
-                / total;
-            state.estimated_change_pct = pct.min(100) as u8;
+            state.query_hash = Some(qh_str.to_owned());
         }
     }
 
@@ -260,6 +376,7 @@ pub fn parse_kv_watermarks(raw: &str) -> BTreeMap<String, i64> {
         let pair = pair.trim();
         if let Some((k, v)) = pair.split_once('=')
             && let Ok(id) = v.trim().parse::<i64>()
+            && id > 0
         {
             out.insert(k.trim().to_owned(), id);
         }
@@ -268,8 +385,7 @@ pub fn parse_kv_watermarks(raw: &str) -> BTreeMap<String, i64> {
 }
 
 /// Minimal read-only projection of a warehouse JSON config (`sources`, `tables`,
-/// `catalog`) so Flock CLI can inspect live local Iceberg metadata without
-/// pulling in the legacy row-wise execution engine.
+/// `catalog`).
 #[derive(serde::Deserialize)]
 struct WarehouseManifest {
     #[serde(default)]
@@ -294,15 +410,74 @@ enum WarehouseCatalogKind {
     RestS3,
 }
 
-/// Reads the committed Iceberg metadata JSON file from a local table directory
-/// without mutating the filesystem.
-///
-/// Follows standard Iceberg local/Hadoop table resolution:
-/// 1. If `metadata/version-hint.text` exists, reads the exact `v<N>.metadata.json` referenced by it
-///    (failing closed if malformed or missing, so uncommitted higher `v<M>.metadata.json` files are
-///    never read prematurely).
-/// 2. Otherwise scans `metadata/` for the highest valid `v<N>.metadata.json`.
-pub fn load_local_iceberg_metadata(table_dir: &Path) -> Result<Option<Value>> {
+/// Resolved local Iceberg warehouse table directory layout parsed from `warehouse.json`.
+#[derive(Clone, Debug, Default)]
+pub struct WarehouseLayout {
+    /// Explicitly configured `sources` and `tables` paths (resolved relative to config dir).
+    pub configured_paths: BTreeMap<String, PathBuf>,
+    /// Inferred common warehouse directory root (e.g. parent of configured table directories),
+    /// used to locate newly added Dynamic Tables not explicitly listed in `tables`.
+    pub warehouse_root: Option<PathBuf>,
+}
+
+impl WarehouseLayout {
+    pub fn table_dir(&self, table: &str) -> Option<PathBuf> {
+        if let Some(p) = self.configured_paths.get(table) {
+            return Some(p.clone());
+        }
+        self.warehouse_root.as_ref().map(|root| root.join(table))
+    }
+}
+
+/// Parses a local warehouse JSON manifest into resolved filesystem paths.
+pub fn load_warehouse_layout(cfg_path: &Path) -> Result<WarehouseLayout> {
+    let raw = std::fs::read(cfg_path)
+        .or_raise(|| FlockError::new(format!("reading warehouse config {}", cfg_path.display())))?;
+    let manifest: WarehouseManifest = serde_json::from_slice(&raw)
+        .or_raise(|| FlockError::new("invalid warehouse configuration"))?;
+    if matches!(manifest.catalog, WarehouseCatalogKind::RestS3) {
+        bail!(FlockError::new(format!(
+            "warehouse {} uses `rest_s3` catalog; pass live catalog snapshots via `--catalog-state` or configure a `Goosefile` for Flock-side catalog resolution",
+            cfg_path.display()
+        )));
+    }
+
+    let cfg_dir = cfg_path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+
+    let mut configured_paths = BTreeMap::new();
+    let resolve = |rel: &str| -> PathBuf {
+        let p = Path::new(rel);
+        if p.is_absolute() {
+            p.to_path_buf()
+        } else {
+            cfg_dir.join(p)
+        }
+    };
+    for (name, rel) in &manifest.sources {
+        configured_paths.insert(name.clone(), resolve(rel));
+    }
+    for tbl in &manifest.tables {
+        configured_paths.insert(tbl.name.clone(), resolve(&tbl.path));
+    }
+
+    let warehouse_root = configured_paths
+        .values()
+        .next()
+        .and_then(|p| p.parent())
+        .map(Path::to_path_buf);
+
+    Ok(WarehouseLayout {
+        configured_paths,
+        warehouse_root,
+    })
+}
+
+/// Reads the committed Iceberg metadata version number and JSON document from a
+/// local table directory without mutating the filesystem.
+pub fn load_local_iceberg_metadata_versioned(table_dir: &Path) -> Result<Option<(u64, Value)>> {
     let meta_dir = table_dir.join("metadata");
     let hint_path = meta_dir.join("version-hint.text");
     let version = match std::fs::read_to_string(&hint_path) {
@@ -386,61 +561,271 @@ pub fn load_local_iceberg_metadata(table_dir: &Path) -> Result<Option<Value>> {
             meta_path.display()
         ))
     })?;
-    Ok(Some(value))
+    Ok(Some((version, value)))
+}
+
+/// Reads the committed Iceberg metadata JSON file from a local table directory
+/// without mutating the filesystem.
+pub fn load_local_iceberg_metadata(table_dir: &Path) -> Result<Option<Value>> {
+    Ok(load_local_iceberg_metadata_versioned(table_dir)?.map(|(_, v)| v))
+}
+
+/// Extracts the active column names from an Iceberg table's current schema.
+pub fn iceberg_schema_column_names(table_dir: &Path) -> Result<Vec<String>> {
+    let Some(meta) = load_local_iceberg_metadata(table_dir)? else {
+        return Ok(Vec::new());
+    };
+    let cur_schema_id = meta.get("current-schema-id").and_then(Value::as_i64);
+    let schema = meta
+        .get("schemas")
+        .and_then(Value::as_array)
+        .and_then(|schemas| {
+            if let Some(id) = cur_schema_id {
+                schemas
+                    .iter()
+                    .find(|s| s.get("schema-id").and_then(Value::as_i64) == Some(id))
+            } else {
+                schemas.last()
+            }
+        });
+    let cols = schema
+        .and_then(|s| s.get("fields"))
+        .and_then(Value::as_array)
+        .map(|fields| {
+            fields
+                .iter()
+                .filter_map(|f| f.get("name").and_then(Value::as_str).map(str::to_owned))
+                .collect()
+        })
+        .unwrap_or_default();
+    Ok(cols)
+}
+
+/// Atomically records GooseFlow lineage summary properties (`gooseflow.upstream_watermarks`,
+/// `gooseflow.root_cut`, `gooseflow.query_hash`, `gooseflow.refresh_mode`, etc.) into a
+/// local Apache Iceberg table's committed snapshot metadata (`v<N+1>.metadata.json` +
+/// `version-hint.text`) using fsynced temp files and atomic renames.
+pub fn commit_iceberg_lineage_summary(
+    table_dir: &Path,
+    expected_snapshot_id: i64,
+    lineage: &IcebergLineageSummary,
+) -> Result<()> {
+    let Some((cur_ver, mut meta)) = load_local_iceberg_metadata_versioned(table_dir)? else {
+        bail!(FlockError::new(format!(
+            "cannot record Iceberg lineage summary: no Iceberg metadata at {}",
+            table_dir.display()
+        )));
+    };
+    let actual_snap_id = meta
+        .get("current-snapshot-id")
+        .and_then(Value::as_i64)
+        .filter(|&id| id > 0)
+        .ok_or_raise(|| {
+            FlockError::new(format!(
+                "Iceberg table at {} has no committed current-snapshot-id",
+                table_dir.display()
+            ))
+        })?;
+    ensure!(
+        actual_snap_id == expected_snapshot_id,
+        FlockError::new(format!(
+            "Iceberg snapshot mismatch at {}: expected {expected_snapshot_id}, found {actual_snap_id}",
+            table_dir.display()
+        ))
+    );
+
+    let now_ms = crate::current_utc_ms();
+    let prev_ts = meta
+        .get("last-updated-ms")
+        .and_then(Value::as_i64)
+        .unwrap_or(now_ms);
+    let location = meta
+        .get("location")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_owned();
+    let prev_meta_uri = if location.is_empty() {
+        format!("metadata/v{cur_ver}.metadata.json")
+    } else {
+        format!(
+            "{}/metadata/v{cur_ver}.metadata.json",
+            location.trim_end_matches('/')
+        )
+    };
+
+    let snapshots = meta
+        .get_mut("snapshots")
+        .and_then(Value::as_array_mut)
+        .ok_or_raise(|| FlockError::new("Iceberg metadata missing `snapshots` array"))?;
+    let target_snap = snapshots
+        .iter_mut()
+        .find(|s| s.get("snapshot-id").and_then(Value::as_i64) == Some(expected_snapshot_id))
+        .ok_or_raise(|| {
+            FlockError::new(format!(
+                "Iceberg metadata missing snapshot {expected_snapshot_id}"
+            ))
+        })?;
+    let summary_obj = target_snap
+        .as_object_mut()
+        .ok_or_raise(|| FlockError::new("Iceberg snapshot entry is not a JSON object"))?
+        .entry("summary")
+        .or_insert_with(|| Value::Object(serde_json::Map::new()))
+        .as_object_mut()
+        .ok_or_raise(|| FlockError::new("Iceberg snapshot summary is not a JSON object"))?;
+    for (k, v) in &lineage.properties {
+        summary_obj.insert(k.clone(), Value::String(v.clone()));
+    }
+
+    if let Some(root_obj) = meta.as_object_mut() {
+        root_obj.insert("last-updated-ms".to_owned(), Value::from(now_ms));
+        let meta_log = root_obj
+            .entry("metadata-log")
+            .or_insert_with(|| Value::Array(Vec::new()));
+        if let Some(arr) = meta_log.as_array_mut() {
+            arr.push(serde_json::json!({
+                "timestamp-ms": prev_ts,
+                "metadata-file": prev_meta_uri,
+            }));
+        }
+    }
+
+    publish_next_local_metadata_version(table_dir, cur_ver + 1, &meta)
+}
+
+/// Atomically updates a local Iceberg table's current snapshot watermarks
+/// (`gooseflow.upstream_watermarks` and `gooseflow.root_cut`) on a pure
+/// compaction-only NOOP watermark advance without rewriting Parquet files.
+pub fn advance_iceberg_watermark_metadata(
+    table_dir: &Path,
+    upstream_watermarks: &BTreeMap<String, i64>,
+    root_cut: &BTreeMap<String, i64>,
+    query_hash: &str,
+) -> Result<()> {
+    let Some((cur_ver, mut meta)) = load_local_iceberg_metadata_versioned(table_dir)? else {
+        return Ok(());
+    };
+    let Some(cur_snap_id) = meta
+        .get("current-snapshot-id")
+        .and_then(Value::as_i64)
+        .filter(|&id| id > 0)
+    else {
+        return Ok(());
+    };
+    let now_ms = crate::current_utc_ms();
+    let prev_ts = meta
+        .get("last-updated-ms")
+        .and_then(Value::as_i64)
+        .unwrap_or(now_ms);
+    let location = meta
+        .get("location")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_owned();
+    let prev_meta_uri = if location.is_empty() {
+        format!("metadata/v{cur_ver}.metadata.json")
+    } else {
+        format!(
+            "{}/metadata/v{cur_ver}.metadata.json",
+            location.trim_end_matches('/')
+        )
+    };
+
+    if let Some(snapshots) = meta.get_mut("snapshots").and_then(Value::as_array_mut)
+        && let Some(target_snap) = snapshots
+            .iter_mut()
+            .find(|s| s.get("snapshot-id").and_then(Value::as_i64) == Some(cur_snap_id))
+        && let Some(snap_obj) = target_snap.as_object_mut()
+        && let Some(summary_obj) = snap_obj
+            .entry("summary")
+            .or_insert_with(|| Value::Object(serde_json::Map::new()))
+            .as_object_mut()
+    {
+        summary_obj.insert(
+            "gooseflow.upstream_watermarks".to_owned(),
+            Value::String(format_root_cut(upstream_watermarks)),
+        );
+        summary_obj.insert(
+            "gooseflow.root_cut".to_owned(),
+            Value::String(format_root_cut(root_cut)),
+        );
+        if !query_hash.is_empty() {
+            summary_obj.insert(
+                "gooseflow.query_hash".to_owned(),
+                Value::String(query_hash.to_owned()),
+            );
+        }
+    }
+
+    if let Some(root_obj) = meta.as_object_mut() {
+        root_obj.insert("last-updated-ms".to_owned(), Value::from(now_ms));
+        let meta_log = root_obj
+            .entry("metadata-log")
+            .or_insert_with(|| Value::Array(Vec::new()));
+        if let Some(arr) = meta_log.as_array_mut() {
+            arr.push(serde_json::json!({
+                "timestamp-ms": prev_ts,
+                "metadata-file": prev_meta_uri,
+            }));
+        }
+    }
+
+    publish_next_local_metadata_version(table_dir, cur_ver + 1, &meta)
+}
+
+fn publish_next_local_metadata_version(
+    table_dir: &Path,
+    next_ver: u64,
+    meta: &Value,
+) -> Result<()> {
+    let meta_dir = table_dir.join("metadata");
+    let next_meta_path = meta_dir.join(format!("v{next_ver}.metadata.json"));
+    ensure!(
+        !next_meta_path.exists(),
+        FlockError::new(format!(
+            "Iceberg metadata version conflict: {} already exists",
+            next_meta_path.display()
+        ))
+    );
+    let bytes = serde_json::to_vec_pretty(meta)
+        .or_raise(|| FlockError::new("serializing updated Iceberg metadata JSON"))?;
+    let pid = std::process::id();
+    let meta_tmp = meta_dir.join(format!(".v{next_ver}.metadata.json.tmp.{pid}"));
+    write_and_sync_file(&meta_tmp, &bytes)?;
+    std::fs::rename(&meta_tmp, &next_meta_path).or_raise(|| {
+        let _ = std::fs::remove_file(&meta_tmp);
+        FlockError::new(format!(
+            "publishing Iceberg metadata {}",
+            next_meta_path.display()
+        ))
+    })?;
+    sync_directory(&meta_dir);
+
+    let hint_path = meta_dir.join("version-hint.text");
+    let hint_tmp = meta_dir.join(format!(".version-hint.tmp.{pid}"));
+    write_and_sync_file(&hint_tmp, format!("{next_ver}\n").as_bytes())?;
+    std::fs::rename(&hint_tmp, &hint_path).or_raise(|| {
+        let _ = std::fs::remove_file(&hint_tmp);
+        FlockError::new(format!(
+            "updating Iceberg version-hint.text {}",
+            hint_path.display()
+        ))
+    })?;
+    sync_directory(&meta_dir);
+    Ok(())
 }
 
 /// Inspects live Iceberg snapshot metadata directly from a local warehouse
 /// config JSON (`sources` and `tables` paths resolved relative to the config
-/// file's directory) with zero side effects and zero dependency on the legacy
-/// row-wise engine.
+/// file's directory) with zero side effects.
 pub fn load_warehouse_catalog_state(
     cfg_path: &Path,
     candidate_tables: &BTreeSet<String>,
 ) -> Result<BTreeMap<String, TableCatalogState>> {
-    let raw = std::fs::read(cfg_path)
-        .or_raise(|| FlockError::new(format!("reading warehouse config {}", cfg_path.display())))?;
-    let manifest: WarehouseManifest = serde_json::from_slice(&raw)
-        .or_raise(|| FlockError::new("invalid warehouse configuration"))?;
-    if matches!(manifest.catalog, WarehouseCatalogKind::RestS3) {
-        bail!(FlockError::new(format!(
-            "warehouse {} uses `rest_s3` catalog; pass live catalog snapshots via `--catalog-state` or configure a `Goosefile` for Flock-side catalog resolution",
-            cfg_path.display()
-        )));
-    }
-
-    let warehouse_dir = cfg_path
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or_else(|| Path::new("."));
-
-    let mut table_paths: BTreeMap<&str, PathBuf> = BTreeMap::new();
-    for (name, rel) in &manifest.sources {
-        let p = Path::new(rel);
-        table_paths.insert(
-            name.as_str(),
-            if p.is_absolute() {
-                p.to_path_buf()
-            } else {
-                warehouse_dir.join(p)
-            },
-        );
-    }
-    for tbl in &manifest.tables {
-        let p = Path::new(&tbl.path);
-        table_paths.insert(
-            tbl.name.as_str(),
-            if p.is_absolute() {
-                p.to_path_buf()
-            } else {
-                warehouse_dir.join(p)
-            },
-        );
-    }
-
+    let layout = load_warehouse_layout(cfg_path)?;
     let mut out = BTreeMap::new();
     for table_name in candidate_tables {
-        if let Some(dir) = table_paths.get(table_name.as_str())
-            && let Some(meta) = load_local_iceberg_metadata(dir)?
+        if let Some(dir) = layout.table_dir(table_name)
+            && let Some(meta) = load_local_iceberg_metadata(&dir)?
         {
             out.insert(
                 table_name.clone(),
@@ -478,25 +863,42 @@ mod tests {
         assert_eq!(models[0].name, "clean_orders");
         assert_eq!(models[1].name, "summary");
 
-        // Duplicate model across files is rejected.
+        // Duplicate model across files (case-insensitive) is rejected.
         std::fs::write(
             dir.path().join("03_dup.sql"),
-            "CREATE DYNAMIC TABLE clean_orders TARGET_LAG = '5 minutes' AS SELECT id FROM orders;",
+            "CREATE DYNAMIC TABLE CLEAN_ORDERS TARGET_LAG = '5 minutes' AS SELECT id FROM orders;",
         )
         .unwrap();
         assert!(load_models_from_path(dir.path()).is_err());
     }
 
     #[test]
-    fn extracts_catalog_state_from_iceberg_metadata_summaries() {
+    fn extracts_catalog_state_and_full_snapshot_history_from_iceberg_metadata() {
         let meta = json!({
-            "current-snapshot-id": 42,
+            "current-snapshot-id": 43,
             "snapshots": [
                 {
+                    "snapshot-id": 41,
+                    "timestamp-ms": 1000,
+                    "summary": { "operation": "append", "total-records": "10", "added-records": "10" }
+                },
+                {
                     "snapshot-id": 42,
+                    "parent-snapshot-id": 41,
+                    "timestamp-ms": 2000,
+                    "summary": {
+                        "operation": "append",
+                        "total-records": "20",
+                        "added-records": "10"
+                    }
+                },
+                {
+                    "snapshot-id": 43,
+                    "parent-snapshot-id": 42,
+                    "timestamp-ms": 3000,
                     "summary": {
                         "operation": "replace",
-                        "gooseflow.refresh_mode": "FULL",
+                        "gooseflow.query_hash": "0123456789abcdef",
                         "gooseflow.upstream_watermarks": "orders=10, users=20",
                         "gooseflow.root_cut": "orders=10,users=20",
                         "total-records": "1000",
@@ -507,34 +909,29 @@ mod tests {
             ]
         });
         let st = catalog_state_from_iceberg_metadata(&meta);
-        assert_eq!(st.current_snapshot_id, Some(42));
-        assert_eq!(st.last_transition, UpstreamTransition::FullReplacement);
+        assert_eq!(st.current_snapshot_id, Some(43));
+        assert_eq!(st.last_transition, UpstreamTransition::CompactionOnly);
+        assert_eq!(st.query_hash.as_deref(), Some("0123456789abcdef"));
         assert_eq!(st.upstream_watermarks.get("orders"), Some(&10));
         assert_eq!(st.upstream_watermarks.get("users"), Some(&20));
         assert_eq!(st.root_cut.get("orders"), Some(&10));
         assert_eq!(st.estimated_change_pct, 15);
-
-        // Physical compaction (`operation = replace` without `gooseflow.refresh_mode = FULL`).
-        let compact_meta = json!({
-            "current-snapshot-id": 43,
-            "snapshots": [
-                {
-                    "snapshot-id": 43,
-                    "summary": {
-                        "operation": "replace"
-                    }
-                }
-            ]
-        });
-        let compact_st = catalog_state_from_iceberg_metadata(&compact_meta);
+        assert_eq!(st.snapshot_history.len(), 3);
+        assert_eq!(st.snapshot_history[0].snapshot_id, 41);
+        assert_eq!(st.snapshot_history[1].snapshot_id, 42);
         assert_eq!(
-            compact_st.last_transition,
+            st.snapshot_history[1].transition,
+            UpstreamTransition::IncrementalDelta
+        );
+        assert_eq!(st.snapshot_history[2].snapshot_id, 43);
+        assert_eq!(
+            st.snapshot_history[2].transition,
             UpstreamTransition::CompactionOnly
         );
     }
 
     #[test]
-    fn catalog_state_roundtrips_atomically() {
+    fn catalog_state_roundtrips_atomically_and_rejects_invalid_entries() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("nested").join("state.json");
         assert!(load_catalog_state_file(&path).unwrap().is_empty());
@@ -549,6 +946,14 @@ mod tests {
         save_catalog_state_file_atomic(&path, &state).unwrap();
         let loaded = load_catalog_state_file(&path).unwrap();
         assert_eq!(loaded, state);
+
+        // Unknown field rejected
+        std::fs::write(&path, r#"{"orders":{"pausd":true}}"#).unwrap();
+        assert!(load_catalog_state_file(&path).is_err());
+
+        // Negative snapshot ID rejected
+        std::fs::write(&path, r#"{"orders":{"current_snapshot_id":-5}}"#).unwrap();
+        assert!(load_catalog_state_file(&path).is_err());
     }
 
     #[test]

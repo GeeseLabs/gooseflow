@@ -29,10 +29,16 @@ use serde_json::to_value;
 const HELP: &str = "Usage:
   gooseflow flock <validate|plan|up|control|status|pause|resume|recompute> MODELS_PATH [OPTIONS...]
   gooseflow simulate SCENARIO.json
+  gooseflow --version
 
 Subcommands:
   flock     Validate, plan, execute, or continuously reconcile SQL Dynamic Table cascades over Flock (`goose serve`)
   simulate  Run offline discrete-event capacity and lag simulation from a JSON scenario file";
+
+const SIMULATE_HELP: &str = "Usage:
+  gooseflow simulate SCENARIO.json
+
+Run offline discrete-event capacity and lag simulation from a JSON scenario file.";
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -57,9 +63,23 @@ fn run_main() -> Result<()> {
         println!("{HELP}");
         return Ok(());
     }
+    if matches!(args.as_slice(), [flag] if flag == "--version" || flag == "-V") {
+        println!("gooseflow {}", env!("CARGO_PKG_VERSION"));
+        return Ok(());
+    }
     let [cmd, arg, extra @ ..] = args.as_slice() else {
         bail!(FlockError::new(HELP));
     };
+    if cmd == "simulate" && (arg == "--help" || arg == "-h") {
+        println!("{SIMULATE_HELP}");
+        return Ok(());
+    }
+    if cmd == "flock"
+        && let Some(help_text) = flock_cmd::help_for_args(arg, extra)
+    {
+        println!("{help_text}");
+        return Ok(());
+    }
     let output = run_cli(cmd, arg, extra)?;
     let rendered = serde_json::to_string_pretty(&output)
         .or_raise(|| FlockError::new("formatting JSON CLI output"))?;
@@ -73,7 +93,7 @@ fn run_cli(cmd: &str, arg: &str, extra: &[String]) -> Result<Value> {
         "simulate" => {
             if !extra.is_empty() {
                 bail!(FlockError::new(format!(
-                    "unexpected extra arguments for `simulate`\n{HELP}"
+                    "unexpected extra arguments for `simulate`\n{SIMULATE_HELP}"
                 )));
             }
             let raw = std::fs::read(arg)

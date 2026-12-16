@@ -14,10 +14,13 @@
 
 //! Cascading Dynamic Table-on-Dynamic Table (DT-on-DT) planning, diamond
 //! `CONSISTENT_ROOT_CUT` wave coordination, upstream `FULL`-fallback isolation,
-//! and bilinear Z-set `_weight` SQL rewriting for Flock execution.
+//! AST-driven bilinear Z-set `_weight` SQL rewriting, and real Apache Iceberg
+//! publication over Flock (`goose serve`).
 
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;
+use std::path::Path;
+use std::path::PathBuf;
 use std::time::Duration;
 
 use gooseflow_plan::RefreshMode;
@@ -30,9 +33,19 @@ use crate::client::FlockJobRequest;
 use crate::client::FlockJobState;
 use crate::client::TenantPriorityMap;
 use crate::error::FlockError;
+use crate::error::OptionExt;
 use crate::error::Result;
 use crate::error::bail;
 use crate::error::ensure;
+use crate::loader::catalog_state_from_iceberg_metadata;
+use crate::loader::commit_iceberg_lineage_summary;
+use crate::loader::iceberg_schema_column_names;
+use crate::loader::load_local_iceberg_metadata;
+use crate::sql_ast::TableRewrite;
+use crate::sql_ast::build_linear_aggregate_delta_sql;
+use crate::sql_ast::effective_alias_in_query;
+use crate::sql_ast::parse_select_query;
+use crate::sql_ast::rewrite_query_spans;
 use crate::sql_model::DynamicTableModel;
 use crate::sql_model::FailurePolicy;
 use crate::sql_model::PriorityTier;
@@ -41,11 +54,12 @@ use crate::sql_model::QueryKind;
 use crate::sql_model::TargetLagSpec;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct QualityGateReport {
     pub table: String,
     pub assertion: String,
     pub level: FailurePolicy,
-    /// None means that the audit itself failed.
+    /// `None` means the audit query itself failed or returned a mismatched job ID.
     pub violations: Option<usize>,
     pub reason: Option<String>,
 }
@@ -57,6 +71,7 @@ impl QualityGateReport {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct LastRun {
     pub started_ms: i64,
     pub wall_ms: u64,
@@ -66,10 +81,27 @@ pub struct LastRun {
     pub error: Option<String>,
 }
 
+/// One Iceberg snapshot entry in a table's active ancestry chain, used to
+/// inspect the full unconsumed interval `(committed_watermark, current_head]`
+/// when classifying physical compaction vs. logical mutations.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SnapshotSummaryEntry {
+    pub snapshot_id: i64,
+    #[serde(default)]
+    pub parent_snapshot_id: Option<i64>,
+    #[serde(default)]
+    pub transition: UpstreamTransition,
+    #[serde(default)]
+    pub estimated_change_pct: u8,
+}
+
 /// Snapshot state of one table (base Iceberg table or Dynamic Table) read from
 /// catalog metadata before planning a cascading refresh wave.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct TableCatalogState {
+    #[serde(default)]
     pub current_snapshot_id: Option<i64>,
     /// Upstream watermarks recorded in this DT's latest Iceberg snapshot summary
     /// (`gooseflow.upstream_watermarks`), mapping `upstream_table -> snapshot_id`.
@@ -100,6 +132,22 @@ pub struct TableCatalogState {
     pub force_full_recompute: bool,
     #[serde(default)]
     pub last_run: Option<LastRun>,
+    /// Deterministic fingerprint of the model SQL + quality checks that produced
+    /// `current_snapshot_id` (`gooseflow.query_hash`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub query_hash: Option<String>,
+    /// Active Iceberg snapshot lineage ordered oldest-to-newest.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub snapshot_history: Vec<SnapshotSummaryEntry>,
+    /// Count of terminal `Failed`/`Cancelled` Flock jobs for the pending cut,
+    /// bumped so retries receive a fresh idempotency key instead of replaying a
+    /// cached cancelled/failed server job record.
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub failed_attempts: u64,
+}
+
+fn is_zero_u64(v: &u64) -> bool {
+    *v == 0
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -129,7 +177,7 @@ pub struct EffectivePolicy {
 pub enum CascadeMode {
     /// No upstream changes or compaction-only upstream: metadata watermark bump only.
     NoOp,
-    /// Standard incremental IVM using upstream delta files (`_weight ∈ {+1, -1}`).
+    /// Standard incremental IVM using two-snapshot signed Z-set diff (`_weight ∈ {+1, -1}`).
     IncrementalDelta,
     /// Upstream DT ran FULL replacement, but diff is small and this DT supports
     /// algebraic IVM: compute two-snapshot diff (`to_snap (+1) UNION ALL from_snap (-1)`).
@@ -168,9 +216,7 @@ pub struct CascadeWave {
     pub table: String,
     pub priority: PriorityTier,
     pub mode: CascadeModeReason,
-    /// Upstream snapshots pinned for this refresh. For intermediate DTs that
-    /// refresh in an earlier wave of the same `CascadePlan`, `to_snapshot_id`
-    /// is `None` until that earlier wave commits (represented via `pending_upstream`).
+    /// Upstream snapshots pinned for this refresh.
     pub pinned_sources: Vec<SnapshotRef>,
     /// Upstream DTs in the same plan that MUST finish committing before this
     /// wave executes (preserving diamond `CONSISTENT_ROOT_CUT`).
@@ -186,6 +232,19 @@ pub struct CascadeWave {
     pub blocker: Option<String>,
     #[serde(default)]
     pub recompute_from: Option<i64>,
+    /// Deterministic fingerprint of this model's SQL + quality checks.
+    #[serde(default)]
+    pub query_hash: String,
+    /// `true` when this `NoOp` wave skipped pure physical compaction snapshots
+    /// and should advance `upstream_watermarks` / `root_cut` without compute.
+    #[serde(default)]
+    pub watermark_advance_only: bool,
+    /// Prior committed snapshot ID of this target DT (needed for incremental merge).
+    #[serde(default)]
+    pub target_prev_snapshot_id: Option<i64>,
+    /// Retry attempt nonce incremented after terminal `Failed`/`Cancelled` jobs.
+    #[serde(default)]
+    pub failed_attempts: u64,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -210,6 +269,7 @@ impl IcebergLineageSummary {
         mode: CascadeMode,
         job_id: &str,
         idempotency_key: &str,
+        query_hash: &str,
     ) -> Self {
         let mut properties = BTreeMap::new();
         properties.insert(
@@ -227,6 +287,9 @@ impl IcebergLineageSummary {
             }
             .into(),
         );
+        if !query_hash.is_empty() {
+            properties.insert("gooseflow.query_hash".into(), query_hash.to_owned());
+        }
         properties.insert("gooseflow.flock_job_id".into(), job_id.to_string());
         properties.insert(
             "gooseflow.idempotency_key".into(),
@@ -243,15 +306,83 @@ pub fn format_root_cut(cut: &BTreeMap<String, i64>) -> String {
         .join(",")
 }
 
+/// Inspects EVERY snapshot in the unconsumed interval `(from_watermark, to_snap]`
+/// using `src_state.snapshot_history` (oldest-to-newest active chain).
+///
+/// Only classifies as [`UpstreamTransition::CompactionOnly`] when **every**
+/// unconsumed snapshot in `(from_watermark, to_snap]` is a pure physical
+/// compaction `replace` with zero intervening logical mutations (`append`,
+/// `overwrite`, `delete`, or `FULL` replace). If `from_watermark` is not present
+/// in `snapshot_history` (e.g. expired history), fails safe to `FullReplacement`.
+pub(crate) fn classify_unconsumed_interval(
+    src_state: &TableCatalogState,
+    from_watermark: Option<i64>,
+    to_snap: i64,
+) -> (UpstreamTransition, u8) {
+    if from_watermark == Some(to_snap) {
+        return (UpstreamTransition::CompactionOnly, 0);
+    }
+    let Some(wm) = from_watermark else {
+        return (src_state.last_transition, src_state.estimated_change_pct);
+    };
+    if src_state.snapshot_history.is_empty() {
+        return (src_state.last_transition, src_state.estimated_change_pct);
+    }
+
+    let wm_idx = src_state
+        .snapshot_history
+        .iter()
+        .position(|s| s.snapshot_id == wm);
+    let to_idx = src_state
+        .snapshot_history
+        .iter()
+        .position(|s| s.snapshot_id == to_snap);
+
+    let (Some(start), Some(end)) = (wm_idx, to_idx) else {
+        // Watermark missing from active ancestry (expired/rolled back): never skip!
+        return (UpstreamTransition::FullReplacement, 100);
+    };
+    if end <= start {
+        // Rollback or non-forward move: never skip!
+        return (UpstreamTransition::FullReplacement, 100);
+    }
+
+    let unconsumed = &src_state.snapshot_history[start + 1..=end];
+    if unconsumed
+        .iter()
+        .all(|s| s.transition == UpstreamTransition::CompactionOnly)
+    {
+        return (UpstreamTransition::CompactionOnly, 0);
+    }
+
+    let mut has_full = false;
+    let mut max_pct = 0u8;
+    for s in unconsumed {
+        if s.transition == UpstreamTransition::FullReplacement {
+            has_full = true;
+        }
+        if s.transition != UpstreamTransition::CompactionOnly {
+            max_pct = max_pct.max(s.estimated_change_pct);
+        }
+    }
+    if has_full {
+        (UpstreamTransition::FullReplacement, max_pct)
+    } else {
+        (UpstreamTransition::IncrementalDelta, max_pct)
+    }
+}
+
 /// Build a validated cascading refresh plan across a DT-on-DT DAG.
 ///
 /// Guarantees:
 /// 1. Cycle-free deterministic topological order (Kahn + lexicographic tie-break).
-/// 2. `DOWNSTREAM` lag and priority inheritance from the tightest downstream sink.
-/// 3. Shared-root diamond detection and single locked `CONSISTENT_ROOT_CUT` across all branches
+/// 2. Strict `REFRESH_MODE = INCREMENTAL` enforcement (full-only queries are rejected).
+/// 3. `DOWNSTREAM` lag and priority inheritance from the tightest downstream sink.
+/// 4. Shared-root diamond detection and single locked `CONSISTENT_ROOT_CUT` across all branches
 ///    feeding a diamond sink.
-/// 4. Graceful handling of upstream `FULL` replacements (choosing two-snapshot diff IVM when cheap
-///    and algebraic, or degrading cleanly with plain reasons).
+/// 5. Full compaction history walk over `(committed_watermark, current_head]`.
+/// 6. Model `query_hash` change detection triggering `FULL` recompute when SQL/checks change.
+/// 7. Same-wave `FULL` parent propagation to downstream children.
 pub fn build_cascade_plan(
     base_tables: &[&str],
     models: &[DynamicTableModel],
@@ -259,6 +390,7 @@ pub fn build_cascade_plan(
 ) -> Result<CascadePlan> {
     let base_set: BTreeSet<String> = base_tables.iter().map(|s| (*s).to_owned()).collect();
     let mut by_name: BTreeMap<String, &DynamicTableModel> = BTreeMap::new();
+    let mut seen_lower: BTreeSet<String> = BTreeSet::new();
     for m in models {
         ensure!(
             !base_set.contains(&m.name),
@@ -268,9 +400,21 @@ pub fn build_cascade_plan(
             ))
         );
         ensure!(
-            by_name.insert(m.name.clone(), m).is_none(),
+            seen_lower.insert(m.name.to_ascii_lowercase()),
             FlockError::new(format!("duplicate dynamic table `{}`", m.name))
         );
+        ensure!(
+            m.refresh_mode != RefreshMode::Incremental || m.capability.incremental_supported,
+            FlockError::new(format!(
+                "dynamic table `{}` specifies REFRESH_MODE = INCREMENTAL, but query cannot run incrementally: {}",
+                m.name,
+                m.capability
+                    .fallback_reason
+                    .as_deref()
+                    .unwrap_or("query operators require FULL refresh")
+            ))
+        );
+        by_name.insert(m.name.clone(), m);
     }
 
     // 1. Validate edges and compute Kahn topological order.
@@ -410,10 +554,11 @@ pub fn build_cascade_plan(
 
     // 5. Determine which DTs need a refresh wave and their exact refresh mode + SQL.
     let mut blockers = BTreeMap::<String, String>::new();
-    let mut planned_set: BTreeSet<String> = BTreeSet::new();
+    let mut planned_modes: BTreeMap<String, CascadeMode> = BTreeMap::new();
     let mut waves = Vec::new();
     for name in &topo {
         let m = by_name[name];
+        let model_hash = m.query_hash();
         let self_state = catalog.get(name).cloned().unwrap_or_default();
         let aligned_root_cut: BTreeMap<String, i64> = roots_of[name]
             .iter()
@@ -436,43 +581,59 @@ pub fn build_cascade_plan(
         } else {
             None
         };
-        let mut any_changed = self_state.current_snapshot_id.is_none();
-        let mut all_compaction_only = true;
+
+        let query_changed = self_state.current_snapshot_id.is_some()
+            && self_state
+                .query_hash
+                .as_deref()
+                .is_some_and(|recorded| recorded != model_hash);
+        let mut any_changed = self_state.current_snapshot_id.is_none() || query_changed;
+        let mut any_upstream_advanced = false;
+        let mut all_compaction_only = !query_changed;
         let mut upstream_full_replacement = false;
         let mut max_upstream_change_pct = 0u8;
 
         for src in m.source_names() {
             let src_state = catalog.get(&src).cloned().unwrap_or_default();
             let prev_wm = self_state.upstream_watermarks.get(&src).copied();
-            if planned_set.contains(&src) {
+            if let Some(&parent_mode) = planned_modes.get(&src) {
                 depends_on_waves.push(src.clone());
                 any_changed = true;
+                any_upstream_advanced = true;
                 all_compaction_only = false;
-                // Intermediate wave will advance this upstream DT before we run.
                 let placeholder_to = src_state.current_snapshot_id.unwrap_or(0);
+                let transition = if parent_mode == CascadeMode::Full {
+                    upstream_full_replacement = true;
+                    max_upstream_change_pct = 100;
+                    UpstreamTransition::FullReplacement
+                } else {
+                    UpstreamTransition::IncrementalDelta
+                };
                 pinned_sources.push(SnapshotRef {
                     table: src,
                     from_snapshot_id: prev_wm,
                     to_snapshot_id: placeholder_to,
-                    transition: UpstreamTransition::IncrementalDelta,
+                    transition,
                 });
             } else if let Some(to_snap) = src_state.current_snapshot_id {
+                let (interval_transition, interval_pct) =
+                    classify_unconsumed_interval(&src_state, prev_wm, to_snap);
                 if prev_wm != Some(to_snap) {
                     any_changed = true;
-                    if src_state.last_transition != UpstreamTransition::CompactionOnly {
+                    any_upstream_advanced = true;
+                    if interval_transition != UpstreamTransition::CompactionOnly {
                         all_compaction_only = false;
                     }
-                    if src_state.last_transition == UpstreamTransition::FullReplacement {
+                    if interval_transition == UpstreamTransition::FullReplacement {
                         upstream_full_replacement = true;
-                        max_upstream_change_pct =
-                            max_upstream_change_pct.max(src_state.estimated_change_pct);
+                        max_upstream_change_pct = max_upstream_change_pct.max(interval_pct);
                     }
                 }
                 pinned_sources.push(SnapshotRef {
                     table: src,
                     from_snapshot_id: prev_wm,
                     to_snapshot_id: to_snap,
-                    transition: src_state.last_transition,
+                    transition: interval_transition,
                 });
             } else {
                 // Freshly created empty Iceberg table (or upstream DT waiting on one):
@@ -499,20 +660,30 @@ pub fn build_cascade_plan(
                 blocker: Some(reason),
                 checks: m.checks.clone(),
                 recompute_from: None,
+                query_hash: model_hash,
+                watermark_advance_only: false,
+                target_prev_snapshot_id: self_state.current_snapshot_id,
+                failed_attempts: self_state.failed_attempts,
             });
             continue;
         }
 
-        // Also check diamond root-cut alignment: if our recorded root_cut already
-        // equals `aligned_root_cut` and no upstream changed, skip!
         let mut mode_reason = choose_cascade_mode(
             m,
             self_state.current_snapshot_id.is_some(),
             any_changed,
+            query_changed,
             all_compaction_only,
             upstream_full_replacement,
             max_upstream_change_pct,
         );
+
+        let watermark_advance_only = mode_reason.mode == CascadeMode::NoOp
+            && any_upstream_advanced
+            && all_compaction_only
+            && self_state.current_snapshot_id.is_some()
+            && !self_state.force_full_recompute
+            && !query_changed;
 
         if self_state.force_full_recompute {
             mode_reason = CascadeModeReason {
@@ -531,6 +702,7 @@ pub fn build_cascade_plan(
                 reason: "quality checks require a complete candidate".into(),
             };
         }
+
         let sql = rewrite_refresh_sql(
             m,
             mode_reason.mode,
@@ -540,7 +712,7 @@ pub fn build_cascade_plan(
         );
 
         if mode_reason.mode != CascadeMode::NoOp {
-            planned_set.insert(name.clone());
+            planned_modes.insert(name.clone(), mode_reason.mode);
         }
         waves.push(CascadeWave {
             wave_index: waves.len(),
@@ -556,6 +728,10 @@ pub fn build_cascade_plan(
             depends_on_waves,
             aligned_root_cut,
             sql,
+            query_hash: model_hash,
+            watermark_advance_only,
+            target_prev_snapshot_id: self_state.current_snapshot_id,
+            failed_attempts: self_state.failed_attempts,
         });
     }
 
@@ -571,6 +747,7 @@ fn choose_cascade_mode(
     m: &DynamicTableModel,
     has_existing_target: bool,
     any_changed: bool,
+    query_changed: bool,
     all_compaction_only: bool,
     upstream_full_replacement: bool,
     max_upstream_change_pct: u8,
@@ -579,6 +756,12 @@ fn choose_cascade_mode(
         return CascadeModeReason {
             mode: CascadeMode::NoOp,
             reason: "all upstream snapshots match recorded watermarks".into(),
+        };
+    }
+    if query_changed {
+        return CascadeModeReason {
+            mode: CascadeMode::Full,
+            reason: "model SQL or quality checks changed".into(),
         };
     }
     if has_existing_target && all_compaction_only {
@@ -630,19 +813,19 @@ fn choose_cascade_mode(
     }
     CascadeModeReason {
         mode: CascadeMode::IncrementalDelta,
-        reason: "algebraic query with incremental upstream delta files".into(),
+        reason: "algebraic query with two-snapshot signed Z-set diff IVM".into(),
     }
 }
 
-/// Rewrite a Dynamic Table's SQL into executable Flock SQL pinned to exact
-/// upstream snapshot IDs (`VERSION AS OF <snap_id>`) and `_weight ∈ {+1, -1}`
-/// delta CTEs for incremental execution.
+/// Rewrite a Dynamic Table's SQL into executable GooseDB / Flock SQL pinned to
+/// exact upstream snapshot IDs (`VERSION AS OF <snap_id>`) and `_weight ∈ {+1, -1}`
+/// signed two-snapshot diff CTEs for incremental execution.
 pub fn rewrite_refresh_sql(
     model: &DynamicTableModel,
     mode: CascadeMode,
     pinned_sources: &[SnapshotRef],
     pending_upstream: &[String],
-    target_prev_snap: Option<i64>,
+    _target_prev_snap: Option<i64>,
 ) -> String {
     let pending: BTreeSet<&str> = pending_upstream.iter().map(String::as_str).collect();
     let snap_token = |src: &SnapshotRef| -> String {
@@ -657,36 +840,47 @@ pub fn rewrite_refresh_sql(
         return format!("-- NOOP: {} watermarks already current", model.name);
     }
 
+    let parsed = parse_select_query(&model.query_sql);
+
     if mode == CascadeMode::Full {
-        let mut rewritten = model.query_sql.clone();
+        let mut rewrites = BTreeMap::new();
         for src in pinned_sources {
             let tok = snap_token(src);
-            rewritten = pin_table_version(&rewritten, &src.table, &tok);
+            rewrites.insert(
+                src.table.clone(),
+                TableRewrite {
+                    replacement: format!("{} VERSION AS OF {tok}", src.table),
+                    preserve_alias: false,
+                },
+            );
         }
+        let rewritten = match &parsed {
+            Ok(query) => rewrite_query_spans(&model.query_sql, query, &rewrites, None),
+            Err(_) => model.query_sql.clone(),
+        };
         return format!("-- GOOSEFLOW FULL REFRESH ({})\n{rewritten}", model.name);
     }
 
-    // Build delta CTEs for each source carrying `_weight` (+1 / -1).
+    // Build real executable GooseDB two-snapshot Z-set delta CTEs (`_weight ∈ {+1, -1}`).
     let mut ctes = Vec::new();
     for (idx, src) in pinned_sources.iter().enumerate() {
         let to_tok = snap_token(src);
+        let is_pending = pending.contains(src.table.as_str());
         let cte_name = format!("__gf_delta_{idx}");
-        let from_snap = src.from_snapshot_id;
-        let cte_sql = match (mode, src.transition, from_snap) {
-            (CascadeMode::IncrementalSnapshotDiff, _, Some(from_id))
-            | (_, UpstreamTransition::FullReplacement, Some(from_id)) => {
+        let cte_sql = match src.from_snapshot_id {
+            Some(from_id) if !is_pending && from_id == src.to_snapshot_id => {
+                format!(
+                    "{cte_name} AS (\n  SELECT *, CAST(1 AS BIGINT) AS _weight FROM {} VERSION AS OF {to_tok} WHERE FALSE\n)",
+                    src.table
+                )
+            }
+            Some(from_id) => {
                 format!(
                     "{cte_name} AS (\n  SELECT *, CAST(1 AS BIGINT) AS _weight FROM {} VERSION AS OF {to_tok}\n  UNION ALL\n  SELECT *, CAST(-1 AS BIGINT) AS _weight FROM {} VERSION AS OF {from_id}\n)",
                     src.table, src.table
                 )
             }
-            (_, _, Some(from_id)) => {
-                format!(
-                    "{cte_name} AS (\n  SELECT * FROM iceberg_delta('{}', {from_id}, {to_tok})\n)",
-                    src.table
-                )
-            }
-            (_, _, None) => {
+            None => {
                 format!(
                     "{cte_name} AS (\n  SELECT *, CAST(1 AS BIGINT) AS _weight FROM {} VERSION AS OF {to_tok}\n)",
                     src.table
@@ -696,35 +890,68 @@ pub fn rewrite_refresh_sql(
         ctes.push(cte_sql);
     }
 
+    let Ok(query) = parsed else {
+        return format!(
+            "-- GOOSEFLOW FULL REFRESH ({})\n{}",
+            model.name, model.query_sql
+        );
+    };
+
     match model.capability.kind {
         QueryKind::EquiJoin if pinned_sources.len() == 2 => {
             // Exact bilinear Z-set join rule:
             // Δ(A ⋈ B) = (ΔA ⋈ B@from_B) ∪ (A@to_A ⋈ ΔB)
             // When B has no prior snapshot (`from_snapshot_id == None`), B_old = ∅,
-            // so `branch1` is empty and must be omitted to avoid double-counting
-            // `A_new ⋈ B_new` on initial refresh.
+            // so `branch1` is omitted to avoid double-counting `A_new ⋈ B_new`.
             let a = &pinned_sources[0];
             let b = &pinned_sources[1];
             let a_to = snap_token(a);
-            let b_alias = effective_table_alias(&model.query_sql, &b.table);
-            let branch2 = project_weight_in_selects(
-                &pin_table_version(
-                    &replace_table_ref(&model.query_sql, &b.table, "__gf_delta_1", true),
-                    &a.table,
-                    &a_to,
-                ),
-                Some(&b_alias),
+            let b_alias = effective_alias_in_query(&query, &b.table);
+            let mut b2_rewrites = BTreeMap::new();
+            b2_rewrites.insert(
+                a.table.clone(),
+                TableRewrite {
+                    replacement: format!("{} VERSION AS OF {a_to}", a.table),
+                    preserve_alias: false,
+                },
             );
+            b2_rewrites.insert(
+                b.table.clone(),
+                TableRewrite {
+                    replacement: "__gf_delta_1".to_owned(),
+                    preserve_alias: true,
+                },
+            );
+            let branch2 = rewrite_query_spans(
+                &model.query_sql,
+                &query,
+                &b2_rewrites,
+                Some(Some(b_alias.as_str())),
+            );
+
             if let Some(b_from_id) = b.from_snapshot_id {
                 let b_from = b_from_id.to_string();
-                let a_alias = effective_table_alias(&model.query_sql, &a.table);
-                let branch1 = project_weight_in_selects(
-                    &pin_table_version(
-                        &replace_table_ref(&model.query_sql, &a.table, "__gf_delta_0", true),
-                        &b.table,
-                        &b_from,
-                    ),
-                    Some(&a_alias),
+                let a_alias = effective_alias_in_query(&query, &a.table);
+                let mut b1_rewrites = BTreeMap::new();
+                b1_rewrites.insert(
+                    a.table.clone(),
+                    TableRewrite {
+                        replacement: "__gf_delta_0".to_owned(),
+                        preserve_alias: true,
+                    },
+                );
+                b1_rewrites.insert(
+                    b.table.clone(),
+                    TableRewrite {
+                        replacement: format!("{} VERSION AS OF {b_from}", b.table),
+                        preserve_alias: false,
+                    },
+                );
+                let branch1 = rewrite_query_spans(
+                    &model.query_sql,
+                    &query,
+                    &b1_rewrites,
+                    Some(Some(a_alias.as_str())),
                 );
                 format!(
                     "-- GOOSEFLOW INCREMENTAL BILINEAR JOIN ({})\nWITH {}\nSELECT * FROM ({branch1}) AS __b1\nUNION ALL\nSELECT * FROM ({branch2}) AS __b2",
@@ -732,35 +959,51 @@ pub fn rewrite_refresh_sql(
                     ctes.join(",\n")
                 )
             } else {
-                // Only `__gf_delta_1` is referenced when B_old is empty.
                 format!(
                     "-- GOOSEFLOW INCREMENTAL BILINEAR JOIN INITIAL ({})\nWITH {}\n{branch2}",
                     model.name, ctes[1]
                 )
             }
         }
-        QueryKind::LinearAggregate => {
-            let mut delta_body = model.query_sql.clone();
-            for (idx, src) in pinned_sources.iter().enumerate() {
-                delta_body =
-                    replace_table_ref(&delta_body, &src.table, &format!("__gf_delta_{idx}"), true);
+        QueryKind::LinearAggregate if pinned_sources.len() == 1 => {
+            let src = &pinned_sources[0];
+            let to_tok = snap_token(src);
+            if let Some(agg_sql) = build_linear_aggregate_delta_sql(
+                &model.name,
+                &model.query_sql,
+                &query,
+                &ctes[0],
+                &src.table,
+                src.from_snapshot_id,
+                &to_tok,
+            ) {
+                agg_sql
+            } else {
+                // Safe fallback if AST shape unexpected
+                let mut rewrites = BTreeMap::new();
+                rewrites.insert(
+                    src.table.clone(),
+                    TableRewrite {
+                        replacement: format!("{} VERSION AS OF {to_tok}", src.table),
+                        preserve_alias: false,
+                    },
+                );
+                let full_sql = rewrite_query_spans(&model.query_sql, &query, &rewrites, None);
+                format!("-- GOOSEFLOW FULL REFRESH ({})\n{full_sql}", model.name)
             }
-            let prev = target_prev_snap
-                .map(|id| format!("{} VERSION AS OF {id}", model.name))
-                .unwrap_or_else(|| model.name.clone());
-            format!(
-                "-- GOOSEFLOW INCREMENTAL LINEAR AGGREGATE ({} merging into {prev})\nWITH {}\n{delta_body}",
-                model.name,
-                ctes.join(",\n")
-            )
         }
         _ => {
-            let mut delta_body = model.query_sql.clone();
+            let mut rewrites = BTreeMap::new();
             for (idx, src) in pinned_sources.iter().enumerate() {
-                delta_body =
-                    replace_table_ref(&delta_body, &src.table, &format!("__gf_delta_{idx}"), true);
+                rewrites.insert(
+                    src.table.clone(),
+                    TableRewrite {
+                        replacement: format!("__gf_delta_{idx}"),
+                        preserve_alias: true,
+                    },
+                );
             }
-            let delta_body = project_weight_in_selects(&delta_body, None);
+            let delta_body = rewrite_query_spans(&model.query_sql, &query, &rewrites, Some(None));
             format!(
                 "-- GOOSEFLOW INCREMENTAL DELTA ({})\nWITH {}\n{delta_body}",
                 model.name,
@@ -770,204 +1013,39 @@ pub fn rewrite_refresh_sql(
     }
 }
 
-fn effective_table_alias(sql: &str, table: &str) -> String {
-    let default_alias = table.rsplit('.').next().unwrap_or(table);
+fn predicate_uses_aggregate(sql: &str) -> bool {
     let bytes = sql.as_bytes();
-    let tbytes = table.as_bytes();
     let mut i = 0usize;
     while i < bytes.len() {
         if let Some(next) = skip_sql_trivia_or_literal(sql, i) {
             i = next;
             continue;
         }
-        if !tbytes.is_empty()
-            && i + tbytes.len() <= bytes.len()
-            && &bytes[i..i + tbytes.len()] == tbytes
-        {
-            let before_ok = i == 0 || !is_sql_ident(bytes[i - 1]);
-            let after_pos = i + tbytes.len();
-            let after_ok = after_pos == bytes.len() || !is_sql_ident(bytes[after_pos]);
-            if before_ok && after_ok {
-                if let Some(alias) = extract_explicit_alias(&sql[after_pos..]) {
-                    return alias;
-                }
-                return default_alias.to_owned();
-            }
-        }
-        let ch = sql[i..].chars().next().unwrap();
-        i += ch.len_utf8();
-    }
-    default_alias.to_owned()
-}
-
-fn extract_explicit_alias(rest: &str) -> Option<String> {
-    if !has_explicit_alias(rest) {
-        return None;
-    }
-    let mut trimmed = rest.trim_start();
-    if trimmed.len() >= 2
-        && trimmed[..2].eq_ignore_ascii_case("AS")
-        && trimmed
-            .as_bytes()
-            .get(2)
-            .is_none_or(|b| !(b.is_ascii_alphanumeric() || *b == b'_'))
-    {
-        trimmed = trimmed[2..].trim_start();
-    }
-    if trimmed.starts_with('"') {
-        let mut end = 1usize;
-        let bytes = trimmed.as_bytes();
-        while end < bytes.len() {
-            if bytes[end] == b'"' {
-                end += 1;
-                if end < bytes.len() && bytes[end] == b'"' {
-                    end += 1;
-                    continue;
-                }
-                return Some(trimmed[..end].to_owned());
-            }
-            let ch = trimmed[end..].chars().next().unwrap();
-            end += ch.len_utf8();
-        }
-        return None;
-    }
-    let end = trimmed
-        .bytes()
-        .position(|b| !(b.is_ascii_alphanumeric() || b == b'_'))
-        .unwrap_or(trimmed.len());
-    (end > 0).then(|| trimmed[..end].to_owned())
-}
-
-/// Ensures every top-level `SELECT ... FROM` branch in an incremental Z-set query
-/// projects `_weight` unless it already projects `*`, `<qualifier>.*`, or `_weight`.
-fn project_weight_in_selects(sql: &str, qualifier: Option<&str>) -> String {
-    let bytes = sql.as_bytes();
-    let mut insertions: Vec<(usize, usize)> = Vec::new();
-    let mut depth = 0usize;
-    let mut active_select_end: Option<usize> = None;
-    let mut i = 0usize;
-
-    while i < bytes.len() {
-        if let Some(next) = skip_sql_trivia_or_literal(sql, i) {
-            i = next;
-            continue;
-        }
-        match bytes[i] {
-            b'(' => {
-                depth += 1;
-                i += 1;
-                continue;
-            }
-            b')' => {
-                depth = depth.saturating_sub(1);
-                i += 1;
-                continue;
-            }
-            _ => {}
-        }
-        if depth == 0 && (bytes[i].is_ascii_alphabetic() || bytes[i] == b'_') {
+        if bytes[i].is_ascii_alphabetic() || bytes[i] == b'_' {
             let start = i;
             let before_ok = start == 0 || !is_sql_ident(bytes[start - 1]);
             while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
                 i += 1;
             }
-            let after_ok = i == bytes.len() || !is_sql_ident(bytes[i]);
-            if before_ok && after_ok {
+            if before_ok {
                 let word = &sql[start..i];
-                if word.eq_ignore_ascii_case("SELECT") {
-                    active_select_end = Some(i);
-                } else if word.eq_ignore_ascii_case("FROM")
-                    && let Some(sel_end) = active_select_end.take()
+                let mut look = i;
+                while look < bytes.len() && bytes[look].is_ascii_whitespace() {
+                    look += 1;
+                }
+                if look < bytes.len()
+                    && bytes[look] == b'('
+                    && matches!(
+                        word.to_ascii_uppercase().as_str(),
+                        "COUNT" | "SUM" | "AVG" | "MIN" | "MAX" | "BOOL_AND" | "BOOL_OR" | "EVERY"
+                    )
                 {
-                    let select_list = &sql[sel_end..start];
-                    if !select_list_projects_weight(select_list, qualifier) {
-                        let mut trim_start = start;
-                        while trim_start > sel_end && matches!(bytes[trim_start - 1], b' ' | b'\t')
-                        {
-                            trim_start -= 1;
-                        }
-                        insertions.push((trim_start, start));
-                    }
+                    return true;
                 }
             }
             continue;
         }
         let ch = sql[i..].chars().next().unwrap();
-        i += ch.len_utf8();
-    }
-
-    if insertions.is_empty() {
-        return sql.to_owned();
-    }
-    let expr = match qualifier {
-        Some(q) => format!(", {q}._weight AS _weight "),
-        None => ", _weight ".to_owned(),
-    };
-    let mut out = String::with_capacity(sql.len() + insertions.len() * expr.len());
-    let mut cursor = 0usize;
-    for (trim_start, from_start) in insertions {
-        out.push_str(&sql[cursor..trim_start]);
-        out.push_str(&expr);
-        cursor = from_start;
-    }
-    out.push_str(&sql[cursor..]);
-    out
-}
-
-fn select_list_projects_weight(select_list: &str, qualifier: Option<&str>) -> bool {
-    let bytes = select_list.as_bytes();
-    let mut depth = 0usize;
-    let mut i = 0usize;
-    while i < bytes.len() {
-        if let Some(next) = skip_sql_trivia_or_literal(select_list, i) {
-            i = next;
-            continue;
-        }
-        match bytes[i] {
-            b'(' => {
-                depth += 1;
-                i += 1;
-                continue;
-            }
-            b')' => {
-                depth = depth.saturating_sub(1);
-                i += 1;
-                continue;
-            }
-            b'*' if depth == 0 => {
-                let mut prev = i;
-                while prev > 0 && bytes[prev - 1].is_ascii_whitespace() {
-                    prev -= 1;
-                }
-                if prev == 0 || bytes[prev - 1] != b'.' {
-                    return true;
-                }
-                if let Some(q) = qualifier {
-                    let dot_pos = prev - 1;
-                    let mut q_start = dot_pos;
-                    while q_start > 0 && is_sql_ident(bytes[q_start - 1]) {
-                        q_start -= 1;
-                    }
-                    if &select_list[q_start..dot_pos] == q {
-                        return true;
-                    }
-                }
-                i += 1;
-                continue;
-            }
-            _ => {}
-        }
-        if depth == 0 && (bytes[i].is_ascii_alphabetic() || bytes[i] == b'_') {
-            let start = i;
-            while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
-                i += 1;
-            }
-            if select_list[start..i].eq_ignore_ascii_case("_weight") {
-                return true;
-            }
-            continue;
-        }
-        let ch = select_list[i..].chars().next().unwrap();
         i += ch.len_utf8();
     }
     false
@@ -1015,179 +1093,71 @@ fn skip_sql_trivia_or_literal(sql: &str, i: usize) -> Option<usize> {
     None
 }
 
-fn pin_table_version(sql: &str, table: &str, snap_token: &str) -> String {
-    replace_table_ref(
-        sql,
-        table,
-        &format!("{table} VERSION AS OF {snap_token}"),
-        false,
-    )
-}
-
-fn replace_table_ref(sql: &str, table: &str, replacement: &str, preserve_alias: bool) -> String {
-    let mut out = String::with_capacity(sql.len() + 32);
-    let bytes = sql.as_bytes();
-    let tbytes = table.as_bytes();
-    let alias_name = table.rsplit('.').next().unwrap_or(table);
-    let mut i = 0usize;
-    while i < bytes.len() {
-        // Skip single-quoted SQL string literals (preserving UTF-8 verbatim).
-        if bytes[i] == b'\'' {
-            let start = i;
-            i += 1;
-            while i < bytes.len() {
-                if bytes[i] == b'\'' {
-                    i += 1;
-                    if i < bytes.len() && bytes[i] == b'\'' {
-                        i += 1;
-                        continue;
-                    }
-                    break;
-                }
-                let ch = sql[i..].chars().next().unwrap();
-                i += ch.len_utf8();
-            }
-            out.push_str(&sql[start..i]);
-            continue;
-        }
-        // Skip `-- ...` single-line SQL comments.
-        if i + 1 < bytes.len() && bytes[i] == b'-' && bytes[i + 1] == b'-' {
-            let start = i;
-            i += 2;
-            while i < bytes.len() && bytes[i] != b'\n' {
-                let ch = sql[i..].chars().next().unwrap();
-                i += ch.len_utf8();
-            }
-            out.push_str(&sql[start..i]);
-            continue;
-        }
-        // Skip `/* ... */` block SQL comments.
-        if i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'*' {
-            let start = i;
-            i += 2;
-            while i < bytes.len() {
-                if i + 1 < bytes.len() && bytes[i] == b'*' && bytes[i + 1] == b'/' {
-                    i += 2;
-                    break;
-                }
-                let ch = sql[i..].chars().next().unwrap();
-                i += ch.len_utf8();
-            }
-            out.push_str(&sql[start..i]);
-            continue;
-        }
-        if !tbytes.is_empty()
-            && i + tbytes.len() <= bytes.len()
-            && &bytes[i..i + tbytes.len()] == tbytes
-        {
-            let before_ok = i == 0 || !is_sql_ident(bytes[i - 1]);
-            let after_pos = i + tbytes.len();
-            let after_ok = after_pos == bytes.len() || !is_sql_ident(bytes[after_pos]);
-            if before_ok && after_ok {
-                out.push_str(replacement);
-                if preserve_alias && !has_explicit_alias(&sql[after_pos..]) {
-                    out.push_str(" AS ");
-                    out.push_str(alias_name);
-                }
-                i = after_pos;
-                continue;
-            }
-        }
-        let ch = sql[i..].chars().next().unwrap();
-        out.push(ch);
-        i += ch.len_utf8();
-    }
-    out
-}
-
-fn has_explicit_alias(rest: &str) -> bool {
-    let trimmed = rest.trim_start();
-    if trimmed.is_empty() {
-        return false;
-    }
-    let first = trimmed.as_bytes()[0];
-    if first == b'"' {
-        return true;
-    }
-    if !(first.is_ascii_alphabetic() || first == b'_') {
-        return false;
-    }
-    let end = trimmed
-        .bytes()
-        .position(|b| !(b.is_ascii_alphanumeric() || b == b'_'))
-        .unwrap_or(trimmed.len());
-    let word = &trimmed[..end];
-    if word.eq_ignore_ascii_case("AS") {
-        return true;
-    }
-    !matches!(
-        word.to_ascii_uppercase().as_str(),
-        "JOIN"
-            | "INNER"
-            | "LEFT"
-            | "RIGHT"
-            | "FULL"
-            | "CROSS"
-            | "NATURAL"
-            | "ON"
-            | "USING"
-            | "WHERE"
-            | "GROUP"
-            | "HAVING"
-            | "ORDER"
-            | "LIMIT"
-            | "OFFSET"
-            | "UNION"
-            | "INTERSECT"
-            | "EXCEPT"
-            | "QUALIFY"
-            | "WINDOW"
-            | "SET"
-            | "VALUES"
-            | "VERSION"
-    )
-}
-
 fn is_sql_ident(b: u8) -> bool {
     b.is_ascii_alphanumeric() || b == b'_' || b == b'.'
 }
 
-fn predicate_uses_aggregate(sql: &str) -> bool {
-    let bytes = sql.as_bytes();
-    let mut i = 0usize;
-    while i < bytes.len() {
-        if let Some(next) = skip_sql_trivia_or_literal(sql, i) {
-            i = next;
-            continue;
-        }
-        if bytes[i].is_ascii_alphabetic() || bytes[i] == b'_' {
-            let start = i;
-            let before_ok = start == 0 || !is_sql_ident(bytes[start - 1]);
-            while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
-                i += 1;
-            }
-            if before_ok {
-                let word = &sql[start..i];
-                let mut look = i;
-                while look < bytes.len() && bytes[look].is_ascii_whitespace() {
-                    look += 1;
-                }
-                if look < bytes.len()
-                    && bytes[look] == b'('
-                    && matches!(
-                        word.to_ascii_uppercase().as_str(),
-                        "COUNT" | "SUM" | "AVG" | "MIN" | "MAX" | "BOOL_AND" | "BOOL_OR" | "EVERY"
-                    )
-                {
-                    return true;
-                }
-            }
-            continue;
-        }
-        let ch = sql[i..].chars().next().unwrap();
-        i += ch.len_utf8();
+fn quote_sql_ident(ident: &str) -> String {
+    if !ident.is_empty()
+        && ident
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_')
+        && !ident.as_bytes()[0].is_ascii_digit()
+    {
+        ident.to_owned()
+    } else {
+        format!("\"{}\"", ident.replace('"', "\"\""))
     }
-    false
+}
+
+/// Builds the SQL statement that materializes a verified `gf_candidate` job
+/// result into a real Apache Iceberg table on Flock (`goose serve`).
+pub fn build_iceberg_publish_sql(
+    table: &str,
+    mode: CascadeMode,
+    prev_snapshot_id: Option<i64>,
+    data_columns: &[String],
+) -> Result<String> {
+    match mode {
+        CascadeMode::Full => Ok(format!(
+            "CREATE OR REPLACE TABLE {table} USING ICEBERG AS SELECT * FROM gf_candidate"
+        )),
+        CascadeMode::IncrementalDelta | CascadeMode::IncrementalSnapshotDiff => {
+            let prev_snap = prev_snapshot_id.ok_or_raise(|| {
+                FlockError::new(format!(
+                    "incremental publish for `{table}` requires a prior committed snapshot ID"
+                ))
+            })?;
+            ensure!(
+                !data_columns.is_empty(),
+                FlockError::new(format!(
+                    "incremental publish for `{table}` could not determine target data columns"
+                ))
+            );
+            let cols = data_columns
+                .iter()
+                .map(|c| quote_sql_ident(c))
+                .collect::<Vec<_>>()
+                .join(", ");
+            Ok(format!(
+                "CREATE OR REPLACE TABLE {table} USING ICEBERG AS\n\
+                 WITH __gf_pos AS (\n  \
+                   SELECT {cols} FROM {table} VERSION AS OF {prev_snap}\n  \
+                   UNION ALL\n  \
+                   SELECT {cols} FROM gf_candidate WHERE _weight > 0\n\
+                 ),\n\
+                 __gf_neg AS (\n  \
+                   SELECT {cols} FROM gf_candidate WHERE _weight < 0\n\
+                 )\n\
+                 SELECT {cols} FROM __gf_pos\n\
+                 EXCEPT ALL\n\
+                 SELECT {cols} FROM __gf_neg"
+            ))
+        }
+        CascadeMode::NoOp => bail!(FlockError::new(format!(
+            "cannot publish NoOp wave `{table}`"
+        ))),
+    }
 }
 
 /// Orchestrates wave-by-wave execution of a [`CascadePlan`] on a [`FlockExecutor`],
@@ -1212,6 +1182,14 @@ pub struct ExecutedWave {
     pub lineage: Option<IcebergLineageSummary>,
 }
 
+/// Outcome metadata handed to the per-wave observer/commit callback.
+pub(crate) struct WaveCommitContext<'a> {
+    pub wave: &'a CascadeWave,
+    pub run: &'a LastRun,
+    pub terminal_job_failure: bool,
+    pub candidate: Option<(&'a FlockJobRecord, &'a IcebergLineageSummary, &'a str)>,
+}
+
 impl<E: FlockExecutor> CascadeOrchestrator<E> {
     pub fn execute_plan<F>(
         &self,
@@ -1221,22 +1199,111 @@ impl<E: FlockExecutor> CascadeOrchestrator<E> {
     where
         F: FnMut(&str, &FlockJobRecord, &IcebergLineageSummary) -> Result<i64>,
     {
-        self.execute_observed(plan, |table, _, candidate| {
-            candidate
-                .map(|(job, lineage)| commit_snapshot(table, job, lineage))
+        self.execute_observed(plan, |ctx| {
+            ctx.candidate
+                .map(|(job, lineage, _)| commit_snapshot(&ctx.wave.table, job, lineage))
                 .transpose()
         })
     }
 
+    /// Materializes a verified `gf_candidate` job output into a real Apache
+    /// Iceberg table on Flock (`CREATE OR REPLACE TABLE ... USING ICEBERG`),
+    /// reads the real committed Iceberg snapshot ID (never synthetic `max+1`),
+    /// and atomically writes GooseFlow lineage properties into the local
+    /// Iceberg table's `snapshot.summary` when `local_table_dir` or
+    /// `sink_summary.target_path` is accessible on disk.
+    pub fn publish_wave_to_iceberg(
+        &self,
+        wave: &CascadeWave,
+        candidate: &FlockJobRecord,
+        lineage: &IcebergLineageSummary,
+        base_idempotency_key: &str,
+        local_table_dir: Option<&Path>,
+    ) -> Result<i64> {
+        let mut data_cols: Vec<String> = candidate
+            .columns
+            .iter()
+            .map(|c| c.name.clone())
+            .filter(|n| !n.eq_ignore_ascii_case("_weight"))
+            .collect();
+        if data_cols.is_empty()
+            && matches!(
+                wave.mode.mode,
+                CascadeMode::IncrementalDelta | CascadeMode::IncrementalSnapshotDiff
+            )
+            && let Some(dir) = local_table_dir
+        {
+            data_cols = iceberg_schema_column_names(dir)?;
+        }
+
+        let publish_sql = build_iceberg_publish_sql(
+            &wave.table,
+            wave.mode.mode,
+            wave.target_prev_snapshot_id,
+            &data_cols,
+        )?;
+        let tenant_id = self.tenant_map.tenant_for(wave.priority).to_owned();
+        let publish_req = FlockJobRequest {
+            sql: publish_sql,
+            tenant_id: Some(tenant_id),
+            idempotency_key: Some(format!("{base_idempotency_key}:publish")),
+            workspace: self.workspace_dsl.clone(),
+            wait_ms: Some(5_000),
+            timeout_ms: Some(300_000),
+            memory_limit: None,
+            max_scan_bytes: None,
+            result_mode: None,
+            inputs: BTreeMap::from([("gf_candidate".to_owned(), candidate.job_id.clone())]),
+        };
+        let pub_job = self.executor.submit_and_wait(&publish_req)?;
+        ensure!(
+            pub_job.state == FlockJobState::Succeeded,
+            FlockError::new(format!(
+                "Flock publish job {} for `{}` ended in {:?}: {}",
+                pub_job.job_id,
+                wave.table,
+                pub_job.state,
+                pub_job.error.as_deref().unwrap_or("unknown error")
+            ))
+        );
+
+        let sink_path: Option<PathBuf> = pub_job
+            .sink_summary
+            .as_ref()
+            .and_then(|s| s.target_path.as_deref())
+            .filter(|p| !p.is_empty())
+            .map(PathBuf::from);
+        let resolved_dir: Option<&Path> = sink_path
+            .as_deref()
+            .filter(|p| p.exists())
+            .or_else(|| local_table_dir.filter(|p| p.exists()));
+
+        let snap_id = pub_job
+            .sink_summary
+            .as_ref()
+            .and_then(|s| s.snapshot_id)
+            .filter(|&id| id > 0)
+            .or_else(|| {
+                resolved_dir
+                    .and_then(|dir| load_local_iceberg_metadata(dir).ok().flatten())
+                    .and_then(|meta| catalog_state_from_iceberg_metadata(&meta).current_snapshot_id)
+            })
+            .ok_or_raise(|| {
+                FlockError::new(format!(
+                    "Flock publish job {} for `{}` succeeded without committing a real Iceberg snapshot ID",
+                    pub_job.job_id, wave.table
+                ))
+            })?;
+
+        if let Some(dir) = resolved_dir {
+            commit_iceberg_lineage_summary(dir, snap_id, lineage)?;
+        }
+
+        Ok(snap_id)
+    }
+
     /// Bind exactly the materialized output to the audit job. Each failure
     /// produces one row, so the terminal row count is the violation count.
-    ///
-    /// Row-level predicates run in `WHERE NOT COALESCE((<pred>), FALSE)` (so
-    /// SQL 3-valued `UNKNOWN`/`NULL` is caught as a violation, while an empty
-    /// table yields 0 row violations). Aggregate predicates such as
-    /// `COUNT(*) > 0` or `SUM(amt) >= 0` run in
-    /// `HAVING NOT COALESCE((<pred>), FALSE)` so empty tables produce 1
-    /// violation when the table-level invariant fails.
     fn audit(
         &self,
         wave: &CascadeWave,
@@ -1292,11 +1359,7 @@ impl<E: FlockExecutor> CascadeOrchestrator<E> {
         mut finish: F,
     ) -> Result<Vec<ExecutedWave>>
     where
-        F: FnMut(
-            &str,
-            &LastRun,
-            Option<(&FlockJobRecord, &IcebergLineageSummary)>,
-        ) -> Result<Option<i64>>,
+        F: FnMut(WaveCommitContext<'_>) -> Result<Option<i64>>,
     {
         let mut committed_snaps: BTreeMap<String, i64> = BTreeMap::new();
         let mut executed = Vec::with_capacity(plan.waves.len());
@@ -1339,18 +1402,23 @@ impl<E: FlockExecutor> CascadeOrchestrator<E> {
             }
 
             let mut idempotency_key = format!(
-                "gf:{}:{}:{}",
+                "gf:{}:{}:{}:{}",
                 wave.table,
+                wave.query_hash,
                 format_root_cut(&watermarks),
                 format_root_cut(&wave.aligned_root_cut)
             );
             if let Some(prev) = wave.recompute_from {
                 idempotency_key.push_str(&format!(":recompute:{prev}"));
             }
-            if !wave.checks.is_empty() {
-                idempotency_key.push_str(":materialized");
+            if wave.failed_attempts > 0 {
+                idempotency_key.push_str(&format!(":attempt:{}", wave.failed_attempts));
             }
+
             let tenant_id = self.tenant_map.tenant_for(wave.priority).to_owned();
+            // Always use server-materialized results (`result_mode: None`) so Flock
+            // never times out waiting for an unattached `stream_arrow` consumer and
+            // both quality audits and Iceberg publication can bind `gf_candidate`.
             let req = FlockJobRequest {
                 sql: resolved_sql,
                 tenant_id: Some(tenant_id),
@@ -1360,7 +1428,7 @@ impl<E: FlockExecutor> CascadeOrchestrator<E> {
                 timeout_ms: Some(300_000),
                 memory_limit: None,
                 max_scan_bytes: None,
-                result_mode: wave.checks.is_empty().then(|| "stream_arrow".into()),
+                result_mode: None,
                 inputs: BTreeMap::new(),
             };
             let start = std::time::Instant::now();
@@ -1373,26 +1441,34 @@ impl<E: FlockExecutor> CascadeOrchestrator<E> {
                 quality_gate: Vec::new(),
                 error: None,
             };
-            let record = self.executor.submit_and_wait(&req).and_then(|job| {
-                ensure!(
-                    job.state == FlockJobState::Succeeded,
-                    FlockError::new(format!(
+            let mut terminal_job_failure = false;
+            let record = match self.executor.submit_and_wait(&req) {
+                Ok(job) if job.state == FlockJobState::Succeeded => Ok(job),
+                Ok(job) => {
+                    terminal_job_failure = true;
+                    Err(FlockError::new(format!(
                         "Flock job {} for `{}` ended in {:?}: {}",
                         job.job_id,
                         wave.table,
                         job.state,
                         job.error.as_deref().unwrap_or("unknown error")
                     ))
-                );
-                Ok(job)
-            });
+                    .into())
+                }
+                Err(err) => Err(err),
+            };
             let elapsed = || u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX);
             let record = match record {
                 Ok(job) => job,
                 Err(e) => {
                     run.wall_ms = elapsed();
                     run.error = Some(e.to_string());
-                    finish(&wave.table, &run, None)?;
+                    finish(WaveCommitContext {
+                        wave,
+                        run: &run,
+                        terminal_job_failure,
+                        candidate: None,
+                    })?;
                     return Err(e);
                 }
             };
@@ -1406,16 +1482,20 @@ impl<E: FlockExecutor> CascadeOrchestrator<E> {
                     wave.mode.mode,
                     &record.job_id,
                     &idempotency_key,
+                    &wave.query_hash,
                 )
             });
             if blocked {
                 run.error = Some("quality_blocked".into());
             }
-            let snapshot = finish(
-                &wave.table,
-                &run,
-                lineage.as_ref().map(|summary| (&record, summary)),
-            )?;
+            let snapshot = finish(WaveCommitContext {
+                wave,
+                run: &run,
+                terminal_job_failure: false,
+                candidate: lineage
+                    .as_ref()
+                    .map(|summary| (&record, summary, idempotency_key.as_str())),
+            })?;
             if let Some(id) = snapshot {
                 committed_snaps.insert(wave.table.clone(), id);
             }

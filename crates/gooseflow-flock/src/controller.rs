@@ -17,6 +17,7 @@
 
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;
+use std::collections::VecDeque;
 use std::time::Duration;
 
 use jiff::Timestamp;
@@ -33,7 +34,11 @@ use crate::cascade::UpstreamTransition;
 use crate::cascade::build_cascade_plan;
 use crate::client::FlockExecutor;
 use crate::error::Result;
+use crate::loader::WarehouseLayout;
+use crate::loader::advance_iceberg_watermark_metadata;
 use crate::sql_model::DynamicTableModel;
+
+const MAX_RETAINED_TICK_REPORTS: usize = 1024;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FlockControlOptions {
@@ -104,11 +109,20 @@ pub fn format_utc_ms(ms: i64) -> Option<String> {
 /// `CONSISTENT_ROOT_CUT` upstream dependencies) is due.
 pub struct FlockController<E: FlockExecutor> {
     pub orchestrator: CascadeOrchestrator<E>,
+    pub warehouse_layout: Option<WarehouseLayout>,
 }
 
 impl<E: FlockExecutor> FlockController<E> {
     pub fn new(orchestrator: CascadeOrchestrator<E>) -> Self {
-        Self { orchestrator }
+        Self {
+            orchestrator,
+            warehouse_layout: None,
+        }
+    }
+
+    pub fn with_warehouse_layout(mut self, layout: WarehouseLayout) -> Self {
+        self.warehouse_layout = Some(layout);
+        self
     }
 
     /// Computes which waves in a cascading DAG are due at `now_ms`.
@@ -270,11 +284,51 @@ impl<E: FlockExecutor> FlockController<E> {
         let (full_plan, tick_plan) =
             Self::plan_tick(base_tables, models, catalog, now_ms, options.force_refresh)?;
 
-        if options.dry_run || tick_plan.due_waves.is_empty() {
+        if options.dry_run {
             return Ok(FlockTickReport {
                 tick,
                 now_ms,
-                dry_run: options.dry_run,
+                dry_run: true,
+                plan: tick_plan,
+                executed: Vec::new(),
+            });
+        }
+
+        // Advance watermarks for pure compaction-only NoOp waves without running compute.
+        let mut advanced_any_compaction = false;
+        for wave in &full_plan.waves {
+            if wave.watermark_advance_only {
+                let state = catalog.entry(wave.table.clone()).or_default();
+                for src in &wave.pinned_sources {
+                    state
+                        .upstream_watermarks
+                        .insert(src.table.clone(), src.to_snapshot_id);
+                }
+                state.root_cut = wave.aligned_root_cut.clone();
+                if let Some(dir) = self
+                    .warehouse_layout
+                    .as_ref()
+                    .and_then(|l| l.table_dir(&wave.table))
+                {
+                    advance_iceberg_watermark_metadata(
+                        &dir,
+                        &state.upstream_watermarks,
+                        &state.root_cut,
+                        &wave.query_hash,
+                    )?;
+                }
+                advanced_any_compaction = true;
+            }
+        }
+        if advanced_any_compaction {
+            on_wave_committed(catalog)?;
+        }
+
+        if tick_plan.due_waves.is_empty() {
+            return Ok(FlockTickReport {
+                tick,
+                now_ms,
+                dry_run: false,
                 plan: tick_plan,
                 executed: Vec::new(),
             });
@@ -291,61 +345,80 @@ impl<E: FlockExecutor> FlockController<E> {
             waves: tick_plan.due_waves.clone(),
         };
 
-        let mut next_snap_id = catalog
-            .values()
-            .filter_map(|s| s.current_snapshot_id)
-            .max()
-            .unwrap_or(1_000)
-            .saturating_add(1);
+        let executed = self.orchestrator.execute_observed(&filtered_plan, |ctx| {
+            let table = &ctx.wave.table;
+            let Some((job, lineage, idem_key)) = ctx.candidate else {
+                // Save diagnostics without touching the published cut or a pending recompute.
+                let state = catalog.entry(table.to_owned()).or_default();
+                state.last_run = Some(ctx.run.clone());
+                if ctx.terminal_job_failure {
+                    state.failed_attempts = state.failed_attempts.saturating_add(1);
+                }
+                on_wave_committed(catalog)?;
+                return Ok(None);
+            };
 
-        let executed =
-            self.orchestrator
-                .execute_observed(&filtered_plan, |table, run, candidate| {
+            let local_dir = self
+                .warehouse_layout
+                .as_ref()
+                .and_then(|l| l.table_dir(table));
+            let snap_id = match self.orchestrator.publish_wave_to_iceberg(
+                ctx.wave,
+                job,
+                lineage,
+                idem_key,
+                local_dir.as_deref(),
+            ) {
+                Ok(id) => id,
+                Err(err) => {
+                    let mut failed_run = ctx.run.clone();
+                    failed_run.error = Some(err.to_string());
                     let state = catalog.entry(table.to_owned()).or_default();
-                    state.last_run = Some(run.clone());
-                    let Some((_, lineage)) = candidate else {
-                        // Save diagnostics without touching the published cut or a pending
-                        // recompute.
-                        on_wave_committed(catalog)?;
-                        return Ok(None);
-                    };
-                    let snap_id = next_snap_id;
-                    next_snap_id = next_snap_id.saturating_add(1);
-
-                    let transition = match lineage
-                        .properties
-                        .get("gooseflow.refresh_mode")
-                        .map(String::as_str)
-                    {
-                        Some(m) if m.eq_ignore_ascii_case("full") => {
-                            UpstreamTransition::FullReplacement
-                        }
-                        Some(m) if m.eq_ignore_ascii_case("noop") => {
-                            UpstreamTransition::CompactionOnly
-                        }
-                        _ => UpstreamTransition::IncrementalDelta,
-                    };
-                    let upstream_watermarks = lineage
-                        .properties
-                        .get("gooseflow.upstream_watermarks")
-                        .map(|s| crate::loader::parse_kv_watermarks(s))
-                        .unwrap_or_default();
-                    let root_cut = lineage
-                        .properties
-                        .get("gooseflow.root_cut")
-                        .map(|s| crate::loader::parse_kv_watermarks(s))
-                        .unwrap_or_default();
-
-                    state.current_snapshot_id = Some(snap_id);
-                    state.upstream_watermarks = upstream_watermarks;
-                    state.root_cut = root_cut;
-                    state.last_transition = transition;
-                    state.estimated_change_pct = 0;
-                    state.last_refresh_ms = Some(now_ms);
-                    state.force_full_recompute = false;
+                    state.last_run = Some(failed_run);
+                    state.failed_attempts = state.failed_attempts.saturating_add(1);
                     on_wave_committed(catalog)?;
-                    Ok(Some(snap_id))
-                })?;
+                    return Err(err);
+                }
+            };
+
+            let transition = match lineage
+                .properties
+                .get("gooseflow.refresh_mode")
+                .map(String::as_str)
+            {
+                Some(m) if m.eq_ignore_ascii_case("full") => UpstreamTransition::FullReplacement,
+                Some(m) if m.eq_ignore_ascii_case("noop") => UpstreamTransition::CompactionOnly,
+                _ => UpstreamTransition::IncrementalDelta,
+            };
+            let upstream_watermarks = lineage
+                .properties
+                .get("gooseflow.upstream_watermarks")
+                .map(|s| crate::loader::parse_kv_watermarks(s))
+                .unwrap_or_default();
+            let root_cut = lineage
+                .properties
+                .get("gooseflow.root_cut")
+                .map(|s| crate::loader::parse_kv_watermarks(s))
+                .unwrap_or_default();
+
+            let state = catalog.entry(table.to_owned()).or_default();
+            state.last_run = Some(ctx.run.clone());
+            state.current_snapshot_id = Some(snap_id);
+            state.upstream_watermarks = upstream_watermarks;
+            state.root_cut = root_cut;
+            state.last_transition = transition;
+            state.estimated_change_pct = 0;
+            state.last_refresh_ms = Some(
+                state
+                    .last_refresh_ms
+                    .map_or(now_ms, |prev| prev.max(now_ms)),
+            );
+            state.force_full_recompute = false;
+            state.query_hash = Some(ctx.wave.query_hash.clone());
+            state.failed_attempts = 0;
+            on_wave_committed(catalog)?;
+            Ok(Some(snap_id))
+        })?;
 
         Ok(FlockTickReport {
             tick,
@@ -401,7 +474,7 @@ impl<E: FlockExecutor> FlockController<E> {
         P: FnMut(u64, &mut BTreeMap<String, TableCatalogState>) -> Result<(i64, G)>,
         C: FnMut(&BTreeMap<String, TableCatalogState>) -> Result<()>,
     {
-        let mut reports = Vec::new();
+        let mut reports = VecDeque::new();
         let mut tick = 1u64;
         loop {
             let (now_ms, guard) = prepare_tick(tick, catalog)?;
@@ -419,7 +492,10 @@ impl<E: FlockExecutor> FlockController<E> {
                 .executed
                 .iter()
                 .all(|wave| wave.committed_snapshot_id.is_none());
-            reports.push(report);
+            if options.max_ticks.is_none() && reports.len() >= MAX_RETAINED_TICK_REPORTS {
+                reports.pop_front();
+            }
+            reports.push_back(report);
 
             if let Some(limit) = options.max_ticks
                 && tick >= limit
@@ -434,7 +510,7 @@ impl<E: FlockExecutor> FlockController<E> {
                 std::thread::sleep(Duration::from_millis(options.poll_interval_ms));
             }
         }
-        Ok(reports)
+        Ok(reports.into_iter().collect())
     }
 }
 
@@ -627,20 +703,15 @@ mod tests {
 
     #[test]
     fn mid_cascade_failure_persists_wave1_and_does_not_mark_wave2_refreshed() -> Result<()> {
-        use std::sync::atomic::AtomicUsize;
-        use std::sync::atomic::Ordering;
-
         use crate::client::FlockJobRecord;
         use crate::client::FlockJobRequest;
 
         struct FailSecondWaveExecutor {
             inner: InMemoryFlockExecutor,
-            calls: AtomicUsize,
         }
         impl FlockExecutor for FailSecondWaveExecutor {
             fn submit(&self, req: &FlockJobRequest) -> Result<FlockJobRecord> {
-                let n = self.calls.fetch_add(1, Ordering::SeqCst) + 1;
-                if n == 2 {
+                if req.sql.contains("daily_totals") {
                     crate::error::bail!(crate::error::FlockError::new(
                         "simulated downstream Flock job timeout"
                     ));
@@ -669,7 +740,6 @@ mod tests {
         let ctrl = FlockController::new(CascadeOrchestrator {
             executor: FailSecondWaveExecutor {
                 inner: InMemoryFlockExecutor::default(),
-                calls: AtomicUsize::new(0),
             },
             tenant_map: TenantPriorityMap::default(),
             workspace_dsl: None,

@@ -124,6 +124,14 @@ impl FlockExecutor for EmbeddedGooseDbExecutor {
             }
         };
         let total_rows: usize = batches.iter().map(RowVector::active_rows).sum();
+        let columns = schema
+            .fields()
+            .iter()
+            .map(|f| gooseflow_flock::FlockColumnSchema {
+                name: f.name.clone(),
+                data_type: None,
+            })
+            .collect();
         self.results
             .lock()
             .unwrap()
@@ -139,6 +147,8 @@ impl FlockExecutor for EmbeddedGooseDbExecutor {
             pruned_files: 0,
             needed_workers: 1,
             wall_ms: 1.0,
+            columns,
+            sink_summary: None,
             result_uri: None,
             error: None,
             error_code: None,
@@ -157,6 +167,8 @@ impl FlockExecutor for EmbeddedGooseDbExecutor {
             pruned_files: 0,
             needed_workers: 1,
             wall_ms: 0.0,
+            columns: Vec::new(),
+            sink_summary: None,
             result_uri: None,
             error: None,
             error_code: None,
@@ -175,6 +187,8 @@ impl FlockExecutor for EmbeddedGooseDbExecutor {
             pruned_files: 0,
             needed_workers: 1,
             wall_ms: 0.0,
+            columns: Vec::new(),
+            sink_summary: None,
             result_uri: None,
             error: None,
             error_code: None,

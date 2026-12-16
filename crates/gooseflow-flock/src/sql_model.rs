@@ -28,6 +28,12 @@ use crate::error::Result;
 use crate::error::ResultExt;
 use crate::error::bail;
 use crate::error::ensure;
+use crate::sql_ast::classify_query_ast;
+use crate::sql_ast::extract_sources_from_query;
+use crate::sql_ast::fnv1a_hex64;
+use crate::sql_ast::normalize_sql_tokens;
+use crate::sql_ast::parse_select_query;
+use crate::sql_ast::validate_predicate_expr;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub enum PriorityTier {
@@ -64,7 +70,7 @@ pub enum QueryKind {
     SelectFilter,
     /// Inner equi-join over two source tables (`Δ(A ⋈ B) = (ΔA ⋈ B_old) ∪ (A_new ⋈ ΔB)`).
     EquiJoin,
-    /// Retractable linear group-by aggregate (`SUM`, `COUNT`) over one or more sources.
+    /// Retractable linear group-by aggregate (`SUM`, `COUNT`) over a single source.
     LinearAggregate,
     /// `UNION ALL` of independent branches.
     UnionAll,
@@ -106,7 +112,7 @@ pub struct DynamicTableModel {
     pub refresh_mode: RefreshMode,
     pub priority: PriorityTier,
     pub consistent_root_cut: bool,
-    /// Threshold (0.0..=1.0) above which upstream FULL replacement degrades this
+    /// Threshold (0..=100) above which upstream FULL replacement degrades this
     /// downstream table to FULL rather than two-snapshot diff IVM.
     pub full_fallback_ratio_pct: u8,
     #[serde(default)]
@@ -128,18 +134,48 @@ impl DynamicTableModel {
         }
         out
     }
+
+    /// Deterministic 16-hex-char fingerprint of the normalized query SQL and
+    /// quality checks so any edit to model logic or assertions triggers a
+    /// clean `FULL` recomputation and receives a distinct idempotency key.
+    pub fn query_hash(&self) -> String {
+        let norm_sql =
+            normalize_sql_tokens(&self.query_sql).unwrap_or_else(|_| self.query_sql.clone());
+        let mut owned: Vec<String> = Vec::with_capacity(1 + self.checks.len() * 3);
+        owned.push(norm_sql);
+        for check in &self.checks {
+            owned.push(check.name.to_ascii_lowercase());
+            owned.push(
+                normalize_sql_tokens(&check.predicate_sql)
+                    .unwrap_or_else(|_| check.predicate_sql.clone()),
+            );
+            owned.push(match check.on_failure {
+                FailurePolicy::Block => "BLOCK".to_owned(),
+                FailurePolicy::Warn => "WARN".to_owned(),
+            });
+        }
+        let refs: Vec<&str> = owned.iter().map(String::as_str).collect();
+        fnv1a_hex64(&refs)
+    }
 }
 
 /// Parse one or more semicolon-separated `CREATE DYNAMIC TABLE` statements.
 pub fn parse_models_sql(input: &str) -> Result<Vec<DynamicTableModel>> {
     let cleaned = strip_sql_comments(input);
     let mut models = Vec::new();
+    let mut seen_lower = BTreeSet::new();
     for stmt in split_statements(&cleaned) {
         let trimmed = stmt.trim();
         if trimmed.is_empty() {
             continue;
         }
-        models.push(parse_dynamic_table(trimmed)?);
+        let model = parse_dynamic_table(trimmed)?;
+        let key = model.name.to_ascii_lowercase();
+        ensure!(
+            seen_lower.insert(key),
+            FlockError::new(format!("duplicate dynamic table `{}`", model.name))
+        );
+        models.push(model);
     }
     ensure!(
         !models.is_empty(),
@@ -172,6 +208,10 @@ pub fn parse_dynamic_table(statement: &str) -> Result<DynamicTableModel> {
         .get(pos)
         .cloned()
         .ok_or_raise(|| FlockError::new("missing dynamic table name"))?;
+    ensure!(
+        !name.is_empty() && name.bytes().all(is_ident_char),
+        FlockError::new(format!("invalid dynamic table name `{name}`"))
+    );
     pos += 1;
 
     let mut target_lag: Option<TargetLagSpec> = None;
@@ -206,10 +246,12 @@ pub fn parse_dynamic_table(statement: &str) -> Result<DynamicTableModel> {
                         && !checks.iter().any(|c| c.name.eq_ignore_ascii_case(&label)),
                     FlockError::new(format!("invalid or duplicate check name '{label}'"))
                 );
-                ensure!(
-                    !predicate.trim().is_empty(),
-                    FlockError::new("empty quality predicate")
-                );
+                let pred = predicate.trim();
+                validate_predicate_expr(pred).or_raise(|| {
+                    FlockError::new(format!(
+                        "invalid predicate in quality check `{label}` on dynamic table `{name}`"
+                    ))
+                })?;
                 let mut on_failure = FailurePolicy::Block;
                 if peek_kw(&tokens, pos, "ON") {
                     pos += 1;
@@ -223,7 +265,7 @@ pub fn parse_dynamic_table(statement: &str) -> Result<DynamicTableModel> {
                 }
                 checks.push(QualityCheck {
                     name: label,
-                    predicate_sql: predicate.trim().into(),
+                    predicate_sql: pred.to_owned(),
                     on_failure,
                 });
             }
@@ -244,6 +286,22 @@ pub fn parse_dynamic_table(statement: &str) -> Result<DynamicTableModel> {
                     .ok_or_raise(|| FlockError::new("missing REFRESH_MODE value"))?;
                 pos += 1;
                 refresh_mode = parse_refresh_mode(raw)?;
+            }
+            "INITIALIZE" => {
+                pos += 1;
+                expect_token(&tokens, &mut pos, "=")?;
+                let raw = tokens
+                    .get(pos)
+                    .ok_or_raise(|| FlockError::new("missing INITIALIZE value"))?;
+                pos += 1;
+                let init_val = unquote(raw).trim().to_ascii_uppercase();
+                ensure!(
+                    matches!(init_val.as_str(), "ON_CREATE" | "ON_SCHEDULE"),
+                    FlockError::new(format!(
+                        "invalid INITIALIZE `{init_val}`, expected ON_CREATE or ON_SCHEDULE"
+                    ))
+                );
+                with_options.insert("initialize".to_owned(), init_val);
             }
             "WITH" => {
                 pos += 1;
@@ -289,15 +347,19 @@ pub fn parse_dynamic_table(statement: &str) -> Result<DynamicTableModel> {
         }
     }
 
+    // Parse & strictly validate the SELECT query body with the SQL AST parser.
+    let parsed_query = parse_select_query(&query_sql)
+        .or_raise(|| FlockError::new(format!("invalid SELECT query in dynamic table `{name}`")))?;
+
     let target_lag = target_lag.unwrap_or(TargetLagSpec::Downstream);
-    let sources = extract_query_sources(&query_sql);
+    let sources = extract_sources_from_query(&parsed_query);
     ensure!(
         !sources.is_empty(),
         FlockError::new(format!(
             "dynamic table `{name}` query references no FROM/JOIN source tables"
         ))
     );
-    let capability = classify_query(&query_sql, sources.len());
+    let capability = classify_query_ast(&parsed_query);
 
     Ok(DynamicTableModel {
         name,
@@ -378,13 +440,19 @@ fn strip_sql_comments(input: &str) -> String {
     let mut out = String::with_capacity(input.len());
     let mut chars = input.chars().peekable();
     let mut in_single = false;
+    let mut in_double = false;
     while let Some(c) = chars.next() {
-        if c == '\'' {
+        if c == '\'' && !in_double {
             in_single = !in_single;
             out.push(c);
             continue;
         }
-        if !in_single && c == '-' && chars.peek() == Some(&'-') {
+        if c == '"' && !in_single {
+            in_double = !in_double;
+            out.push(c);
+            continue;
+        }
+        if !in_single && !in_double && c == '-' && chars.peek() == Some(&'-') {
             for nc in chars.by_ref() {
                 if nc == '\n' {
                     out.push('\n');
@@ -512,12 +580,18 @@ fn tokenize_header(header: &str) -> Result<Vec<String>> {
             let quote = c;
             let mut buf = String::new();
             buf.push(chars.next().unwrap());
+            let mut closed = false;
             for nc in chars.by_ref() {
                 buf.push(nc);
                 if nc == quote {
+                    closed = true;
                     break;
                 }
             }
+            ensure!(
+                closed,
+                FlockError::new("unterminated quoted string in header")
+            );
             tokens.push(buf);
             continue;
         }
@@ -562,206 +636,71 @@ fn expect_token(tokens: &[String], pos: &mut usize, expected: &str) -> Result<()
     Ok(())
 }
 
-fn extract_query_sources(query_sql: &str) -> Vec<SourceReference> {
-    let words = tokenize_sql_words(query_sql);
-    let mut out = Vec::new();
-    let mut i = 0usize;
-    while i < words.len() {
-        let w = words[i].to_ascii_uppercase();
-        if (w == "FROM" || w == "JOIN") && i + 1 < words.len() {
-            let candidate = &words[i + 1];
-            if candidate != "(" && !is_sql_clause_kw(candidate) {
-                let mut alias = None;
-                if i + 2 < words.len() {
-                    let next = &words[i + 2];
-                    if next.eq_ignore_ascii_case("AS") && i + 3 < words.len() {
-                        alias = Some(words[i + 3].clone());
-                    } else if !is_sql_clause_kw(next) && !matches!(next.as_str(), "," | ")" | ";") {
-                        alias = Some(next.clone());
-                    }
-                }
-                out.push(SourceReference {
-                    table: candidate.clone(),
-                    alias,
-                });
-            }
-        }
-        i += 1;
-    }
-    out
-}
+#[cfg(test)]
+mod tests {
+    use super::*;
 
-fn tokenize_sql_words(sql: &str) -> Vec<String> {
-    let mut out = Vec::new();
-    let mut chars = sql.chars().peekable();
-    while let Some(&c) = chars.peek() {
-        if c.is_whitespace() {
-            chars.next();
-            continue;
-        }
-        if c == '\'' {
-            chars.next();
-            for nc in chars.by_ref() {
-                if nc == '\'' {
-                    break;
-                }
-            }
-            continue;
-        }
-        if matches!(c, '(' | ')' | ',' | ';') {
-            out.push(c.to_string());
-            chars.next();
-            continue;
-        }
-        let mut buf = String::new();
-        while let Some(&nc) = chars.peek() {
-            if nc.is_whitespace() || matches!(nc, '(' | ')' | ',' | ';' | '\'') {
-                break;
-            }
-            buf.push(nc);
-            chars.next();
-        }
-        if !buf.is_empty() {
-            out.push(buf);
-        }
-    }
-    out
-}
-
-fn is_sql_clause_kw(w: &str) -> bool {
-    matches!(
-        w.to_ascii_uppercase().as_str(),
-        "WHERE"
-            | "JOIN"
-            | "INNER"
-            | "LEFT"
-            | "RIGHT"
-            | "FULL"
-            | "CROSS"
-            | "ON"
-            | "GROUP"
-            | "ORDER"
-            | "HAVING"
-            | "LIMIT"
-            | "UNION"
-            | "SET"
-            | "SELECT"
-            | "VERSION"
-    )
-}
-
-fn classify_query(query_sql: &str, source_count: usize) -> IvmCapability {
-    let upper = query_sql.to_ascii_uppercase();
-    if upper.contains(" OVER ") || upper.contains(" OVER(") {
-        return IvmCapability {
-            kind: QueryKind::FullOnly,
-            incremental_supported: false,
-            fallback_reason: Some(
-                "window functions require FULL refresh until partition-level window IVM is added"
-                    .into(),
-            ),
-        };
-    }
-    if upper.contains(" LIMIT ") {
-        return IvmCapability {
-            kind: QueryKind::FullOnly,
-            incremental_supported: false,
-            fallback_reason: Some(
-                "global LIMIT/Top-K is non-retractable and degrades to FULL refresh".into(),
-            ),
-        };
-    }
-    if upper.contains("LEFT JOIN") || upper.contains("RIGHT JOIN") || upper.contains("FULL JOIN") {
-        return IvmCapability {
-            kind: QueryKind::FullOnly,
-            incremental_supported: false,
-            fallback_reason: Some(
-                "outer joins degrade to FULL refresh in Phase 4 v1 (inner equi-join is incremental)"
-                    .into(),
-            ),
-        };
-    }
-    if upper.contains("DISTINCT") {
-        return IvmCapability {
-            kind: QueryKind::FullOnly,
-            incremental_supported: false,
-            fallback_reason: Some(
-                "SELECT DISTINCT requires multiplicity tracking; degrades to FULL refresh".into(),
-            ),
-        };
-    }
-    if upper.contains("MIN(") || upper.contains("MAX(") || upper.contains("AVG(") {
-        return IvmCapability {
-            kind: QueryKind::FullOnly,
-            incremental_supported: false,
-            fallback_reason: Some(
-                "MIN/MAX/AVG aggregates are non-retractable under deletes; use SUM/COUNT for IVM"
-                    .into(),
-            ),
-        };
-    }
-    if upper.contains("UNION ALL") {
-        return IvmCapability {
-            kind: QueryKind::UnionAll,
-            incremental_supported: true,
-            fallback_reason: None,
-        };
-    }
-    if upper.contains("GROUP BY") {
-        return IvmCapability {
-            kind: QueryKind::LinearAggregate,
-            incremental_supported: true,
-            fallback_reason: None,
-        };
-    }
-    if upper.contains(" JOIN ") {
-        if source_count == 2 {
-            return IvmCapability {
-                kind: QueryKind::EquiJoin,
-                incremental_supported: true,
-                fallback_reason: None,
-            };
-        }
-        return IvmCapability {
-            kind: QueryKind::FullOnly,
-            incremental_supported: false,
-            fallback_reason: Some(
-                "multi-way joins (>2 inputs) degrade to FULL refresh; split into cascading 2-way DTs for IVM".into(),
-            ),
-        };
-    }
-    IvmCapability {
-        kind: QueryKind::SelectFilter,
-        incremental_supported: true,
-        fallback_reason: None,
-    }
-}
-#[test]
-fn checks_preserve_expressions_and_reject_ambiguous_rules() -> Result<()> {
-    let model = parse_dynamic_table(
-        "CREATE DYNAMIC TABLE t CHECK (positive: coalesce(cast(a AS int),0)>=1) ON FAILURE WARN ASSERT (b <> ');:') AS SELECT a,b FROM src",
-    )?;
-    assert_eq!(
-        model.checks[0].predicate_sql,
-        "coalesce(cast(a AS int),0)>=1"
-    );
-    assert_eq!(model.checks[0].on_failure, FailurePolicy::Warn);
-    assert_eq!(model.checks[1].name, "assert_2");
-    assert_eq!(model.checks[1].on_failure, FailurePolicy::Block);
-    for bad in [
-        "ASSERT ()",
-        "CHECK (x)",
-        "CHECK (: x)",
-        "CHECK (x: a) CHECK (X: b)",
-        "ASSERT (1;2)",
-        "ASSERT (a) ON FAILURE IGNORE",
-    ] {
-        assert!(
-            parse_dynamic_table(&format!(
-                "CREATE DYNAMIC TABLE t {bad} AS SELECT a FROM src"
-            ))
-            .is_err()
+    #[test]
+    fn checks_preserve_expressions_and_reject_ambiguous_rules() -> Result<()> {
+        let model = parse_dynamic_table(
+            "CREATE DYNAMIC TABLE t CHECK (positive: coalesce(cast(a AS int),0)>=1) ON FAILURE WARN ASSERT (b <> ');:') AS SELECT a,b FROM src",
+        )?;
+        assert_eq!(
+            model.checks[0].predicate_sql,
+            "coalesce(cast(a AS int),0)>=1"
         );
+        assert_eq!(model.checks[0].on_failure, FailurePolicy::Warn);
+        assert_eq!(model.checks[1].name, "assert_2");
+        assert_eq!(model.checks[1].on_failure, FailurePolicy::Block);
+        for bad in [
+            "ASSERT ()",
+            "CHECK (x)",
+            "CHECK (: x)",
+            "CHECK (x: a) CHECK (X: b)",
+            "ASSERT (1;2)",
+            "ASSERT (a) ON FAILURE IGNORE",
+        ] {
+            assert!(
+                parse_dynamic_table(&format!(
+                    "CREATE DYNAMIC TABLE t {bad} AS SELECT a FROM src"
+                ))
+                .is_err()
+            );
+        }
+        Ok(())
     }
-    Ok(())
+
+    #[test]
+    fn query_hash_changes_on_sql_or_check_edits_and_ignores_whitespace() -> Result<()> {
+        let m1 = parse_dynamic_table(
+            "CREATE DYNAMIC TABLE t TARGET_LAG = '30 seconds' AS SELECT id, amt FROM orders;",
+        )?;
+        let m2 = parse_dynamic_table(
+            "CREATE DYNAMIC TABLE t TARGET_LAG = '30 seconds' AS SELECT  id,\n  amt -- comment\nFROM orders;",
+        )?;
+        let m3 = parse_dynamic_table(
+            "CREATE DYNAMIC TABLE t TARGET_LAG = '30 seconds' AS SELECT id, amt FROM orders WHERE id = 1;",
+        )?;
+        let m4 = parse_dynamic_table(
+            "CREATE DYNAMIC TABLE t TARGET_LAG = '30 seconds' CHECK (pos: amt > 0) AS SELECT id, amt FROM orders;",
+        )?;
+        assert_eq!(m1.query_hash(), m2.query_hash());
+        assert_ne!(m1.query_hash(), m3.query_hash());
+        assert_ne!(m1.query_hash(), m4.query_hash());
+        Ok(())
+    }
+
+    #[test]
+    fn accepts_optional_initialize_clause_and_rejects_case_insensitive_duplicates() {
+        let rfc = parse_models_sql(
+            "CREATE DYNAMIC TABLE clean_orders TARGET_LAG = '30 seconds' INITIALIZE = ON_CREATE AS SELECT id FROM orders;",
+        );
+        assert!(rfc.is_ok());
+
+        let dup = parse_models_sql(
+            "CREATE DYNAMIC TABLE dt TARGET_LAG = '30 seconds' AS SELECT id FROM orders;
+             CREATE DYNAMIC TABLE DT TARGET_LAG = '30 seconds' AS SELECT id FROM orders;",
+        );
+        assert!(dup.is_err());
+    }
 }

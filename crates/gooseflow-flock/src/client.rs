@@ -150,6 +150,29 @@ impl FlockJobState {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FlockColumnSchema {
+    pub name: String,
+    #[serde(default)]
+    pub data_type: Option<serde_json::Value>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FlockSinkSummary {
+    #[serde(default)]
+    pub target_path: Option<String>,
+    #[serde(default)]
+    pub snapshot_id: Option<i64>,
+    #[serde(default)]
+    pub rows_written: u64,
+    #[serde(default)]
+    pub files_written: u64,
+    #[serde(default)]
+    pub bytes_written: u64,
+    #[serde(default)]
+    pub format_version: Option<u8>,
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct FlockJobRecord {
     #[serde(deserialize_with = "job_id_from_wire")]
@@ -171,6 +194,10 @@ pub struct FlockJobRecord {
     pub pruned_files: u64,
     #[serde(default)]
     pub needed_workers: usize,
+    #[serde(default, rename = "schema")]
+    pub columns: Vec<FlockColumnSchema>,
+    #[serde(default)]
+    pub sink_summary: Option<FlockSinkSummary>,
     #[serde(default)]
     pub result_uri: Option<String>,
     #[serde(default)]
@@ -186,16 +213,24 @@ pub trait FlockExecutor {
 
     fn submit_and_wait(&self, req: &FlockJobRequest) -> Result<FlockJobRecord> {
         let mut record = self.submit(req)?;
+        let expected_job_id = record.job_id.clone();
         let wait_ms = req.wait_ms.unwrap_or(2_000).min(5_000);
         for _ in 0..150 {
             if record.state.is_terminal() {
                 return Ok(record);
             }
-            record = self.poll(&record.job_id, wait_ms, req.tenant_id.as_deref())?;
+            record = self.poll(&expected_job_id, wait_ms, req.tenant_id.as_deref())?;
+            ensure!(
+                record.job_id == expected_job_id,
+                FlockError::new(format!(
+                    "Flock poll job_id mismatch: expected `{expected_job_id}`, got `{}`",
+                    record.job_id
+                ))
+            );
         }
         bail!(FlockError::new(format!(
-            "Flock job {} did not reach terminal state (last={:?})",
-            record.job_id, record.state
+            "Flock job {expected_job_id} did not reach terminal state (last={:?})",
+            record.state
         )))
     }
 }
@@ -228,7 +263,7 @@ impl HttpFlockClient {
         let body = serde_json::to_vec(workspace_dsl)
             .or_raise(|| FlockError::new("serializing Goosefile workspace DSL"))?;
         let (status, resp) =
-            self.request("POST", "/api/v1/jobs/validate-workspace", None, Some(&body))?;
+            self.request("POST", "/api/v1/workspaces/validate", None, Some(&body))?;
         ensure!(
             status == 200,
             FlockError::new(format!(
@@ -311,7 +346,19 @@ impl HttpFlockClient {
                 for line in hdr.lines().skip(1) {
                     if let Some((k, v)) = line.split_once(':') {
                         if k.trim().eq_ignore_ascii_case("content-length") {
-                            content_length = v.trim().parse::<usize>().ok();
+                            let cl = v.trim().parse::<usize>().or_raise(|| {
+                                FlockError::new(format!(
+                                    "invalid Content-Length header `{}` from Flock",
+                                    v.trim()
+                                ))
+                            })?;
+                            ensure!(
+                                cl <= MAX_RESPONSE_BYTES,
+                                FlockError::new(format!(
+                                    "Flock declared Content-Length {cl} exceeding {MAX_RESPONSE_BYTES} byte cap"
+                                ))
+                            );
+                            content_length = Some(cl);
                         } else if k.trim().eq_ignore_ascii_case("transfer-encoding")
                             && v.to_ascii_lowercase().contains("chunked")
                         {
@@ -350,11 +397,17 @@ impl HttpFlockClient {
         let resp_body = if is_chunked {
             decode_chunked_body(&raw[body_start..])?
                 .ok_or_raise(|| FlockError::new("truncated chunked HTTP response from Flock"))?
+        } else if let Some(cl) = content_length {
+            let available = raw.len().saturating_sub(body_start);
+            ensure!(
+                available >= cl,
+                FlockError::new(format!(
+                    "truncated HTTP response from Flock: expected {cl} bytes, received {available}"
+                ))
+            );
+            raw[body_start..body_start + cl].to_vec()
         } else {
-            let body_end = content_length
-                .map(|cl| (body_start + cl).min(raw.len()))
-                .unwrap_or(raw.len());
-            raw[body_start..body_end].to_vec()
+            raw[body_start..].to_vec()
         };
         Ok((status, resp_body))
     }
@@ -446,7 +499,15 @@ impl FlockExecutor for HttpFlockClient {
                 String::from_utf8_lossy(&resp)
             ))
         );
-        decode_job(&resp)
+        let record = decode_job(&resp)?;
+        ensure!(
+            record.job_id == job_id,
+            FlockError::new(format!(
+                "Flock poll job_id mismatch: expected `{job_id}`, got `{}`",
+                record.job_id
+            ))
+        );
+        Ok(record)
     }
 
     fn cancel(&self, job_id: &str, tenant_id: Option<&str>) -> Result<FlockJobRecord> {
@@ -467,6 +528,7 @@ impl FlockExecutor for HttpFlockClient {
 #[derive(Default)]
 pub struct InMemoryFlockExecutor {
     next_id: Mutex<u64>,
+    next_snapshot_id: Mutex<i64>,
     pub submitted: Mutex<Vec<FlockJobRequest>>,
     by_idempotency: Mutex<BTreeMap<String, FlockJobRecord>>,
 }
@@ -481,7 +543,35 @@ impl FlockExecutor for InMemoryFlockExecutor {
         let mut id_guard = self.next_id.lock().unwrap();
         *id_guard += 1;
         let job_id = *id_guard;
+        drop(id_guard);
         self.submitted.lock().unwrap().push(req.clone());
+        let is_publish = req
+            .sql
+            .trim_start()
+            .to_ascii_uppercase()
+            .starts_with("CREATE OR REPLACE TABLE ")
+            || req
+                .sql
+                .trim_start()
+                .to_ascii_uppercase()
+                .starts_with("INSERT OVERWRITE ");
+        let sink_summary = if is_publish {
+            let mut snap_guard = self.next_snapshot_id.lock().unwrap();
+            if *snap_guard < 1_000 {
+                *snap_guard = 1_000;
+            }
+            *snap_guard += 1;
+            Some(FlockSinkSummary {
+                target_path: None,
+                snapshot_id: Some(*snap_guard),
+                rows_written: 10,
+                files_written: 1,
+                bytes_written: 1024,
+                format_version: Some(3),
+            })
+        } else {
+            None
+        };
         let rec = FlockJobRecord {
             job_id: job_id.to_string(),
             state: FlockJobState::Succeeded,
@@ -493,6 +583,17 @@ impl FlockExecutor for InMemoryFlockExecutor {
             bytes_scanned: 1024,
             pruned_files: 1,
             needed_workers: 0,
+            columns: vec![
+                FlockColumnSchema {
+                    name: "id".into(),
+                    data_type: None,
+                },
+                FlockColumnSchema {
+                    name: "amt".into(),
+                    data_type: None,
+                },
+            ],
+            sink_summary,
             result_uri: Some(format!("memory://jobs/{job_id}")),
             error: None,
             error_code: None,
@@ -518,6 +619,8 @@ impl FlockExecutor for InMemoryFlockExecutor {
             bytes_scanned: 1024,
             pruned_files: 1,
             needed_workers: 0,
+            columns: Vec::new(),
+            sink_summary: None,
             result_uri: None,
             error: None,
             error_code: None,
@@ -536,6 +639,8 @@ impl FlockExecutor for InMemoryFlockExecutor {
             bytes_scanned: 0,
             pruned_files: 0,
             needed_workers: 0,
+            columns: Vec::new(),
+            sink_summary: None,
             result_uri: None,
             error: None,
             error_code: None,

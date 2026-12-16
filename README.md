@@ -24,8 +24,8 @@ PostgreSQL / ETL  ──▶  Postberg (CDC)  ──▶  Apache Iceberg v2/v3
 2. **Atomic Snapshot Watermarks**: Each target Iceberg snapshot atomically records each consumed upstream watermark (snapshot ID or `empty`) and refresh mode (`INCREMENTAL`, `FULL`, `NOOP`) in the Iceberg snapshot summary via catalog CAS.
 3. **Iceberg compaction preserves logical rows**. A downstream table can skip recomputation for a compaction-only refresh when its query is compaction-invariant and its metadata remains valid. Queries that expose physical row locations require a full refresh.
 4. **Hybrid `REFRESH_MODE = AUTO` (Never "DBSP Everywhere")**:
-   - **Incremental DBSP Z-set path** for `Filter`, `Project`, `UNION ALL`, `COUNT`/`SUM`/`AVG` linear aggregations, and star-schema equi-joins when churn and touched-file ratio stay below the empirical crossover.
-   - **Automatic Full Refresh fallback** for unsupported operators (`WINDOW`, non-retractable `MIN`/`MAX`, `TOP-K`), small tables, upstream full overwrites/truncates, or high-churn Merge-on-Read (MoR) workloads where old-row re-reads exceed full-scan cost.
+   - **Incremental DBSP Z-set path** for `Filter`, `Project`, `UNION ALL`, `COUNT`/`SUM` linear group-by aggregations, and inner equi-joins when churn and touched-file ratio stay below the empirical crossover.
+   - **Automatic Full Refresh fallback** for unsupported operators (`WINDOW`, `AVG`/`MIN`/`MAX`, `DISTINCT`, outer joins, `LIMIT`/`TOP-K`), small tables, upstream full overwrites/truncates, or high-churn Merge-on-Read (MoR) workloads where old-row re-reads exceed full-scan cost.
 5. **DT-on-DT Cascading DAGs**: Dynamic Tables can consume other Dynamic Tables in topological order through standard Iceberg snapshot lineage.
 
 ## Flock Client CLI

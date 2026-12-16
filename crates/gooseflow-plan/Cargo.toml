@@ -15,7 +15,6 @@
 [package]
 description = "GooseFlow Dynamic Table refresh cost model and offline discrete-event scheduler simulator"
 edition.workspace = true
-homepage.workspace = true
 license.workspace = true
 name = "gooseflow-plan"
 readme.workspace = true

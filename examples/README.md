@@ -61,3 +61,7 @@ gooseflow flock pause examples/models.sql clean_orders --reason maintenance --ca
 gooseflow flock recompute examples/models.sql clean_orders --cascade --catalog-state /tmp/gooseflow-state.json
 gooseflow flock resume examples/models.sql clean_orders --catalog-state /tmp/gooseflow-state.json
 ```
+
+## 3. Serverless `iceberg-s3` End-to-End Pipeline (No Catalog Server)
+
+See [examples/iceberg-s3/README.md](iceberg-s3/README.md) for the complete zero-catalog-server setup connecting PostgreSQL 16, Postberg (`iceberg-s3`), GooseFlow (`FLOW TABLE` + `CHECK`/`ASSERT`), and GooseDB over S3 or MinIO.

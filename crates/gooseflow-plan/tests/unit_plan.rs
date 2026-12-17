@@ -16,15 +16,14 @@ use std::collections::BTreeMap;
 use std::fmt::Debug;
 use std::time::Duration;
 
+use gooseflow_plan::LogicalPlan::*;
+use gooseflow_plan::RefreshDecision::*;
+use gooseflow_plan::RefreshReason as Reason;
+use gooseflow_plan::SourceOperation::*;
+use gooseflow_plan::SourceWatermark::*;
+use gooseflow_plan::*;
 use serde::Serialize;
 use serde::de::DeserializeOwned;
-
-use crate::LogicalPlan::*;
-use crate::RefreshDecision::*;
-use crate::RefreshReason as Reason;
-use crate::SourceOperation::*;
-use crate::SourceWatermark::*;
-use crate::*;
 
 fn table(name: &str, sources: &[&str]) -> DynamicTableSpec {
     DynamicTableSpec {

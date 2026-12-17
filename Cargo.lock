@@ -417,16 +417,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "bsize"
-version = "0.3.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c872febc3a9f154d82c27a6510b1529553e8524e17b40943d73f0621c4b61a97"
-dependencies = [
- "macroweave",
- "serde_core",
-]
-
-[[package]]
 name = "bumpalo"
 version = "3.20.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1069,9 +1059,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "goose-common"
+version = "0.1.0"
+source = "git+https://github.com/GeeseLabs/GooseDB?rev=75ac97aae2724b57f89f95d2aa33705be454cbe0#75ac97aae2724b57f89f95d2aa33705be454cbe0"
+dependencies = [
+ "hashcrew",
+ "rkyv",
+]
+
+[[package]]
 name = "goose-dataframe"
 version = "0.1.0"
-source = "git+https://github.com/GeeseLabs/GooseDB?rev=370462d936054538aa5f5e4b327d6c570881cf9e#370462d936054538aa5f5e4b327d6c570881cf9e"
+source = "git+https://github.com/GeeseLabs/GooseDB?rev=75ac97aae2724b57f89f95d2aa33705be454cbe0#75ac97aae2724b57f89f95d2aa33705be454cbe0"
 dependencies = [
  "exn",
  "goose-exec",
@@ -1079,6 +1078,7 @@ dependencies = [
  "goose-io",
  "goose-ir",
  "goose-optimizer",
+ "goose-sample",
  "goose-sql",
  "goose-vector",
  "parking_lot",
@@ -1088,7 +1088,7 @@ dependencies = [
 [[package]]
 name = "goose-exec"
 version = "0.1.0"
-source = "git+https://github.com/GeeseLabs/GooseDB?rev=370462d936054538aa5f5e4b327d6c570881cf9e#370462d936054538aa5f5e4b327d6c570881cf9e"
+source = "git+https://github.com/GeeseLabs/GooseDB?rev=75ac97aae2724b57f89f95d2aa33705be454cbe0#75ac97aae2724b57f89f95d2aa33705be454cbe0"
 dependencies = [
  "crossbeam-deque",
  "datasketches",
@@ -1098,13 +1098,14 @@ dependencies = [
  "goose-ir",
  "goose-vector",
  "parking_lot",
+ "rkyv",
  "stacksafe",
 ]
 
 [[package]]
 name = "goose-format"
 version = "0.1.0"
-source = "git+https://github.com/GeeseLabs/GooseDB?rev=370462d936054538aa5f5e4b327d6c570881cf9e#370462d936054538aa5f5e4b327d6c570881cf9e"
+source = "git+https://github.com/GeeseLabs/GooseDB?rev=75ac97aae2724b57f89f95d2aa33705be454cbe0#75ac97aae2724b57f89f95d2aa33705be454cbe0"
 dependencies = [
  "bytes",
  "crc32fast",
@@ -1120,19 +1121,34 @@ dependencies = [
 [[package]]
 name = "goose-function"
 version = "0.1.0"
-source = "git+https://github.com/GeeseLabs/GooseDB?rev=370462d936054538aa5f5e4b327d6c570881cf9e#370462d936054538aa5f5e4b327d6c570881cf9e"
+source = "git+https://github.com/GeeseLabs/GooseDB?rev=75ac97aae2724b57f89f95d2aa33705be454cbe0#75ac97aae2724b57f89f95d2aa33705be454cbe0"
 dependencies = [
  "exn",
  "goose-ir",
  "goose-vector",
+ "macroweave",
  "regex",
  "stacksafe",
 ]
 
 [[package]]
+name = "goose-iceberg-catalog"
+version = "0.1.0"
+source = "git+https://github.com/GeeseLabs/goose-iceberg.git?rev=468e2ed29de58a074ef9179ff24f13b5eaab0628#468e2ed29de58a074ef9179ff24f13b5eaab0628"
+dependencies = [
+ "anyhow",
+ "goose-iceberg-spec",
+ "percent-encoding",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "uuid",
+]
+
+[[package]]
 name = "goose-iceberg-spec"
 version = "0.1.0"
-source = "git+https://github.com/GeeseLabs/goose-iceberg.git?rev=f3c27ec843cc9392a6073b2b6c4357261630a05a#f3c27ec843cc9392a6073b2b6c4357261630a05a"
+source = "git+https://github.com/GeeseLabs/goose-iceberg.git?rev=468e2ed29de58a074ef9179ff24f13b5eaab0628#468e2ed29de58a074ef9179ff24f13b5eaab0628"
 dependencies = [
  "anyhow",
  "apache-avro",
@@ -1146,10 +1162,23 @@ dependencies = [
 ]
 
 [[package]]
+name = "goose-iceberg-storage"
+version = "0.1.0"
+source = "git+https://github.com/GeeseLabs/goose-iceberg.git?rev=468e2ed29de58a074ef9179ff24f13b5eaab0628#468e2ed29de58a074ef9179ff24f13b5eaab0628"
+dependencies = [
+ "anyhow",
+ "goose-iceberg-catalog",
+ "goose-iceberg-spec",
+ "opendal",
+ "tokio",
+]
+
+[[package]]
 name = "goose-io"
 version = "0.1.0"
-source = "git+https://github.com/GeeseLabs/GooseDB?rev=370462d936054538aa5f5e4b327d6c570881cf9e#370462d936054538aa5f5e4b327d6c570881cf9e"
+source = "git+https://github.com/GeeseLabs/GooseDB?rev=75ac97aae2724b57f89f95d2aa33705be454cbe0#75ac97aae2724b57f89f95d2aa33705be454cbe0"
 dependencies = [
+ "anyhow",
  "arrow-array",
  "arrow-buffer",
  "arrow-ipc",
@@ -1158,7 +1187,6 @@ dependencies = [
  "aws-lc-rs",
  "base64",
  "blake3",
- "bsize",
  "bytes",
  "cache2",
  "crc32fast",
@@ -1169,9 +1197,11 @@ dependencies = [
  "futures-core",
  "goose-format",
  "goose-function",
+ "goose-iceberg-catalog",
  "goose-iceberg-spec",
  "goose-ir",
  "goose-parquet",
+ "goose-sample",
  "goose-vector",
  "http",
  "icu_normalizer",
@@ -1203,16 +1233,20 @@ dependencies = [
 [[package]]
 name = "goose-ir"
 version = "0.1.0"
-source = "git+https://github.com/GeeseLabs/GooseDB?rev=370462d936054538aa5f5e4b327d6c570881cf9e#370462d936054538aa5f5e4b327d6c570881cf9e"
+source = "git+https://github.com/GeeseLabs/GooseDB?rev=75ac97aae2724b57f89f95d2aa33705be454cbe0#75ac97aae2724b57f89f95d2aa33705be454cbe0"
 dependencies = [
- "hashcrew",
+ "goose-common",
+ "goose-types",
+ "goose-value",
+ "goose-variant",
+ "rkyv",
  "stacksafe",
 ]
 
 [[package]]
 name = "goose-optimizer"
 version = "0.1.0"
-source = "git+https://github.com/GeeseLabs/GooseDB?rev=370462d936054538aa5f5e4b327d6c570881cf9e#370462d936054538aa5f5e4b327d6c570881cf9e"
+source = "git+https://github.com/GeeseLabs/GooseDB?rev=75ac97aae2724b57f89f95d2aa33705be454cbe0#75ac97aae2724b57f89f95d2aa33705be454cbe0"
 dependencies = [
  "goose-function",
  "goose-ir",
@@ -1223,7 +1257,7 @@ dependencies = [
 [[package]]
 name = "goose-parquet"
 version = "0.1.0"
-source = "git+https://github.com/GeeseLabs/GooseDB?rev=370462d936054538aa5f5e4b327d6c570881cf9e#370462d936054538aa5f5e4b327d6c570881cf9e"
+source = "git+https://github.com/GeeseLabs/GooseDB?rev=75ac97aae2724b57f89f95d2aa33705be454cbe0#75ac97aae2724b57f89f95d2aa33705be454cbe0"
 dependencies = [
  "arrow-array",
  "arrow-schema",
@@ -1240,26 +1274,80 @@ dependencies = [
 ]
 
 [[package]]
-name = "goose-sql"
+name = "goose-parser"
 version = "0.1.0"
-source = "git+https://github.com/GeeseLabs/GooseDB?rev=370462d936054538aa5f5e4b327d6c570881cf9e#370462d936054538aa5f5e4b327d6c570881cf9e"
+source = "git+https://github.com/GeeseLabs/GooseDB?rev=75ac97aae2724b57f89f95d2aa33705be454cbe0#75ac97aae2724b57f89f95d2aa33705be454cbe0"
 dependencies = [
  "exn",
- "goose-function",
- "goose-ir",
  "nom",
  "nom-rule",
  "stacksafe",
 ]
 
 [[package]]
+name = "goose-sample"
+version = "0.1.0"
+source = "git+https://github.com/GeeseLabs/GooseDB?rev=75ac97aae2724b57f89f95d2aa33705be454cbe0#75ac97aae2724b57f89f95d2aa33705be454cbe0"
+dependencies = [
+ "exn",
+ "goose-ir",
+ "goose-vector",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "goose-sql"
+version = "0.1.0"
+source = "git+https://github.com/GeeseLabs/GooseDB?rev=75ac97aae2724b57f89f95d2aa33705be454cbe0#75ac97aae2724b57f89f95d2aa33705be454cbe0"
+dependencies = [
+ "exn",
+ "goose-function",
+ "goose-ir",
+ "goose-parser",
+ "stacksafe",
+]
+
+[[package]]
+name = "goose-types"
+version = "0.1.0"
+source = "git+https://github.com/GeeseLabs/GooseDB?rev=75ac97aae2724b57f89f95d2aa33705be454cbe0#75ac97aae2724b57f89f95d2aa33705be454cbe0"
+dependencies = [
+ "goose-common",
+ "rkyv",
+]
+
+[[package]]
+name = "goose-value"
+version = "0.1.0"
+source = "git+https://github.com/GeeseLabs/GooseDB?rev=75ac97aae2724b57f89f95d2aa33705be454cbe0#75ac97aae2724b57f89f95d2aa33705be454cbe0"
+dependencies = [
+ "goose-common",
+ "goose-types",
+ "goose-variant",
+ "rkyv",
+]
+
+[[package]]
+name = "goose-variant"
+version = "0.1.0"
+source = "git+https://github.com/GeeseLabs/GooseDB?rev=75ac97aae2724b57f89f95d2aa33705be454cbe0#75ac97aae2724b57f89f95d2aa33705be454cbe0"
+dependencies = [
+ "goose-common",
+ "goose-types",
+ "rkyv",
+ "stacksafe",
+]
+
+[[package]]
 name = "goose-vector"
 version = "0.1.0"
-source = "git+https://github.com/GeeseLabs/GooseDB?rev=370462d936054538aa5f5e4b327d6c570881cf9e#370462d936054538aa5f5e4b327d6c570881cf9e"
+source = "git+https://github.com/GeeseLabs/GooseDB?rev=75ac97aae2724b57f89f95d2aa33705be454cbe0#75ac97aae2724b57f89f95d2aa33705be454cbe0"
 dependencies = [
  "exn",
  "goose-ir",
  "macroweave",
+ "rkyv",
 ]
 
 [[package]]
@@ -1279,6 +1367,9 @@ version = "0.1.0"
 dependencies = [
  "exn",
  "goose-dataframe",
+ "goose-iceberg-catalog",
+ "goose-iceberg-spec",
+ "goose-iceberg-storage",
  "goose-io",
  "goose-ir",
  "goose-vector",
@@ -2098,6 +2189,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "46081824c74bac9f68f0bc4408077f77b0e315c006514719c97af1c2227ac2d2"
 dependencies = [
  "opendal-core",
+ "opendal-http-transport-reqwest",
  "opendal-layer-retry",
  "opendal-layer-tail-cut",
  "opendal-layer-timeout",

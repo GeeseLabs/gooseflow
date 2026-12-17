@@ -3265,87 +3265,181 @@ pub fn build_linear_aggregate_delta_sql(
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
+/// Builds a direct O(delta + |groups|) algebraic pure-append `CREATE OR REPLACE TABLE`
+/// statement for single-source `GROUP BY` `COUNT` / `SUM` queries, avoiding any re-scan of
+/// the base table by merging delta group accumulators directly against `target VERSION AS OF
+/// prev_snap` via null-safe `FULL OUTER JOIN` (`IS NOT DISTINCT FROM`).
+///
+/// Returns `None` if the query shape is outside the exact algebraic fragment (e.g. arithmetic
+/// wrapping an aggregate, unprojected group keys, or `HAVING`), in which case the caller
+/// safely falls back to key-scoped recomputation.
+pub fn build_algebraic_pure_append_aggregate_publish_sql(
+    target_table: &str,
+    prev_snap: i64,
+    data_columns: &[String],
+    sql: &str,
+    query: &Query,
+    delta_cte_sql: &str,
+    src_table: &str,
+) -> Option<String> {
+    let SetExpr::Select(sel) = &query.body else {
+        return None;
+    };
+    if sel.distinct
+        || sel.group_by.is_empty()
+        || sel.group_by_has_modifiers
+        || sel.having.is_some()
+        || sel.from.len() != 1
+        || sel.items.len() != data_columns.len()
+    {
+        return None;
+    }
+    let twj = sel.from.first()?;
+    if !twj.joins.is_empty() {
+        return None;
+    }
+    let TableFactor::Table { alias, .. } = &twj.relation else {
+        return None;
+    };
 
-    #[test]
-    fn rejects_invalid_and_non_select_sql() {
-        for bad in [
-            "BADSQL * FROM orders",
-            "SELECT FROM orders",
-            "SELECT id FROM orders WHERE (",
-            "DELETE FROM orders",
-            "INSERT INTO orders VALUES (1)",
-            "UPDATE orders SET amt = 0",
-            "DROP TABLE orders",
-            "SELECT id FROM orders; DROP TABLE orders",
-            "SELECT 'unterminated FROM orders",
-            "SELECT /* unterminated FROM orders",
-        ] {
-            assert!(
-                parse_select_query(bad).is_err(),
-                "expected invalid SQL to be rejected: `{bad}`"
-            );
+    let effective_alias = quote_sql_ident(
+        alias
+            .as_deref()
+            .unwrap_or_else(|| src_table.rsplit('.').next().unwrap_or(src_table)),
+    );
+    let quoted_target = quote_sql_relation(target_table);
+    let where_clause_str = sel
+        .where_clause
+        .as_ref()
+        .map(|(_, span)| format!("\nWHERE {}", sql[span.start..span.end].trim()))
+        .unwrap_or_default();
+
+    let group_exprs: Vec<&str> = sel
+        .group_by
+        .iter()
+        .map(|(g_expr, span)| {
+            let resolved_span = resolve_group_by_alias_span(sel, g_expr).unwrap_or(*span);
+            sql[resolved_span.start..resolved_span.end].trim()
+        })
+        .collect();
+    let group_norms: Vec<String> = group_exprs
+        .iter()
+        .map(|e| normalize_sql_tokens(e).unwrap_or_else(|_| (*e).to_owned()))
+        .collect();
+
+    enum AggItem<'a> {
+        GroupKey(usize),
+        Count(&'a str),
+        Sum(&'a str),
+    }
+
+    let mut items = Vec::with_capacity(sel.items.len());
+    let mut group_to_target_col: Vec<Option<&str>> = vec![None; group_exprs.len()];
+
+    for (idx, item) in sel.items.iter().enumerate() {
+        let SelectItem::Expr {
+            expr, expr_span, ..
+        } = item
+        else {
+            return None;
+        };
+        let raw_expr = sql[expr_span.start..expr_span.end].trim();
+        let norm_expr = normalize_sql_tokens(raw_expr).unwrap_or_else(|_| raw_expr.to_owned());
+
+        if let Some(g_idx) = group_norms.iter().position(|gn| gn == &norm_expr) {
+            if group_to_target_col[g_idx].is_none() {
+                group_to_target_col[g_idx] = Some(data_columns[idx].as_str());
+            }
+            items.push(AggItem::GroupKey(g_idx));
+            continue;
+        }
+        if let Expr::Function {
+            name,
+            args,
+            distinct: false,
+            filter: None,
+            over: false,
+        } = expr
+            && args.len() == 1
+        {
+            if name.eq_ignore_ascii_case("COUNT") {
+                items.push(AggItem::Count(raw_expr));
+                continue;
+            }
+            if name.eq_ignore_ascii_case("SUM") {
+                items.push(AggItem::Sum(raw_expr));
+                continue;
+            }
+        }
+        return None;
+    }
+
+    if group_to_target_col.iter().any(Option::is_none) {
+        return None;
+    }
+
+    let mut delta_selects = Vec::new();
+    for (g_idx, g_expr) in group_exprs.iter().enumerate() {
+        delta_selects.push(format!("{g_expr} AS __gf_g{g_idx}"));
+    }
+    for (i, item) in items.iter().enumerate() {
+        match item {
+            AggItem::GroupKey(_) => {}
+            AggItem::Count(raw) | AggItem::Sum(raw) => {
+                delta_selects.push(format!("{raw} AS __gf_a{i}"));
+            }
         }
     }
 
-    #[test]
-    fn classifies_outer_joins_multiline_limit_and_multiplication_accurately() {
-        let q_outer = parse_select_query(
-            "SELECT o.id, d.amt FROM orders o LEFT OUTER JOIN dim d ON o.uid = d.uid",
-        )
-        .unwrap();
-        let cap_outer = classify_query_ast(&q_outer);
-        assert_eq!(cap_outer.kind, QueryKind::FullOnly);
-        assert!(!cap_outer.incremental_supported);
+    let join_cond = group_to_target_col
+        .iter()
+        .enumerate()
+        .map(|(g_idx, col)| {
+            let qc = quote_sql_ident(col.unwrap());
+            format!("__gf_old.{qc} IS NOT DISTINCT FROM __gf_d.__gf_g{g_idx}")
+        })
+        .collect::<Vec<_>>()
+        .join(" AND ");
 
-        let q_limit =
-            parse_select_query("SELECT id FROM orders ORDER BY id DESC\nLIMIT 1").unwrap();
-        let cap_limit = classify_query_ast(&q_limit);
-        assert_eq!(cap_limit.kind, QueryKind::FullOnly);
-        assert!(!cap_limit.incremental_supported);
-
-        let q_fetch = parse_select_query("SELECT id FROM orders FETCH FIRST 5 ROWS ONLY").unwrap();
-        assert_eq!(classify_query_ast(&q_fetch).kind, QueryKind::FullOnly);
-
-        let q_mul = parse_select_query("SELECT id, amt * 2 AS doubled FROM orders").unwrap();
-        let cap_mul = classify_query_ast(&q_mul);
-        assert_eq!(cap_mul.kind, QueryKind::SelectFilter);
-        let SetExpr::Select(sel_mul) = &q_mul.body else {
-            panic!("expected Select");
-        };
-        assert!(!select_core_projects_weight(sel_mul, Some("orders")));
-
-        let q_qstar = parse_select_query("SELECT o.* FROM orders o").unwrap();
-        let SetExpr::Select(sel_qstar) = &q_qstar.body else {
-            panic!("expected Select");
-        };
-        assert!(select_core_projects_weight(sel_qstar, Some("o")));
-    }
-
-    #[test]
-    fn classifies_linear_aggregates_vs_full_only_aggregates() {
-        let q_lin = parse_select_query(
-            "SELECT uid, COUNT(*) AS n, SUM(amt) AS total FROM orders GROUP BY uid",
-        )
-        .unwrap();
-        assert_eq!(classify_query_ast(&q_lin).kind, QueryKind::LinearAggregate);
-
-        for full in [
-            "SELECT COUNT(*) FROM orders",
-            "SELECT uid, AVG(amt) FROM orders GROUP BY uid",
-            "SELECT uid, MIN(amt), MAX(amt) FROM orders GROUP BY uid",
-            "SELECT uid, COUNT(DISTINCT amt) FROM orders GROUP BY uid",
-            "SELECT uid, SUM(amt) FROM orders GROUP BY uid HAVING SUM(amt) > 10",
-            "SELECT uid, SUM(amt) OVER (PARTITION BY uid) FROM orders",
-        ] {
-            let q = parse_select_query(full).unwrap();
-            assert_eq!(
-                classify_query_ast(&q).kind,
-                QueryKind::FullOnly,
-                "expected FullOnly for `{full}`"
-            );
+    let mut merge_selects = Vec::with_capacity(items.len());
+    for (i, item) in items.iter().enumerate() {
+        let qc = quote_sql_ident(&data_columns[i]);
+        match item {
+            AggItem::GroupKey(g_idx) => {
+                merge_selects.push(format!(
+                    "CASE WHEN __gf_d.__gf_has_d IS NOT NULL THEN __gf_d.__gf_g{g_idx} ELSE __gf_old.{qc} END AS {qc}"
+                ));
+            }
+            AggItem::Count(_) => {
+                merge_selects.push(format!(
+                    "COALESCE(__gf_old.{qc}, CAST(0 AS BIGINT)) + COALESCE(__gf_d.__gf_a{i}, CAST(0 AS BIGINT)) AS {qc}"
+                ));
+            }
+            AggItem::Sum(_) => {
+                merge_selects.push(format!(
+                    "CASE WHEN __gf_old.{qc} IS NULL THEN __gf_d.__gf_a{i} WHEN __gf_d.__gf_a{i} IS NULL THEN __gf_old.{qc} ELSE __gf_old.{qc} + __gf_d.__gf_a{i} END AS {qc}"
+                ));
+            }
         }
     }
+
+    let group_by_list = group_exprs.join(", ");
+    Some(format!(
+        "CREATE OR REPLACE TABLE {quoted_target} USING ICEBERG AS\n\
+         WITH {delta_cte_sql},\n\
+         __gf_agg_delta AS (\n  \
+           SELECT {}\n  \
+           FROM __gf_delta_0 AS {effective_alias}{where_clause_str}\n  \
+           GROUP BY {group_by_list}\n\
+         ),\n\
+         __gf_old AS (\n  \
+           SELECT * FROM {quoted_target} VERSION AS OF {prev_snap}\n\
+         )\n\
+         SELECT {}\n\
+         FROM __gf_old\n\
+         FULL OUTER JOIN (SELECT 1 AS __gf_has_d, * FROM __gf_agg_delta) AS __gf_d\n  \
+           ON {join_cond}",
+        delta_selects.join(", "),
+        merge_selects.join(",\n  "),
+    ))
 }

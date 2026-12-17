@@ -37,11 +37,12 @@ use crate::error::OptionExt;
 use crate::error::Result;
 use crate::error::bail;
 use crate::error::ensure;
-use crate::loader::WarehouseLayout;
+use crate::loader::WarehouseStore;
 use crate::loader::commit_iceberg_lineage_summary;
 use crate::loader::iceberg_schema_column_names;
 use crate::sql_ast::INTERNAL_WEIGHT_COL;
 use crate::sql_ast::TableRewrite;
+use crate::sql_ast::build_algebraic_pure_append_aggregate_publish_sql;
 use crate::sql_ast::build_linear_aggregate_delta_sql;
 use crate::sql_ast::effective_alias_in_query;
 use crate::sql_ast::parse_select_query;
@@ -86,7 +87,7 @@ pub struct LastRun {
 /// One Iceberg snapshot entry in a table's active ancestry chain, used to
 /// inspect the full unconsumed interval `(committed_watermark, current_head]`
 /// when classifying physical compaction vs. logical mutations.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SnapshotSummaryEntry {
     pub snapshot_id: i64,
@@ -96,6 +97,14 @@ pub struct SnapshotSummaryEntry {
     pub transition: UpstreamTransition,
     #[serde(default)]
     pub estimated_change_pct: u8,
+    /// `true` when this Iceberg snapshot was a pure `append` with zero deleted
+    /// records and zero added delete files.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub is_pure_append: bool,
+    /// Total logical record count reported by Iceberg `summary.total-records`
+    /// (used by calibrated `AUTO` churn thresholds on large tables).
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub total_records: u64,
 }
 
 /// Snapshot state of one table (base Iceberg table or Flow Table) read from
@@ -151,6 +160,10 @@ pub struct TableCatalogState {
     /// normalization never conflates `-0.0` vs `+0.0` or distinct NaN payloads.
     #[serde(default, skip_serializing_if = "is_false")]
     pub has_float_columns: bool,
+    /// Active Iceberg schema column names (used to safely project explicit
+    /// data columns from native `iceberg_diff` without leaking virtual columns).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub schema_columns: Vec<String>,
 }
 
 fn is_zero_u64(v: &u64) -> bool {
@@ -203,12 +216,23 @@ pub struct CascadeModeReason {
     pub reason: String,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SnapshotRef {
     pub table: String,
     pub from_snapshot_id: Option<i64>,
     pub to_snapshot_id: i64,
     pub transition: UpstreamTransition,
+    /// `true` when every logical change in `(from_snapshot_id, to_snapshot_id]`
+    /// is a pure append with zero deletions/retractions.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub is_pure_append: bool,
+    /// `true` when `(from_snapshot_id, to_snapshot_id]` has verified unbroken
+    /// Iceberg ancestry and safe explicit columns for native `iceberg_diff`.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub use_iceberg_diff: bool,
+    /// Explicit source table columns for `iceberg_diff` projection.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub source_columns: Vec<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -256,6 +280,15 @@ pub struct CascadeWave {
     /// Retry attempt nonce incremented after terminal `Failed`/`Cancelled` jobs.
     #[serde(default)]
     pub failed_attempts: u64,
+    /// `true` when this incremental wave emits strictly positive (`+1`) rows
+    /// and can append directly via `INSERT INTO target` instead of rewriting
+    /// the target table with `CREATE OR REPLACE TABLE ... EXCEPT ALL`.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub pure_append_publish: bool,
+    /// Optional pre-built direct algebraic `CREATE OR REPLACE TABLE` SQL for
+    /// pure-append linear `GROUP BY` merges against `target VERSION AS OF prev`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub algebraic_publish_sql: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -329,20 +362,30 @@ pub(crate) fn classify_unconsumed_interval(
     src_state: &TableCatalogState,
     from_watermark: Option<i64>,
     to_snap: i64,
-) -> (UpstreamTransition, u8) {
+) -> (UpstreamTransition, u8, bool, bool) {
     if from_watermark == Some(to_snap) {
-        return (UpstreamTransition::CompactionOnly, 0);
+        return (UpstreamTransition::CompactionOnly, 0, false, true);
     }
     let Some(wm) = from_watermark else {
-        return (src_state.last_transition, src_state.estimated_change_pct);
+        return (
+            src_state.last_transition,
+            src_state.estimated_change_pct,
+            false,
+            false,
+        );
     };
     if src_state.snapshot_history.is_empty() {
         if src_state.last_transition == UpstreamTransition::CompactionOnly {
             // Never authorize a metadata-only compaction skip without an
             // explicit unbroken ancestry chain from `wm` to `to_snap`.
-            return (UpstreamTransition::FullReplacement, 100);
+            return (UpstreamTransition::FullReplacement, 100, false, false);
         }
-        return (src_state.last_transition, src_state.estimated_change_pct);
+        return (
+            src_state.last_transition,
+            src_state.estimated_change_pct,
+            false,
+            false,
+        );
     }
 
     let wm_idx = src_state
@@ -356,11 +399,11 @@ pub(crate) fn classify_unconsumed_interval(
 
     let (Some(start), Some(end)) = (wm_idx, to_idx) else {
         // Watermark missing from active ancestry (expired/rolled back): never skip!
-        return (UpstreamTransition::FullReplacement, 100);
+        return (UpstreamTransition::FullReplacement, 100, false, false);
     };
     if end <= start {
         // Rollback or non-forward move: never skip!
-        return (UpstreamTransition::FullReplacement, 100);
+        return (UpstreamTransition::FullReplacement, 100, false, false);
     }
 
     let unconsumed = &src_state.snapshot_history[start + 1..=end];
@@ -368,24 +411,48 @@ pub(crate) fn classify_unconsumed_interval(
         .iter()
         .all(|s| s.transition == UpstreamTransition::CompactionOnly)
     {
-        return (UpstreamTransition::CompactionOnly, 0);
+        return (UpstreamTransition::CompactionOnly, 0, false, true);
     }
 
     let mut has_full = false;
     let mut max_pct = 0u8;
+    let mut all_pure_append_or_compaction = true;
+    let mut saw_pure_append = false;
     for s in unconsumed {
         if s.transition == UpstreamTransition::FullReplacement {
             has_full = true;
+            all_pure_append_or_compaction = false;
         }
         if s.transition != UpstreamTransition::CompactionOnly {
             max_pct = max_pct.max(s.estimated_change_pct);
+            if s.is_pure_append {
+                saw_pure_append = true;
+            } else {
+                all_pure_append_or_compaction = false;
+            }
         }
     }
+    let is_pure_append = !has_full && all_pure_append_or_compaction && saw_pure_append;
     if has_full {
-        (UpstreamTransition::FullReplacement, max_pct)
+        (UpstreamTransition::FullReplacement, max_pct, false, true)
     } else {
-        (UpstreamTransition::IncrementalDelta, max_pct)
+        (
+            UpstreamTransition::IncrementalDelta,
+            max_pct,
+            is_pure_append,
+            true,
+        )
     }
+}
+
+fn schema_safe_for_iceberg_diff(cols: &[String]) -> bool {
+    !cols.is_empty()
+        && !cols.iter().any(|c| {
+            c.eq_ignore_ascii_case("_weight")
+                || c.eq_ignore_ascii_case("_file")
+                || c.eq_ignore_ascii_case("_pos")
+                || c.eq_ignore_ascii_case(INTERNAL_WEIGHT_COL)
+        })
 }
 
 /// Build a validated cascading refresh plan across a Flow Table DAG.
@@ -614,6 +681,7 @@ pub fn build_cascade_plan(
     // 5. Determine which DTs need a refresh wave and their exact refresh mode + SQL.
     let mut blockers = BTreeMap::<String, String>::new();
     let mut planned_modes: BTreeMap<String, CascadeMode> = BTreeMap::new();
+    let mut planned_pure_append: BTreeSet<String> = BTreeSet::new();
     let mut compaction_advanced: BTreeSet<String> = BTreeSet::new();
     let mut waves = Vec::new();
     for name in &topo {
@@ -674,10 +742,13 @@ pub fn build_cascade_plan(
         let mut all_compaction_only = !query_changed && !missing_target_lineage;
         let mut upstream_full_replacement = false;
         let mut max_upstream_change_pct = 0u8;
+        let mut max_delta_change_pct_large = 0u8;
+        let mut all_large_deltas_pure_append = true;
 
         for src in canon_sources {
             let src_state = catalog_get_ci(catalog, src).cloned().unwrap_or_default();
             let prev_wm = watermark_get_ci(&self_state.upstream_watermarks, src);
+            let cols_safe = schema_safe_for_iceberg_diff(&src_state.schema_columns);
             if let Some(&parent_mode) = planned_modes.get(src) {
                 depends_on_waves.push(src.clone());
                 any_changed = true;
@@ -691,25 +762,45 @@ pub fn build_cascade_plan(
                 } else {
                     UpstreamTransition::IncrementalDelta
                 };
+                let mut parent_is_pure_append = planned_pure_append.contains(src);
+                let mut parent_lineage_ok =
+                    prev_wm.is_some() && prev_wm == src_state.current_snapshot_id;
                 if let Some(existing_head) = src_state.current_snapshot_id
                     && prev_wm != Some(existing_head)
                 {
-                    let (hist_transition, hist_pct) =
+                    let (hist_transition, hist_pct, hist_pure_append, hist_lineage) =
                         classify_unconsumed_interval(&src_state, prev_wm, existing_head);
+                    parent_lineage_ok = hist_lineage;
                     if hist_transition == UpstreamTransition::FullReplacement {
                         upstream_full_replacement = true;
                         max_upstream_change_pct = max_upstream_change_pct.max(hist_pct);
                         transition = UpstreamTransition::FullReplacement;
+                        parent_is_pure_append = false;
+                    } else if hist_transition != UpstreamTransition::CompactionOnly
+                        && !hist_pure_append
+                    {
+                        parent_is_pure_append = false;
                     }
                 }
+                let use_iceberg_diff = parent_is_pure_append
+                    && parent_lineage_ok
+                    && cols_safe
+                    && transition == UpstreamTransition::IncrementalDelta;
                 pinned_sources.push(SnapshotRef {
                     table: src.clone(),
                     from_snapshot_id: prev_wm,
                     to_snapshot_id: placeholder_to,
                     transition,
+                    is_pure_append: parent_is_pure_append,
+                    use_iceberg_diff,
+                    source_columns: if use_iceberg_diff {
+                        src_state.schema_columns.clone()
+                    } else {
+                        Vec::new()
+                    },
                 });
             } else if let Some(to_snap) = src_state.current_snapshot_id {
-                let (interval_transition, interval_pct) =
+                let (interval_transition, interval_pct, interval_pure_append, unbroken_lineage) =
                     classify_unconsumed_interval(&src_state, prev_wm, to_snap);
                 if prev_wm != Some(to_snap) {
                     any_changed = true;
@@ -720,13 +811,38 @@ pub fn build_cascade_plan(
                     if interval_transition == UpstreamTransition::FullReplacement {
                         upstream_full_replacement = true;
                         max_upstream_change_pct = max_upstream_change_pct.max(interval_pct);
+                    } else if interval_transition == UpstreamTransition::IncrementalDelta {
+                        let head_rows = src_state
+                            .snapshot_history
+                            .iter()
+                            .find(|s| s.snapshot_id == to_snap)
+                            .map_or(0, |s| s.total_records);
+                        if head_rows >= MIN_AUTO_CHURN_FALLBACK_ROWS {
+                            max_delta_change_pct_large =
+                                max_delta_change_pct_large.max(interval_pct);
+                            if !interval_pure_append {
+                                all_large_deltas_pure_append = false;
+                            }
+                        }
                     }
                 }
+                let use_iceberg_diff = prev_wm.is_some()
+                    && prev_wm != Some(to_snap)
+                    && unbroken_lineage
+                    && cols_safe
+                    && interval_transition == UpstreamTransition::IncrementalDelta;
                 pinned_sources.push(SnapshotRef {
                     table: src.clone(),
                     from_snapshot_id: prev_wm,
                     to_snapshot_id: to_snap,
                     transition: interval_transition,
+                    is_pure_append: interval_pure_append,
+                    use_iceberg_diff,
+                    source_columns: if use_iceberg_diff {
+                        src_state.schema_columns.clone()
+                    } else {
+                        Vec::new()
+                    },
                 });
             } else {
                 // Freshly created empty Iceberg table (or upstream DT waiting on one):
@@ -757,6 +873,8 @@ pub fn build_cascade_plan(
                 watermark_advance_only: false,
                 target_prev_snapshot_id: self_state.current_snapshot_id,
                 failed_attempts: self_state.failed_attempts,
+                pure_append_publish: false,
+                algebraic_publish_sql: None,
             });
             continue;
         }
@@ -771,6 +889,8 @@ pub fn build_cascade_plan(
             all_compaction_only,
             upstream_full_replacement,
             max_upstream_change_pct,
+            max_delta_change_pct_large,
+            all_large_deltas_pure_append,
         );
 
         let upstream_compaction_advanced = canon_sources
@@ -805,6 +925,47 @@ pub fn build_cascade_plan(
             };
         }
 
+        let all_changed_pure_append = !pinned_sources.is_empty()
+            && pinned_sources.iter().all(|s| {
+                let is_changed = depends_on_waves.contains(&s.table)
+                    || s.from_snapshot_id != Some(s.to_snapshot_id);
+                !is_changed || (s.is_pure_append && s.use_iceberg_diff)
+            });
+
+        let pure_append_publish = mode_reason.mode == CascadeMode::IncrementalDelta
+            && self_state.current_snapshot_id.is_some()
+            && m.checks.is_empty()
+            && matches!(
+                m.capability.kind,
+                QueryKind::SelectFilter | QueryKind::UnionAll | QueryKind::EquiJoin
+            )
+            && all_changed_pure_append;
+
+        let algebraic_publish_sql = if mode_reason.mode == CascadeMode::IncrementalDelta
+            && m.capability.kind == QueryKind::LinearAggregate
+            && m.checks.is_empty()
+            && pinned_sources.len() == 1
+            && all_changed_pure_append
+            && let Some(prev_snap) = self_state.current_snapshot_id
+            && !self_state.schema_columns.is_empty()
+            && let Ok(parsed_q) = parse_select_query(&m.query_sql)
+        {
+            let src = &pinned_sources[0];
+            let pending_set: BTreeSet<&str> = depends_on_waves.iter().map(String::as_str).collect();
+            let delta_cte = build_source_delta_cte(0, src, &pending_set);
+            build_algebraic_pure_append_aggregate_publish_sql(
+                &m.name,
+                prev_snap,
+                &self_state.schema_columns,
+                &m.query_sql,
+                &parsed_q,
+                &delta_cte,
+                &src.table,
+            )
+        } else {
+            None
+        };
+
         let sql = rewrite_refresh_sql(
             m,
             mode_reason.mode,
@@ -815,6 +976,9 @@ pub fn build_cascade_plan(
 
         if mode_reason.mode != CascadeMode::NoOp {
             planned_modes.insert(name.clone(), mode_reason.mode);
+            if pure_append_publish {
+                planned_pure_append.insert(name.clone());
+            }
         }
         waves.push(CascadeWave {
             wave_index: waves.len(),
@@ -834,6 +998,8 @@ pub fn build_cascade_plan(
             watermark_advance_only,
             target_prev_snapshot_id: self_state.current_snapshot_id,
             failed_attempts: self_state.failed_attempts,
+            pure_append_publish,
+            algebraic_publish_sql,
         });
     }
 
@@ -845,9 +1011,18 @@ pub fn build_cascade_plan(
     })
 }
 
+/// Minimum base table row count before applying `AUTO` incremental churn
+/// thresholds (avoids degrading tiny tables where 1 row is a high percentage).
+const MIN_AUTO_CHURN_FALLBACK_ROWS: u64 = 10_000;
+/// Empirically calibrated `AUTO` pure-append churn crossover (20%): at 10M rows,
+/// `iceberg_diff` + `INSERT INTO` is 3.14x faster at 10% and 0.68x at 30%.
+const AUTO_PURE_APPEND_FALLBACK_PCT: u8 = 20;
+/// Calibrated `AUTO` merge-on-read (with deletes) churn crossover (5%).
+const AUTO_DELETE_FILE_FALLBACK_PCT: u8 = 5;
+
 #[expect(
     clippy::too_many_arguments,
-    reason = "Mode selection requires explicit lineage, compaction, and schema flags"
+    reason = "Mode selection requires explicit lineage, compaction, churn, and schema flags"
 )]
 fn choose_cascade_mode(
     m: &FlowTableModel,
@@ -859,6 +1034,8 @@ fn choose_cascade_mode(
     all_compaction_only: bool,
     upstream_full_replacement: bool,
     max_upstream_change_pct: u8,
+    max_delta_change_pct_large: u8,
+    all_large_deltas_pure_append: bool,
 ) -> CascadeModeReason {
     if !any_changed {
         return CascadeModeReason {
@@ -934,9 +1111,24 @@ fn choose_cascade_mode(
             ),
         };
     }
+    if m.refresh_mode == RefreshMode::Auto && max_delta_change_pct_large > 0 {
+        let limit = if all_large_deltas_pure_append {
+            AUTO_PURE_APPEND_FALLBACK_PCT
+        } else {
+            AUTO_DELETE_FILE_FALLBACK_PCT
+        };
+        if max_delta_change_pct_large >= limit {
+            return CascadeModeReason {
+                mode: CascadeMode::Full,
+                reason: format!(
+                    "upstream churn ({max_delta_change_pct_large}% >= {limit}% AUTO threshold); degrading to FULL"
+                ),
+            };
+        }
+    }
     CascadeModeReason {
         mode: CascadeMode::IncrementalDelta,
-        reason: "algebraic query with two-snapshot signed Z-set diff IVM".into(),
+        reason: "algebraic query with signed Z-set diff IVM".into(),
     }
 }
 
@@ -985,31 +1177,13 @@ pub fn rewrite_refresh_sql(
         return format!("-- GOOSEFLOW FULL REFRESH ({})\n{rewritten}", model.name);
     }
 
-    // Build real executable GooseDB two-snapshot Z-set delta CTEs (`__gf_zset_weight ∈ {+1, -1}`).
+    // Build executable GooseDB Z-set delta CTEs (`__gf_zset_weight ∈ {+1, -1}`),
+    // preferring native `iceberg_diff` when unbroken Iceberg ancestry and safe
+    // explicit schema columns are known, and falling back to two-snapshot
+    // `VERSION AS OF` diff otherwise.
     let mut ctes = Vec::new();
     for (idx, src) in pinned_sources.iter().enumerate() {
-        let to_tok = snap_token(src);
-        let is_pending = pending.contains(src.table.as_str());
-        let cte_name = format!("__gf_delta_{idx}");
-        let quoted_src = quote_sql_relation(&src.table);
-        let cte_sql = match src.from_snapshot_id {
-            Some(from_id) if !is_pending && from_id == src.to_snapshot_id => {
-                format!(
-                    "{cte_name} AS (\n  SELECT *, CAST(1 AS BIGINT) AS {INTERNAL_WEIGHT_COL} FROM {quoted_src} VERSION AS OF {to_tok} WHERE FALSE\n)"
-                )
-            }
-            Some(from_id) => {
-                format!(
-                    "{cte_name} AS (\n  SELECT *, CAST(1 AS BIGINT) AS {INTERNAL_WEIGHT_COL} FROM {quoted_src} VERSION AS OF {to_tok}\n  UNION ALL\n  SELECT *, CAST(-1 AS BIGINT) AS {INTERNAL_WEIGHT_COL} FROM {quoted_src} VERSION AS OF {from_id}\n)"
-                )
-            }
-            None => {
-                format!(
-                    "{cte_name} AS (\n  SELECT *, CAST(1 AS BIGINT) AS {INTERNAL_WEIGHT_COL} FROM {quoted_src} VERSION AS OF {to_tok}\n)"
-                )
-            }
-        };
-        ctes.push(cte_sql);
+        ctes.push(build_source_delta_cte(idx, src, &pending));
     }
 
     let Ok(query) = parsed else {
@@ -1023,37 +1197,19 @@ pub fn rewrite_refresh_sql(
         QueryKind::EquiJoin if pinned_sources.len() == 2 => {
             // Exact bilinear Z-set join rule:
             // Δ(A ⋈ B) = (ΔA ⋈ B@from_B) ∪ (A@to_A ⋈ ΔB)
-            // When B has no prior snapshot (`from_snapshot_id == None`), B_old = ∅,
-            // so `branch1` is omitted to avoid double-counting `A_new ⋈ B_new`.
+            // Omit any branch whose delta side is provably empty (e.g. unchanged
+            // dimension table or `B_old = ∅` on initial load).
             let a = &pinned_sources[0];
             let b = &pinned_sources[1];
             let a_to = snap_token(a);
             let a_quoted = quote_sql_relation(&a.table);
             let b_quoted = quote_sql_relation(&b.table);
-            let b_alias = effective_alias_in_query(&query, &b.table);
-            let mut b2_rewrites = BTreeMap::new();
-            b2_rewrites.insert(
-                a.table.clone(),
-                TableRewrite {
-                    replacement: format!("{a_quoted} VERSION AS OF {a_to}"),
-                    preserve_alias: false,
-                },
-            );
-            b2_rewrites.insert(
-                b.table.clone(),
-                TableRewrite {
-                    replacement: "__gf_delta_1".to_owned(),
-                    preserve_alias: true,
-                },
-            );
-            let branch2 = rewrite_query_spans(
-                &model.query_sql,
-                &query,
-                &b2_rewrites,
-                Some(Some(b_alias.as_str())),
-            );
+            let a_unchanged =
+                !pending.contains(a.table.as_str()) && a.from_snapshot_id == Some(a.to_snapshot_id);
+            let b_unchanged =
+                !pending.contains(b.table.as_str()) && b.from_snapshot_id == Some(b.to_snapshot_id);
 
-            if let Some(b_from_id) = b.from_snapshot_id {
+            let branch1_opt = if !a_unchanged && let Some(b_from_id) = b.from_snapshot_id {
                 let b_from = b_from_id.to_string();
                 let a_alias = effective_alias_in_query(&query, &a.table);
                 let mut b1_rewrites = BTreeMap::new();
@@ -1071,22 +1227,58 @@ pub fn rewrite_refresh_sql(
                         preserve_alias: false,
                     },
                 );
-                let branch1 = rewrite_query_spans(
+                Some(rewrite_query_spans(
                     &model.query_sql,
                     &query,
                     &b1_rewrites,
                     Some(Some(a_alias.as_str())),
+                ))
+            } else {
+                None
+            };
+
+            let branch2_opt = if !b_unchanged || branch1_opt.is_none() {
+                let b_alias = effective_alias_in_query(&query, &b.table);
+                let mut b2_rewrites = BTreeMap::new();
+                b2_rewrites.insert(
+                    a.table.clone(),
+                    TableRewrite {
+                        replacement: format!("{a_quoted} VERSION AS OF {a_to}"),
+                        preserve_alias: false,
+                    },
                 );
-                format!(
+                b2_rewrites.insert(
+                    b.table.clone(),
+                    TableRewrite {
+                        replacement: "__gf_delta_1".to_owned(),
+                        preserve_alias: true,
+                    },
+                );
+                Some(rewrite_query_spans(
+                    &model.query_sql,
+                    &query,
+                    &b2_rewrites,
+                    Some(Some(b_alias.as_str())),
+                ))
+            } else {
+                None
+            };
+
+            match (branch1_opt, branch2_opt) {
+                (Some(branch1), Some(branch2)) => format!(
                     "-- GOOSEFLOW INCREMENTAL BILINEAR JOIN ({})\nWITH {}\nSELECT * FROM ({branch1}) AS __b1\nUNION ALL\nSELECT * FROM ({branch2}) AS __b2",
                     model.name,
                     ctes.join(",\n")
-                )
-            } else {
-                format!(
+                ),
+                (Some(branch1), None) => format!(
+                    "-- GOOSEFLOW INCREMENTAL BILINEAR JOIN LEFT ({})\nWITH {}\n{branch1}",
+                    model.name, ctes[0]
+                ),
+                (None, Some(branch2)) => format!(
                     "-- GOOSEFLOW INCREMENTAL BILINEAR JOIN INITIAL ({})\nWITH {}\n{branch2}",
                     model.name, ctes[1]
-                )
+                ),
+                (None, None) => format!("-- NOOP: {} join sources unchanged", model.name),
             }
         }
         QueryKind::LinearAggregate if pinned_sources.len() == 1 => {
@@ -1133,6 +1325,46 @@ pub fn rewrite_refresh_sql(
                 "-- GOOSEFLOW INCREMENTAL DELTA ({})\nWITH {}\n{delta_body}",
                 model.name,
                 ctes.join(",\n")
+            )
+        }
+    }
+}
+
+fn build_source_delta_cte(idx: usize, src: &SnapshotRef, pending: &BTreeSet<&str>) -> String {
+    let is_pending = pending.contains(src.table.as_str());
+    let to_tok = if is_pending {
+        format!("${{snap:{}}}", src.table)
+    } else {
+        src.to_snapshot_id.to_string()
+    };
+    let cte_name = format!("__gf_delta_{idx}");
+    let quoted_src = quote_sql_relation(&src.table);
+    match src.from_snapshot_id {
+        Some(from_id) if !is_pending && from_id == src.to_snapshot_id => {
+            format!(
+                "{cte_name} AS (\n  SELECT *, CAST(1 AS BIGINT) AS {INTERNAL_WEIGHT_COL} FROM {quoted_src} VERSION AS OF {to_tok} WHERE FALSE\n)"
+            )
+        }
+        Some(from_id) if src.use_iceberg_diff && !src.source_columns.is_empty() => {
+            let cols = src
+                .source_columns
+                .iter()
+                .map(|c| quote_sql_ident(c))
+                .collect::<Vec<_>>()
+                .join(", ");
+            let escaped_name = src.table.replace('\'', "''");
+            format!(
+                "{cte_name} AS (\n  SELECT {cols}, _weight AS {INTERNAL_WEIGHT_COL} FROM iceberg_diff('{escaped_name}', {from_id}, {to_tok})\n)"
+            )
+        }
+        Some(from_id) => {
+            format!(
+                "{cte_name} AS (\n  SELECT *, CAST(1 AS BIGINT) AS {INTERNAL_WEIGHT_COL} FROM {quoted_src} VERSION AS OF {to_tok}\n  UNION ALL\n  SELECT *, CAST(-1 AS BIGINT) AS {INTERNAL_WEIGHT_COL} FROM {quoted_src} VERSION AS OF {from_id}\n)"
+            )
+        }
+        None => {
+            format!(
+                "{cte_name} AS (\n  SELECT *, CAST(1 AS BIGINT) AS {INTERNAL_WEIGHT_COL} FROM {quoted_src} VERSION AS OF {to_tok}\n)"
             )
         }
     }
@@ -1389,15 +1621,33 @@ pub fn build_iceberg_publish_sql(
     }
 }
 
-/// Builds a single direct server-side `CREATE OR REPLACE TABLE ... USING ICEBERG`
-/// statement for an unchecked refresh wave without materializing rows through
-/// Flock's row-capped `gf_candidate` cell input.
+/// Builds a single direct server-side Iceberg publication statement for an
+/// unchecked refresh wave without routing rows through Flock's row-capped
+/// `gf_candidate` cell input.
 pub fn build_direct_iceberg_publish_sql(
     table: &str,
     mode: CascadeMode,
     resolved_query_sql: &str,
     prev_snapshot_id: Option<i64>,
     data_columns: &[String],
+) -> Result<String> {
+    build_direct_iceberg_publish_sql_with_mode(
+        table,
+        mode,
+        resolved_query_sql,
+        prev_snapshot_id,
+        data_columns,
+        false,
+    )
+}
+
+fn build_direct_iceberg_publish_sql_with_mode(
+    table: &str,
+    mode: CascadeMode,
+    resolved_query_sql: &str,
+    prev_snapshot_id: Option<i64>,
+    data_columns: &[String],
+    pure_append: bool,
 ) -> Result<String> {
     let quoted_table = quote_sql_relation(table);
     match mode {
@@ -1421,6 +1671,19 @@ pub fn build_direct_iceberg_publish_sql(
                 .map(|c| quote_sql_ident(c))
                 .collect::<Vec<_>>()
                 .join(", ");
+            if pure_append && mode == CascadeMode::IncrementalDelta {
+                let with_prefix = match split_leading_with_clause(resolved_query_sql)? {
+                    Some((ctes, body)) => {
+                        format!("WITH {ctes},\n__gf_delta_out AS (\n  {body}\n)")
+                    }
+                    None => format!("WITH __gf_delta_out AS (\n  {resolved_query_sql}\n)"),
+                };
+                return Ok(format!(
+                    "INSERT INTO {quoted_table}\n\
+                     {with_prefix}\n\
+                     SELECT {cols} FROM __gf_delta_out WHERE {INTERNAL_WEIGHT_COL} > 0"
+                ));
+            }
             let with_prefix = match split_leading_with_clause(resolved_query_sql)? {
                 Some((ctes, body)) => format!("WITH {ctes},\n__gf_delta_out AS (\n  {body}\n),"),
                 None => format!("WITH __gf_delta_out AS (\n  {resolved_query_sql}\n),"),
@@ -1479,7 +1742,7 @@ pub(crate) enum ExecutionPublishMode<'a> {
     /// - Checked waves compute `gf_candidate`, run all `CHECK`/`ASSERT` audits, and publish only
     ///   when all blocking checks pass.
     DirectIceberg {
-        warehouse_layout: Option<&'a WarehouseLayout>,
+        warehouse: Option<&'a WarehouseStore>,
     },
 }
 
@@ -1510,13 +1773,15 @@ impl<E: FlockExecutor> CascadeOrchestrator<E> {
 
     /// Validates that a succeeded Iceberg CTAS job produced a strictly new,
     /// positive snapshot ID and atomically records GooseFlow lineage into the
-    /// local Iceberg metadata. Fails closed if the sink is remote/unreachable
+    /// configured Iceberg catalog (local directory or serverless `iceberg-s3`).
+    /// Fails closed if the sink is remote/unreachable without a matching catalog
     /// or if the job returned no new committed snapshot receipt.
     fn finalize_iceberg_publish_commit(
         &self,
         wave: &CascadeWave,
         pub_job: &FlockJobRecord,
         lineage: &IcebergLineageSummary,
+        warehouse: Option<&WarehouseStore>,
         local_table_dir: Option<&Path>,
     ) -> Result<i64> {
         let snap_id = pub_job
@@ -1545,6 +1810,18 @@ impl<E: FlockExecutor> CascadeOrchestrator<E> {
             .map(str::trim)
             .filter(|p| !p.is_empty());
 
+        if let Some(WarehouseStore::S3Cas(s3)) = warehouse {
+            if let Some(raw) = sink_path_raw {
+                s3.check_sink_path_within_warehouse(raw)?;
+            }
+            s3.commit_lineage_summary(&wave.table, snap_id, lineage)?;
+            return Ok(snap_id);
+        }
+
+        let effective_local_dir: Option<PathBuf> = local_table_dir
+            .map(Path::to_path_buf)
+            .or_else(|| warehouse.and_then(|w| w.local_table_dir(&wave.table)));
+
         let lineage_dir: Option<PathBuf> = if let Some(raw) = sink_path_raw {
             if let Some(stripped) = raw.strip_prefix("file://") {
                 let p = PathBuf::from(stripped);
@@ -1558,7 +1835,7 @@ impl<E: FlockExecutor> CascadeOrchestrator<E> {
                 Some(p)
             } else if raw.contains("://") {
                 bail!(FlockError::new(format!(
-                    "cannot commit GooseFlow Iceberg lineage summary to remote sink `{raw}` for `{}`; failing closed to prevent missing watermarks",
+                    "cannot commit GooseFlow Iceberg lineage summary to remote sink `{raw}` for `{}`; configure an `iceberg-s3` warehouse manifest or fail closed to prevent missing watermarks",
                     wave.table
                 )));
             } else {
@@ -1572,7 +1849,7 @@ impl<E: FlockExecutor> CascadeOrchestrator<E> {
                 );
                 Some(p)
             }
-        } else if let Some(dir) = local_table_dir {
+        } else if let Some(dir) = effective_local_dir {
             ensure!(
                 dir.exists(),
                 FlockError::new(format!(
@@ -1581,7 +1858,7 @@ impl<E: FlockExecutor> CascadeOrchestrator<E> {
                     wave.table
                 ))
             );
-            Some(dir.to_path_buf())
+            Some(dir)
         } else if self.workspace_dsl.is_some() {
             bail!(FlockError::new(format!(
                 "Flock publish job {} for `{}` returned no local sink_summary.target_path for committing GooseFlow Iceberg lineage; failing closed",
@@ -1601,8 +1878,8 @@ impl<E: FlockExecutor> CascadeOrchestrator<E> {
     /// Materializes a verified `gf_candidate` job output into a real Apache
     /// Iceberg table on Flock (`CREATE OR REPLACE TABLE ... USING ICEBERG`),
     /// verifies a strictly new committed snapshot ID, and atomically records
-    /// GooseFlow lineage properties into the Iceberg snapshot summary (failing
-    /// closed on remote/unreachable sinks).
+    /// GooseFlow lineage properties into the Iceberg metadata (failing
+    /// closed on remote/unreachable sinks without a matching catalog).
     pub fn publish_wave_to_iceberg(
         &self,
         wave: &CascadeWave,
@@ -1616,6 +1893,7 @@ impl<E: FlockExecutor> CascadeOrchestrator<E> {
             candidate,
             lineage,
             base_idempotency_key,
+            None,
             local_table_dir,
         )
         .map_err(|(err, _)| err)
@@ -1630,6 +1908,7 @@ impl<E: FlockExecutor> CascadeOrchestrator<E> {
         candidate: &FlockJobRecord,
         lineage: &IcebergLineageSummary,
         base_idempotency_key: &str,
+        warehouse: Option<&WarehouseStore>,
         local_table_dir: Option<&Path>,
     ) -> std::result::Result<i64, (exn::Exn<FlockError>, bool)> {
         let mut data_cols: Vec<String> = candidate
@@ -1643,9 +1922,14 @@ impl<E: FlockExecutor> CascadeOrchestrator<E> {
                 wave.mode.mode,
                 CascadeMode::IncrementalDelta | CascadeMode::IncrementalSnapshotDiff
             )
-            && let Some(dir) = local_table_dir
         {
-            data_cols = iceberg_schema_column_names(dir).map_err(|e| (e, false))?;
+            if let Some(wh) = warehouse {
+                data_cols = wh
+                    .schema_column_names(&wave.table)
+                    .map_err(|e| (e, false))?;
+            } else if let Some(dir) = local_table_dir {
+                data_cols = iceberg_schema_column_names(dir).map_err(|e| (e, false))?;
+            }
         }
 
         let publish_sql = build_iceberg_publish_sql(
@@ -1690,7 +1974,7 @@ impl<E: FlockExecutor> CascadeOrchestrator<E> {
             ));
         }
 
-        self.finalize_iceberg_publish_commit(wave, &pub_job, lineage, local_table_dir)
+        self.finalize_iceberg_publish_commit(wave, &pub_job, lineage, warehouse, local_table_dir)
             .map_err(|e| (e, false))
     }
 
@@ -1782,11 +2066,16 @@ impl<E: FlockExecutor> CascadeOrchestrator<E> {
 
             // Resolve concrete snapshot IDs for any upstream waves that just committed.
             let mut resolved_sql = wave.sql.clone();
+            let mut resolved_algebraic_sql = wave.algebraic_publish_sql.clone();
             let mut watermarks = BTreeMap::new();
             for src in &wave.pinned_sources {
                 let concrete_id = if let Some(&new_id) = committed_snaps.get(&src.table) {
-                    resolved_sql = resolved_sql
-                        .replace(&format!("${{snap:{}}}", src.table), &new_id.to_string());
+                    let placeholder = format!("${{snap:{}}}", src.table);
+                    let id_str = new_id.to_string();
+                    resolved_sql = resolved_sql.replace(&placeholder, &id_str);
+                    if let Some(ref mut alg) = resolved_algebraic_sql {
+                        *alg = alg.replace(&placeholder, &id_str);
+                    }
                     new_id
                 } else {
                     src.to_snapshot_id
@@ -1842,15 +2131,14 @@ impl<E: FlockExecutor> CascadeOrchestrator<E> {
 
             // Direct server-side Iceberg CTAS path for unchecked waves: avoids
             // routing all rows through Flock's row-capped `gf_candidate` input.
-            if let ExecutionPublishMode::DirectIceberg { warehouse_layout } = publish_mode
+            if let ExecutionPublishMode::DirectIceberg { warehouse } = publish_mode
                 && wave.checks.is_empty()
             {
-                let local_dir = warehouse_layout.and_then(|l| l.table_dir(&wave.table));
                 let direct_cols: Option<Vec<String>> = match wave.mode.mode {
                     CascadeMode::Full => Some(Vec::new()),
                     CascadeMode::IncrementalDelta | CascadeMode::IncrementalSnapshotDiff => {
-                        if let Some(dir) = local_dir.as_deref().filter(|d| d.exists()) {
-                            let cols = iceberg_schema_column_names(dir)?;
+                        if let Some(wh) = warehouse {
+                            let cols = wh.schema_column_names(&wave.table)?;
                             (!cols.is_empty() && wave.target_prev_snapshot_id.is_some())
                                 .then_some(cols)
                         } else {
@@ -1861,13 +2149,18 @@ impl<E: FlockExecutor> CascadeOrchestrator<E> {
                 };
 
                 if let Some(cols) = direct_cols {
-                    let direct_sql = build_direct_iceberg_publish_sql(
-                        &wave.table,
-                        wave.mode.mode,
-                        &resolved_sql,
-                        wave.target_prev_snapshot_id,
-                        &cols,
-                    )?;
+                    let direct_sql = if let Some(alg_sql) = resolved_algebraic_sql {
+                        alg_sql
+                    } else {
+                        build_direct_iceberg_publish_sql_with_mode(
+                            &wave.table,
+                            wave.mode.mode,
+                            &resolved_sql,
+                            wave.target_prev_snapshot_id,
+                            &cols,
+                            wave.pure_append_publish,
+                        )?
+                    };
                     let publish_req = FlockJobRequest {
                         sql: direct_sql,
                         tenant_id: Some(tenant_id),
@@ -1922,12 +2215,9 @@ impl<E: FlockExecutor> CascadeOrchestrator<E> {
                         &idempotency_key,
                         &wave.query_hash,
                     );
-                    let snap_id = match self.finalize_iceberg_publish_commit(
-                        wave,
-                        &pub_job,
-                        &lineage,
-                        local_dir.as_deref(),
-                    ) {
+                    let snap_id = match self
+                        .finalize_iceberg_publish_commit(wave, &pub_job, &lineage, warehouse, None)
+                    {
                         Ok(id) => id,
                         Err(e) => {
                             run.wall_ms = elapsed();
@@ -2040,15 +2330,15 @@ impl<E: FlockExecutor> CascadeOrchestrator<E> {
                         .map(|summary| (&record, summary, idempotency_key.as_str())),
                     published: None,
                 })?,
-                ExecutionPublishMode::DirectIceberg { warehouse_layout } => {
+                ExecutionPublishMode::DirectIceberg { warehouse } => {
                     if let Some(summary) = lineage.as_ref() {
-                        let local_dir = warehouse_layout.and_then(|l| l.table_dir(&wave.table));
                         match self.publish_wave_to_iceberg_checked(
                             wave,
                             &record,
                             summary,
                             &idempotency_key,
-                            local_dir.as_deref(),
+                            warehouse,
+                            None,
                         ) {
                             Ok(snap_id) => finish(WaveCommitContext {
                                 wave,

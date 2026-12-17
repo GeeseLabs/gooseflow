@@ -1,0 +1,549 @@
+// Copyright 2026 GooseFlow Developers
+//
+// Licensed under the Elastic License 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     https://www.elastic.co/licensing/elastic-license
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+//! Serverless S3-CAS Iceberg catalog (`iceberg-s3`) integration backed by
+//! `goose-iceberg-catalog`'s [`S3CasCatalog`] and `goose-iceberg-storage`'s
+//! [`OpendalObjectIO`].
+//!
+//! Enables GooseFlow to inspect live Iceberg snapshots, resolve table schemas,
+//! commit GooseFlow lineage properties, and advance pure-compaction watermarks
+//! directly against S3-compatible object storage (`If-None-Match` / `If-Match`
+//! CAS) with zero external REST or Glue catalog server.
+
+use std::collections::BTreeMap;
+use std::fmt;
+use std::sync::Arc;
+
+use goose_iceberg_catalog::S3CasCatalog;
+use goose_iceberg_catalog::S3CasError;
+use goose_iceberg_catalog::s3_cas::Namespace;
+use goose_iceberg_catalog::s3_cas::TableIdent;
+use goose_iceberg_spec::TableMetadata;
+use goose_iceberg_storage::OpendalObjectIO;
+use goose_iceberg_storage::S3Builder;
+use serde::Deserialize;
+use serde::Serialize;
+use serde_json::Value;
+
+use crate::cascade::IcebergLineageSummary;
+use crate::cascade::format_root_cut;
+use crate::error::FlockError;
+use crate::error::OptionExt;
+use crate::error::Result;
+use crate::error::ResultExt;
+use crate::error::bail;
+use crate::error::ensure;
+use crate::loader::iceberg_schema_column_names_from_metadata;
+
+/// Table property key recording which Iceberg snapshot ID owns the
+/// table-level `gooseflow.*` lineage properties committed via S3-CAS.
+pub const LINEAGE_SNAPSHOT_ID_PROP: &str = "gooseflow.lineage_snapshot_id";
+
+fn default_s3_namespace() -> String {
+    "main".to_owned()
+}
+
+/// Configuration for a serverless S3-CAS Iceberg catalog (`kind = "iceberg-s3"`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct S3CasCatalogConfig {
+    /// S3 warehouse root URI (e.g. `s3://warehouse/postberg`).
+    pub warehouse: String,
+    /// Default Iceberg namespace for unqualified table names (defaults to `"main"`).
+    #[serde(default = "default_s3_namespace")]
+    pub namespace: String,
+    /// Optional GooseDB catalog mount alias (e.g. `"lake"`), stripped when mapping
+    /// 3-part SQL names like `lake.public.orders` to S3-CAS `(namespace=["public"],
+    /// name="orders")`.
+    #[serde(default)]
+    pub catalog_alias: Option<String>,
+    /// Optional custom S3-compatible endpoint (e.g. `http://127.0.0.1:9000` for MinIO).
+    #[serde(default)]
+    pub endpoint: Option<String>,
+    /// AWS region (falls back to `AWS_REGION`, `AWS_DEFAULT_REGION`, or `"us-east-1"` when a
+    /// custom `endpoint` is configured).
+    #[serde(default)]
+    pub region: Option<String>,
+    /// Use path-style S3 addressing (defaults to `true` when `endpoint` is set, `false`
+    /// otherwise).
+    #[serde(default)]
+    pub path_style: Option<bool>,
+    /// Environment variable containing the AWS access key ID (defaults to `AWS_ACCESS_KEY_ID`).
+    #[serde(default)]
+    pub access_key_env: Option<String>,
+    /// Environment variable containing the AWS secret access key (defaults to
+    /// `AWS_SECRET_ACCESS_KEY`).
+    #[serde(default)]
+    pub secret_key_env: Option<String>,
+    /// Environment variable containing an optional AWS session token (defaults to
+    /// `AWS_SESSION_TOKEN`).
+    #[serde(default)]
+    pub session_token_env: Option<String>,
+}
+
+/// Serverless S3-CAS Iceberg warehouse client for snapshot introspection and
+/// atomic lineage / watermark commits.
+#[derive(Clone)]
+pub struct S3CasWarehouse {
+    catalog: Arc<S3CasCatalog>,
+    default_namespace: Namespace,
+    catalog_alias: Option<String>,
+    configured_idents: BTreeMap<String, TableIdent>,
+}
+
+impl fmt::Debug for S3CasWarehouse {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("S3CasWarehouse")
+            .field("warehouse", &self.catalog.warehouse())
+            .field("default_namespace", &self.default_namespace)
+            .field("catalog_alias", &self.catalog_alias)
+            .field("configured_idents", &self.configured_idents)
+            .finish()
+    }
+}
+
+fn read_env_credential(explicit_var: Option<&str>, default_var: &str) -> Result<Option<String>> {
+    match explicit_var {
+        Some(var) => {
+            let trimmed = var.trim();
+            ensure!(
+                !trimmed.is_empty(),
+                FlockError::new("iceberg-s3 credential env var name cannot be empty")
+            );
+            let value = std::env::var(trimmed).or_raise(|| {
+                FlockError::new(format!(
+                    "reading iceberg-s3 credential from env `{trimmed}`"
+                ))
+            })?;
+            ensure!(
+                !value.is_empty(),
+                FlockError::new(format!("iceberg-s3 credential env `{trimmed}` is empty"))
+            );
+            Ok(Some(value))
+        }
+        None => match std::env::var(default_var) {
+            Ok(v) if !v.is_empty() => Ok(Some(v)),
+            _ => Ok(None),
+        },
+    }
+}
+
+fn parse_namespace_str(raw: &str) -> Result<Namespace> {
+    let trimmed = raw.trim();
+    ensure!(
+        !trimmed.is_empty(),
+        FlockError::new("iceberg-s3 namespace cannot be empty")
+    );
+    let levels: Vec<&str> = trimmed.split('.').map(str::trim).collect();
+    ensure!(
+        levels.iter().all(|seg| !seg.is_empty()),
+        FlockError::new(format!(
+            "invalid iceberg-s3 namespace `{raw}`: empty namespace segment"
+        ))
+    );
+    Namespace::new(levels)
+        .map_err(|e| FlockError::new(format!("invalid iceberg-s3 namespace `{raw}`: {e}")).into())
+}
+
+/// Parses a SQL or warehouse table reference into an S3-CAS [`TableIdent`].
+///
+/// Supports:
+/// - 1-part (`orders`) -> `(default_namespace, "orders")`
+/// - 2-part (`public.orders`) -> `(Namespace(["public"]), "orders")`
+/// - 3-part (`lake.public.orders`) with `catalog_alias = Some("lake")` -> `(Namespace(["public"]),
+///   "orders")`
+/// - Multi-level namespaces (`org.analytics.orders`) when no catalog alias matches.
+pub fn parse_s3_cas_table_ident(
+    raw: &str,
+    default_namespace: &Namespace,
+    catalog_alias: Option<&str>,
+) -> Result<TableIdent> {
+    let trimmed = raw.trim();
+    ensure!(
+        !trimmed.is_empty(),
+        FlockError::new("iceberg-s3 table name cannot be empty")
+    );
+    ensure!(
+        !trimmed.contains('/') && !trimmed.contains('\\'),
+        FlockError::new(format!(
+            "invalid iceberg-s3 table identifier `{raw}`: expected dot-separated `table` or `namespace.table` (not a filesystem path)"
+        ))
+    );
+    let mut parts: Vec<&str> = trimmed.split('.').map(str::trim).collect();
+    ensure!(
+        parts.iter().all(|seg| !seg.is_empty()),
+        FlockError::new(format!(
+            "invalid iceberg-s3 table identifier `{raw}`: empty identifier segment"
+        ))
+    );
+    if let Some(alias) = catalog_alias
+        && parts.len() >= 2
+        && parts[0].eq_ignore_ascii_case(alias)
+    {
+        parts.remove(0);
+    }
+    let (ns, table_name) = if parts.len() == 1 {
+        (default_namespace.clone(), parts[0])
+    } else {
+        let table_name = parts.pop().ok_or_raise(|| {
+            FlockError::new(format!("invalid iceberg-s3 table identifier `{raw}`"))
+        })?;
+        let ns = Namespace::new(parts).map_err(|e| {
+            FlockError::new(format!("invalid iceberg-s3 namespace in `{raw}`: {e}"))
+        })?;
+        (ns, table_name)
+    };
+    TableIdent::new(ns, table_name).map_err(|e| {
+        FlockError::new(format!("invalid iceberg-s3 table identifier `{raw}`: {e}")).into()
+    })
+}
+
+impl S3CasWarehouse {
+    /// Opens a serverless S3-CAS Iceberg warehouse from configuration and optional
+    /// explicit SQL-name -> `TableIdent` overrides (`sources` / `tables`).
+    pub fn open(
+        cfg: &S3CasCatalogConfig,
+        configured_tables: &BTreeMap<String, String>,
+    ) -> Result<Self> {
+        let warehouse = cfg.warehouse.trim().trim_end_matches('/');
+        ensure!(
+            warehouse.starts_with("s3://"),
+            FlockError::new(format!(
+                "iceberg-s3 catalog requires an `s3://` warehouse URI, got `{}`",
+                cfg.warehouse
+            ))
+        );
+        let default_namespace = parse_namespace_str(&cfg.namespace)?;
+        let catalog_alias = cfg
+            .catalog_alias
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+
+        let endpoint = cfg
+            .endpoint
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+            .or_else(|| {
+                std::env::var("AWS_ENDPOINT_URL")
+                    .ok()
+                    .map(|v| v.trim().to_owned())
+                    .filter(|v| !v.is_empty())
+            });
+
+        let region = cfg
+            .region
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+            .or_else(|| {
+                std::env::var("AWS_REGION")
+                    .ok()
+                    .or_else(|| std::env::var("AWS_DEFAULT_REGION").ok())
+                    .map(|v| v.trim().to_owned())
+                    .filter(|v| !v.is_empty())
+            })
+            .or_else(|| endpoint.as_ref().map(|_| "us-east-1".to_owned()))
+            .ok_or_raise(|| {
+                FlockError::new(
+                    "iceberg-s3 catalog requires `region` in warehouse config or `AWS_REGION` in environment",
+                )
+            })?;
+
+        let access_key = read_env_credential(cfg.access_key_env.as_deref(), "AWS_ACCESS_KEY_ID")?;
+        let secret_key =
+            read_env_credential(cfg.secret_key_env.as_deref(), "AWS_SECRET_ACCESS_KEY")?;
+        let session_token =
+            read_env_credential(cfg.session_token_env.as_deref(), "AWS_SESSION_TOKEN")?;
+
+        let mut builder = S3Builder::default().region(&region);
+        if let Some(ep) = &endpoint {
+            builder = builder.endpoint(ep);
+        }
+        let use_path_style = cfg.path_style.unwrap_or(endpoint.is_some());
+        if !use_path_style {
+            builder = builder.enable_virtual_host_style();
+        }
+        if let (Some(ak), Some(sk)) = (access_key.as_deref(), secret_key.as_deref()) {
+            builder = builder
+                .disable_config_load()
+                .disable_ec2_metadata()
+                .access_key_id(ak)
+                .secret_access_key(sk);
+            if let Some(tok) = session_token.as_deref() {
+                builder = builder.session_token(tok);
+            }
+        } else if access_key.is_some() || secret_key.is_some() {
+            bail!(FlockError::new(
+                "iceberg-s3 catalog requires both access key and secret key when static credentials are provided"
+            ));
+        }
+
+        let io = Arc::new(OpendalObjectIO::s3(warehouse, builder).map_err(|e| {
+            FlockError::new(format!(
+                "opening iceberg-s3 storage for `{warehouse}`: {e:#}"
+            ))
+        })?);
+        let catalog = S3CasCatalog::new(warehouse, io).map_err(|e| {
+            FlockError::new(format!(
+                "initializing iceberg-s3 catalog for `{warehouse}`: {e:#}"
+            ))
+        })?;
+
+        let mut configured_idents = BTreeMap::new();
+        for (sql_name, target) in configured_tables {
+            let ident = parse_s3_cas_table_ident(target, &default_namespace, None)?;
+            configured_idents.insert(sql_name.clone(), ident);
+        }
+
+        Ok(Self {
+            catalog: Arc::new(catalog),
+            default_namespace,
+            catalog_alias,
+            configured_idents,
+        })
+    }
+
+    /// Wraps an already-constructed [`S3CasCatalog`] (useful for hermetic
+    /// in-memory or custom `CasObjectStore` tests).
+    pub fn from_catalog(
+        catalog: S3CasCatalog,
+        default_namespace: Namespace,
+        catalog_alias: Option<String>,
+        configured_idents: BTreeMap<String, TableIdent>,
+    ) -> Self {
+        Self {
+            catalog: Arc::new(catalog),
+            default_namespace,
+            catalog_alias,
+            configured_idents,
+        }
+    }
+
+    /// Canonical warehouse URI (without trailing slash).
+    pub fn warehouse(&self) -> &str {
+        self.catalog.warehouse()
+    }
+
+    /// Underlying [`S3CasCatalog`] handle.
+    pub fn catalog(&self) -> &S3CasCatalog {
+        &self.catalog
+    }
+
+    /// Explicitly configured SQL table names from `warehouse.json`.
+    pub fn configured_table_names(&self) -> Vec<String> {
+        self.configured_idents.keys().cloned().collect()
+    }
+
+    /// Returns whether `table` was explicitly listed in `warehouse.json`.
+    pub fn is_explicitly_configured(&self, table: &str) -> bool {
+        self.configured_idents.contains_key(table)
+            || self
+                .configured_idents
+                .keys()
+                .any(|k| k.eq_ignore_ascii_case(table))
+    }
+
+    /// Resolves a SQL table name to its S3-CAS [`TableIdent`].
+    pub fn resolve_ident(&self, table: &str) -> Result<TableIdent> {
+        if let Some(ident) = self.configured_idents.get(table) {
+            return Ok(ident.clone());
+        }
+        if let Some((_, ident)) = self
+            .configured_idents
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case(table))
+        {
+            return Ok(ident.clone());
+        }
+        parse_s3_cas_table_ident(
+            table,
+            &self.default_namespace,
+            self.catalog_alias.as_deref(),
+        )
+    }
+
+    /// Verifies that a remote sink path returned by Flock belongs to this
+    /// configured S3-CAS warehouse (failing closed on cross-warehouse writes).
+    pub fn check_sink_path_within_warehouse(&self, sink_path: &str) -> Result<()> {
+        let wh = self.warehouse().trim_end_matches('/');
+        let normalized = sink_path.trim().trim_end_matches('/');
+        let within = normalized == wh
+            || normalized
+                .strip_prefix(wh)
+                .is_some_and(|rest| rest.starts_with('/'));
+        ensure!(
+            within,
+            FlockError::new(format!(
+                "Flock publish sink path `{sink_path}` is outside configured iceberg-s3 warehouse `{wh}`; failing closed"
+            ))
+        );
+        Ok(())
+    }
+
+    /// Reads the current committed Iceberg metadata JSON for `table`, or `None`
+    /// if the table has not been created yet.
+    pub fn load_table_metadata(&self, table: &str) -> Result<Option<Value>> {
+        let ident = self.resolve_ident(table)?;
+        match self.catalog.load_table(&ident) {
+            Ok(loaded) => Ok(Some(loaded.metadata.json().clone())),
+            Err(err)
+                if matches!(
+                    err.downcast_ref::<S3CasError>(),
+                    Some(S3CasError::TableNotFound(_))
+                ) =>
+            {
+                Ok(None)
+            }
+            Err(err) => bail!(FlockError::new(format!(
+                "loading iceberg-s3 table `{table}` ({ident}): {err:#}"
+            ))),
+        }
+    }
+
+    /// Extracts active column names from the current Iceberg schema of `table`.
+    pub fn schema_column_names(&self, table: &str) -> Result<Vec<String>> {
+        let Some(meta) = self.load_table_metadata(table)? else {
+            return Ok(Vec::new());
+        };
+        Ok(iceberg_schema_column_names_from_metadata(&meta))
+    }
+
+    /// Atomically commits GooseFlow lineage properties (`gooseflow.*`) into the
+    /// table's Iceberg metadata properties via S3-CAS (`If-Match: <etag>`),
+    /// anchored to `expected_snapshot_id` via `gooseflow.lineage_snapshot_id`
+    /// without mutating immutable published snapshots.
+    pub fn commit_lineage_summary(
+        &self,
+        table: &str,
+        expected_snapshot_id: i64,
+        lineage: &IcebergLineageSummary,
+    ) -> Result<()> {
+        let mut updates = lineage.properties.clone();
+        updates.insert(
+            LINEAGE_SNAPSHOT_ID_PROP.to_owned(),
+            expected_snapshot_id.to_string(),
+        );
+        self.commit_table_properties(table, expected_snapshot_id, &updates)
+    }
+
+    /// Atomically updates GooseFlow watermarks on a pure compaction-only NOOP
+    /// advance via S3-CAS (`If-Match: <etag>`), failing closed if the current
+    /// snapshot ID no longer matches `expected_snapshot_id`.
+    pub fn advance_watermark_metadata(
+        &self,
+        table: &str,
+        expected_snapshot_id: i64,
+        upstream_watermarks: &BTreeMap<String, i64>,
+        root_cut: &BTreeMap<String, i64>,
+        query_hash: &str,
+    ) -> Result<()> {
+        let mut updates = BTreeMap::from([
+            (
+                LINEAGE_SNAPSHOT_ID_PROP.to_owned(),
+                expected_snapshot_id.to_string(),
+            ),
+            (
+                "gooseflow.upstream_watermarks".to_owned(),
+                format_root_cut(upstream_watermarks),
+            ),
+            ("gooseflow.root_cut".to_owned(), format_root_cut(root_cut)),
+        ]);
+        if !query_hash.is_empty() {
+            updates.insert("gooseflow.query_hash".to_owned(), query_hash.to_owned());
+        }
+        self.commit_table_properties(table, expected_snapshot_id, &updates)
+    }
+
+    fn commit_table_properties(
+        &self,
+        table: &str,
+        expected_snapshot_id: i64,
+        updates: &BTreeMap<String, String>,
+    ) -> Result<()> {
+        let ident = self.resolve_ident(table)?;
+        let loaded = self.catalog.load_table(&ident).map_err(|e| {
+            FlockError::new(format!(
+                "loading iceberg-s3 table `{table}` ({ident}) for lineage commit: {e:#}"
+            ))
+        })?;
+        let mut meta = loaded.metadata.json().clone();
+        let actual_snap_id = meta
+            .get("current-snapshot-id")
+            .and_then(Value::as_i64)
+            .filter(|&id| id > 0)
+            .ok_or_raise(|| {
+                FlockError::new(format!(
+                    "iceberg-s3 table `{table}` ({ident}) has no committed current-snapshot-id"
+                ))
+            })?;
+        ensure!(
+            actual_snap_id == expected_snapshot_id,
+            FlockError::new(format!(
+                "iceberg-s3 snapshot mismatch for `{table}` ({ident}): expected {expected_snapshot_id}, found {actual_snap_id}"
+            ))
+        );
+
+        let now_ms = crate::current_utc_ms();
+        let prev_ts = meta
+            .get("last-updated-ms")
+            .and_then(Value::as_i64)
+            .unwrap_or(now_ms);
+        let next_ts = now_ms.max(prev_ts.saturating_add(1));
+
+        let root_obj = meta
+            .as_object_mut()
+            .ok_or_raise(|| FlockError::new("Iceberg metadata root is not a JSON object"))?;
+        {
+            let props = root_obj
+                .entry("properties")
+                .or_insert_with(|| Value::Object(serde_json::Map::new()))
+                .as_object_mut()
+                .ok_or_raise(|| {
+                    FlockError::new("Iceberg metadata `properties` is not a JSON object")
+                })?;
+            for (k, v) in updates {
+                props.insert(k.clone(), Value::String(v.clone()));
+            }
+        }
+        root_obj.insert("last-updated-ms".to_owned(), Value::from(next_ts));
+        let meta_log = root_obj
+            .entry("metadata-log")
+            .or_insert_with(|| Value::Array(Vec::new()));
+        if let Some(arr) = meta_log.as_array_mut() {
+            arr.push(serde_json::json!({
+                "timestamp-ms": prev_ts,
+                "metadata-file": loaded.pointer.metadata_location,
+            }));
+        }
+
+        let validated = TableMetadata::validate(meta).map_err(|e| {
+            FlockError::new(format!(
+                "validating updated iceberg-s3 metadata for `{table}` ({ident}): {e:#}"
+            ))
+        })?;
+        self.catalog
+            .commit_table(&ident, &loaded.etag, &validated)
+            .map_err(|e| {
+                FlockError::new(format!(
+                    "committing iceberg-s3 lineage for `{table}` ({ident}): {e:#}"
+                ))
+            })?;
+        Ok(())
+    }
+}

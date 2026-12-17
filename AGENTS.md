@@ -1,12 +1,13 @@
 # AGENTS.md — GooseFlow Engineering Guide
 
-**GooseFlow** (`https://github.com/GeeseLabs/gooseflow`, `Elastic-2.0`) is the incremental Dynamic Tables control plane and IVM orchestrator over Apache Iceberg v2/v3, designed to run as a thin **Flock Client** delegating compute to GooseDB / Flock.
+**GooseFlow** (`https://github.com/GeeseLabs/gooseflow`, `Elastic-2.0`) is the incremental Flow Tables control plane and IVM orchestrator over Apache Iceberg v2/v3, designed to run as a thin **Flock Client** delegating compute to GooseDB / Flock.
 
 ## Architecture & Anti-Drift Rules
 
 - **Compute belongs in GooseDB / Flock**: Execute both full and incremental refreshes via GooseDB / Flock using standard SQL + `_weight` Z-set rewrites over Apache Iceberg snapshots.
-- **Thin Control Plane**: Keep GooseFlow focused on `gooseflow-flock` (SQL `CREATE DYNAMIC TABLE` models, DT-on-DT cascading DAG & diamond-consistent root-cut planning, `_weight` Z-set rewrites, `TARGET_LAG` scheduling, and Flock `/api/v1/jobs` dispatch) and `gooseflow-plan` (cost model and offline discrete-event simulation).
-- **Zero Duplicate Catalog/Credential Stacks**: Reuse Flock / `Goosefile` configuration and standard Iceberg metadata rather than introducing parallel storage or object-store clients.
+- **Thin Control Plane**: Keep GooseFlow focused on `gooseflow-flock` (SQL `CREATE FLOW TABLE` models, cascading DAG & diamond-consistent root-cut planning, `_weight` Z-set rewrites, `FRESHNESS` scheduling, local & serverless `iceberg-s3` (`S3CasCatalog`) metadata/lineage commits, and Flock `/api/v1/jobs` dispatch) and `gooseflow-plan` (cost model and offline discrete-event simulation).
+- **Zero Duplicate Catalog/Credential Stacks**: Reuse `goose-iceberg` (`S3CasCatalog`), Flock / `Goosefile` configuration, and standard Iceberg metadata rather than introducing parallel storage or catalog protocols.
+- **Test Layout**: Keep all unit and integration tests under `crates/*/tests/`; never place `#[cfg(test)]` blocks inside `crates/*/src/`.
 
 ## Toolchain & Crate Conventions
 

@@ -1,4 +1,5 @@
 # GooseDB workspace declaration for GooseFlow examples.
-# To attach an external catalog or remote warehouse, add a `mount` declaration, e.g.:
-#   mount lake iceberg "s3://my-bucket/warehouse";
-use main;
+# To attach an external catalog or serverless S3-CAS warehouse, add a [catalogs.<alias>] table,
+# e.g. see examples/iceberg-s3/Goosefile.toml.
+[defaults]
+use = "main"

@@ -90,13 +90,12 @@ struct EmbeddedFlockExecutor {
 impl EmbeddedFlockExecutor {
     fn new(warehouse_dir: PathBuf) -> Self {
         let mut ctx = SessionContext::new();
-        ctx.apply_workspace_dsl(
+        ctx.apply_workspace_text(
             &format!(
-                r#"mount main directory "{}"; use main"#,
+                "[defaults]\nuse = \"main\"\n\n[catalogs.main]\ntype = \"directory\"\nuri = \"{}\"\nread_only = false\n",
                 warehouse_dir.to_string_lossy().replace('\\', "\\\\")
             ),
-            goose_io::workspace::WorkspaceParseMode::Interactive,
-            goose_io::workspace::WorkspacePosture::TrustedHost,
+            goose_io::workspace::TrustPosture::TrustedHost,
         )
         .expect("mount local warehouse directory");
         Self {
@@ -295,7 +294,7 @@ fn batches(schema: &Schema, rows: &Data) -> Vec<RowVector> {
         .enumerate()
         .map(|(i, f)| {
             let values: Vec<_> = rows.iter().map(|r| r[i].clone()).collect();
-            Arc::new(Vector::from_scalars(&f.data_type, &values).unwrap())
+            Vector::from_scalars(&f.data_type, &values).unwrap()
         })
         .collect();
     vec![RowVector::new(Arc::new(schema.clone()), vs).unwrap()]
@@ -1821,12 +1820,14 @@ fn codex_p2_regressions_ast_quoting_self_join_cte_shadow_and_retry_key() -> Resu
                         parent_snapshot_id: None,
                         transition: UpstreamTransition::IncrementalDelta,
                         estimated_change_pct: 10,
+                        ..Default::default()
                     },
                     SnapshotSummaryEntry {
                         snapshot_id: 2,
                         parent_snapshot_id: Some(1),
                         transition: UpstreamTransition::IncrementalDelta,
                         estimated_change_pct: 10,
+                        ..Default::default()
                     },
                 ],
                 ..Default::default()
@@ -1843,6 +1844,7 @@ fn codex_p2_regressions_ast_quoting_self_join_cte_shadow_and_retry_key() -> Resu
                     parent_snapshot_id: Some(15),
                     transition: UpstreamTransition::IncrementalDelta,
                     estimated_change_pct: 10,
+                    ..Default::default()
                 }],
                 query_hash: Some(pc_models[0].query_hash()),
                 ..Default::default()

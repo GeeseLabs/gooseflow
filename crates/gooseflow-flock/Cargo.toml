@@ -25,6 +25,9 @@ version.workspace = true
 
 [dependencies]
 exn.workspace = true
+goose-iceberg-catalog.workspace = true
+goose-iceberg-spec.workspace = true
+goose-iceberg-storage.workspace = true
 gooseflow-plan.workspace = true
 jiff.workspace = true
 serde.workspace = true

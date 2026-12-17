@@ -235,15 +235,14 @@ On cloud object storage (S3 Standard, 100 GB–10 TB), skipping untouched Parque
 
 ```text
 crates/
-├── gooseflow-zset/     # Exact Z-set multiset algebra, row keys, linear/bilinear DBSP operators
-├── gooseflow-plan/     # Flow Table DAG definitions, REFRESH_MODE=AUTO cost & operator planner
-├── gooseflow-flock/    # Flock Client SQL AST parser, Z-set IVM rewriter, Iceberg lineage & controller
+├── gooseflow-plan/     # Flow Table DAG definitions, REFRESH_MODE=AUTO cost & operator planner, offline simulator
+├── gooseflow-flock/    # Flock Client SQL AST parser, Z-set IVM rewriter, local & iceberg-s3 CAS lineage, controller
 └── gooseflow-cli/      # CLI for validating, planning, refreshing, operating, and simulating Flow Tables
 ```
 
-### Shared GeeseLabs Iceberg Crate Strategy (Copy-First → Extract)
+### Shared Iceberg Catalog Integration
 
-During Phase 1 active development, `gooseflow-iceberg` starts as a self-contained crate (adopting hardened patterns from `postberg-iceberg`) to avoid cross-repository release bottlenecks while both Postberg Milestone 2 and GooseFlow Phase 1 iterate rapidly. Once the Iceberg v2/v3 metadata, manifest, Puffin DV, and snapshot-lineage interfaces stabilize across `GooseDB`, `Postberg`, and `GooseFlow`, they will be unified into a shared sans-IO GeeseLabs org-level Iceberg crate.
+GooseFlow integrates `GeeseLabs/goose-iceberg` (`goose-iceberg-catalog`, `goose-iceberg-spec`, `goose-iceberg-storage`) directly for serverless S3-CAS (`iceberg-s3`) catalog introspection and atomic `If-Match` lineage/watermark commits, sharing the exact same on-S3 pointer layout as Postberg and GooseDB with zero external REST or Glue catalog servers.
 
 ---
 

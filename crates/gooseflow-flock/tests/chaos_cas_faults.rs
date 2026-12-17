@@ -443,25 +443,24 @@ fn fault_injection_transport_timeout_vs_terminal_failure_and_post_ctas_recovery(
 
     let wh = tempfile::tempdir().unwrap();
     let mut ctx = SessionContext::new();
-    ctx.apply_workspace_dsl(
+    ctx.apply_workspace_text(
         &format!(
-            r#"mount main directory "{}"; use main"#,
+            "[defaults]\nuse = \"main\"\n\n[catalogs.main]\ntype = \"directory\"\nuri = \"{}\"\nread_only = false\n",
             wh.path().to_string_lossy().replace('\\', "\\\\")
         ),
-        goose_io::workspace::WorkspaceParseMode::Interactive,
-        goose_io::workspace::WorkspacePosture::TrustedHost,
+        goose_io::workspace::TrustPosture::TrustedHost,
     )
     .unwrap();
     let schema = Schema::new(vec![Field::new("id", DataType::Int64, false)]);
     let batch = RowVector::new(
         Arc::new(schema.clone()),
-        vec![Arc::new(
+        vec![
             Vector::from_scalars(
                 &DataType::Int64,
                 &[ScalarValue::Int64(1), ScalarValue::Int64(2)],
             )
             .unwrap(),
-        )],
+        ],
     )
     .unwrap();
     let orders_dir = wh.path().join("orders");
@@ -627,13 +626,12 @@ fn chaos_multi_compaction_recovery_external_overwrite_and_fail_closed_sinks() ->
     //    recovered!
     let dir = tempfile::tempdir().unwrap();
     let mut ctx = SessionContext::new();
-    ctx.apply_workspace_dsl(
+    ctx.apply_workspace_text(
         &format!(
-            r#"mount main directory "{}"; use main"#,
+            "[defaults]\nuse = \"main\"\n\n[catalogs.main]\ntype = \"directory\"\nuri = \"{}\"\nread_only = false\n",
             dir.path().to_string_lossy().replace('\\', "\\\\")
         ),
-        goose_io::workspace::WorkspaceParseMode::Interactive,
-        goose_io::workspace::WorkspacePosture::TrustedHost,
+        goose_io::workspace::TrustPosture::TrustedHost,
     )
     .unwrap();
     let schema = Schema::new(vec![Field::new("id", DataType::Int64, false)]);
@@ -641,9 +639,7 @@ fn chaos_multi_compaction_recovery_external_overwrite_and_fail_closed_sinks() ->
         let scalars: Vec<_> = vals.iter().copied().map(ScalarValue::Int64).collect();
         RowVector::new(
             Arc::new(schema.clone()),
-            vec![Arc::new(
-                Vector::from_scalars(&DataType::Int64, &scalars).unwrap(),
-            )],
+            vec![Vector::from_scalars(&DataType::Int64, &scalars).unwrap()],
         )
         .unwrap()
     };

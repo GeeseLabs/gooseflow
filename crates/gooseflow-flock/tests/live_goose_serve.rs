@@ -378,7 +378,11 @@ fn live_goose_serve_examples_cli_end_to_end() -> Result<()> {
         return Ok(());
     };
     let root = workspace_root();
-    let gf_bin = root.join("target/debug/gooseflow");
+    let gf_bin = std::env::var("GOOSEFLOW_BIN")
+        .ok()
+        .map(|s| PathBuf::from(s.trim()))
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| root.join("target/debug/gooseflow"));
     if !gf_bin.is_file() {
         eprintln!(
             "skipping CLI subprocess check (`{}` not built; build with `cargo build -p gooseflow-cli`)",

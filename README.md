@@ -1,9 +1,5 @@
 # GooseFlow
 
-> [!WARNING]
-> **Work in Progress — Early Development (Not Production Ready).**
-> GooseFlow is under active construction. End-to-end Iceberg materialization, Flock protocol execution, incremental rewrite correctness, and CLI ergonomics are actively being completed and hardened. APIs, CLI flags, SQL syntax, and on-disk state formats may change without notice.
-
 **Incremental dataflow and Flow Tables over Apache Iceberg.**
 
 GooseFlow maintains declarative, continuously refreshed materialized views (**Flow Tables**) directly on open **Apache Iceberg v2/v3** tables. It pairs a narrow, mathematically exact **DBSP Z-set incremental engine** with an automatic **cost- and operator-driven full-refresh fallback** (`REFRESH_MODE = AUTO`), closing the open-lakehouse loop:
@@ -32,9 +28,24 @@ PostgreSQL / ETL  ──▶  Postberg (CDC)  ──▶  Apache Iceberg v2/v3
    - **Automatic Full Refresh fallback** for unsupported operators (`WINDOW`, `AVG`/`MIN`/`MAX`, `DISTINCT`, outer joins, `LIMIT`/`OFFSET`/`FETCH`, volatile functions, floating-point columns, subqueries, self-joins, `HAVING`) or high-churn full replacements.
 5. **Cascading Flow Table DAGs**: Flow Tables can consume other Flow Tables in topological order with `FRESHNESS = DOWNSTREAM` inheritance and diamond `CONSISTENT_ROOT_CUT` coordination.
 
+## Quickstart
+
+Build the CLI from source (Rust 1.98+):
+
+```bash
+cargo build --release -p gooseflow-cli
+./target/release/gooseflow --help
+```
+
+Or install it onto your `PATH`:
+
+```bash
+cargo install --path crates/gooseflow-cli
+```
+
 ## Flock Client CLI
 
-GooseFlow is a lightweight **Flock Client** that parses declarative `CREATE FLOW TABLE` SQL models, plans cascading Flow Table waves with diamond-consistent root cuts and `DOWNSTREAM` freshness/priority inheritance, rewrites incremental signed Z-set deltas, and dispatches execution to `goose serve` (`/api/v1/jobs`).
+GooseFlow is a lightweight **Flock Client** that parses declarative `CREATE FLOW TABLE` SQL models, plans cascading Flow Table waves with diamond-consistent root cuts and `DOWNSTREAM` freshness/priority inheritance, rewrites incremental signed Z-set deltas, and dispatches execution to `goose serve` (`/api/v1/jobs`). It supports both **local Iceberg warehouses** and **serverless S3-CAS (`iceberg-s3`) catalogs** powered by `GeeseLabs/goose-iceberg` (zero external REST or Glue catalog server required).
 
 ```text
 gooseflow flock validate examples/models.sql --goosefile examples/Goosefile
@@ -48,7 +59,7 @@ gooseflow flock resume examples/models.sql clean_orders --catalog-state state.js
 gooseflow simulate examples/scenario.json
 ```
 
-All commands emit structured JSON to stdout and diagnostics to stderr. Run `gooseflow --help`, `gooseflow --version`, or `gooseflow flock <subcommand> --help` for full flag details. See [examples/README.md](examples/README.md) for a complete runnable end-to-end walkthrough against `goose serve`.
+All commands emit structured JSON to stdout and diagnostics to stderr. Run `gooseflow --help`, `gooseflow --version`, or `gooseflow flock <subcommand> --help` for full flag details. See [examples/README.md](examples/README.md) for a local `goose serve` walkthrough, or [examples/iceberg-s3/README.md](examples/iceberg-s3/README.md) for the serverless `PostgreSQL 16 -> Postberg (iceberg-s3) -> GooseFlow -> GooseDB` end-to-end guide.
 
 ### Declarative Flow Tables & Pre-Publication Quality Checks
 

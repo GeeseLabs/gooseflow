@@ -41,10 +41,13 @@ disallowed_types = "deny"
 
 [workspace.dependencies]
 exn = "0.4.0-rc.1"
-goose-dataframe = { git = "https://github.com/GeeseLabs/GooseDB", rev = "370462d936054538aa5f5e4b327d6c570881cf9e" }
-goose-io = { git = "https://github.com/GeeseLabs/GooseDB", rev = "370462d936054538aa5f5e4b327d6c570881cf9e" }
-goose-ir = { git = "https://github.com/GeeseLabs/GooseDB", rev = "370462d936054538aa5f5e4b327d6c570881cf9e" }
-goose-vector = { git = "https://github.com/GeeseLabs/GooseDB", rev = "370462d936054538aa5f5e4b327d6c570881cf9e" }
+goose-dataframe = { git = "https://github.com/GeeseLabs/GooseDB", rev = "75ac97aae2724b57f89f95d2aa33705be454cbe0" }
+goose-iceberg-catalog = { git = "https://github.com/GeeseLabs/goose-iceberg.git", rev = "468e2ed29de58a074ef9179ff24f13b5eaab0628", default-features = false }
+goose-iceberg-spec = { git = "https://github.com/GeeseLabs/goose-iceberg.git", rev = "468e2ed29de58a074ef9179ff24f13b5eaab0628" }
+goose-iceberg-storage = { git = "https://github.com/GeeseLabs/goose-iceberg.git", rev = "468e2ed29de58a074ef9179ff24f13b5eaab0628" }
+goose-io = { git = "https://github.com/GeeseLabs/GooseDB", rev = "75ac97aae2724b57f89f95d2aa33705be454cbe0" }
+goose-ir = { git = "https://github.com/GeeseLabs/GooseDB", rev = "75ac97aae2724b57f89f95d2aa33705be454cbe0" }
+goose-vector = { git = "https://github.com/GeeseLabs/GooseDB", rev = "75ac97aae2724b57f89f95d2aa33705be454cbe0" }
 gooseflow-flock = { path = "crates/gooseflow-flock", version = "0.1.0" }
 gooseflow-plan = { path = "crates/gooseflow-plan", version = "0.1.0" }
 jiff = { version = "1", default-features = false, features = ["std"] }

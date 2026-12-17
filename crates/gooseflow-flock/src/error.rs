@@ -17,6 +17,7 @@
 use std::fmt;
 
 pub use exn::Exn;
+pub use exn::Frame;
 pub use exn::OptionExt;
 pub use exn::ResultExt;
 pub use exn::bail;

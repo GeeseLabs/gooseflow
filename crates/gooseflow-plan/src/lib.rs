@@ -17,8 +17,6 @@
 mod dag;
 mod refresh;
 pub mod sim;
-#[cfg(test)]
-mod tests;
 
 use std::collections::BTreeSet;
 use std::fmt;

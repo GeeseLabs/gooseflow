@@ -19,6 +19,28 @@ ignore = ["RUSTSEC-2023-0071"]
 
 [licenses]
 allow = ["Apache-2.0", "MIT", "Unicode-3.0"]
+# Rustls and its trust roots (pulled via goose-iceberg-storage / opendal S3 transport).
+exceptions = [
+  { crate = "aws-lc-rs", allow = [
+    "ISC",
+  ] },
+  { crate = "aws-lc-sys", allow = [
+    "ISC",
+    "BSD-3-Clause",
+  ] },
+  { crate = "rustls-webpki", allow = [
+    "ISC",
+  ] },
+  { crate = "subtle", allow = [
+    "BSD-3-Clause",
+  ] },
+  { crate = "untrusted", allow = [
+    "ISC",
+  ] },
+  { crate = "webpki-root-certs", allow = [
+    "CDLA-Permissive-2.0",
+  ] },
+]
 
 [licenses.private]
 ignore = true

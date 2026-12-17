@@ -100,13 +100,12 @@ struct EmbeddedFlockExecutor {
 impl EmbeddedFlockExecutor {
     fn new(warehouse_dir: PathBuf) -> Self {
         let mut ctx = SessionContext::new();
-        ctx.apply_workspace_dsl(
+        ctx.apply_workspace_text(
             &format!(
-                r#"mount main directory "{}"; use main"#,
+                "[defaults]\nuse = \"main\"\n\n[catalogs.main]\ntype = \"directory\"\nuri = \"{}\"\nread_only = false\n",
                 warehouse_dir.to_string_lossy().replace('\\', "\\\\")
             ),
-            goose_io::workspace::WorkspaceParseMode::Interactive,
-            goose_io::workspace::WorkspacePosture::TrustedHost,
+            goose_io::workspace::TrustPosture::TrustedHost,
         )
         .expect("mount local warehouse directory");
         Self {
@@ -271,7 +270,7 @@ fn batches(schema: &Schema, rows: &Data) -> Vec<RowVector> {
         .enumerate()
         .map(|(i, f)| {
             let values: Vec<_> = rows.iter().map(|r| r[i].clone()).collect();
-            Arc::new(Vector::from_scalars(&f.data_type, &values).unwrap())
+            Vector::from_scalars(&f.data_type, &values).unwrap()
         })
         .collect();
     vec![RowVector::new(Arc::new(schema.clone()), vs).unwrap()]

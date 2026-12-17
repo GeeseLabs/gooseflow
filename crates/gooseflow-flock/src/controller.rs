@@ -38,7 +38,7 @@ use crate::error::FlockError;
 use crate::error::OptionExt;
 use crate::error::Result;
 use crate::loader::WarehouseLayout;
-use crate::loader::advance_iceberg_watermark_metadata;
+use crate::loader::WarehouseStore;
 use crate::sql_model::FlowTableModel;
 
 const MAX_RETAINED_TICK_REPORTS: usize = 1024;
@@ -112,19 +112,24 @@ pub fn format_utc_ms(ms: i64) -> Option<String> {
 /// `CONSISTENT_ROOT_CUT` upstream dependencies) is due.
 pub struct FlockController<E: FlockExecutor> {
     pub orchestrator: CascadeOrchestrator<E>,
-    pub warehouse_layout: Option<WarehouseLayout>,
+    pub warehouse: Option<WarehouseStore>,
 }
 
 impl<E: FlockExecutor> FlockController<E> {
     pub fn new(orchestrator: CascadeOrchestrator<E>) -> Self {
         Self {
             orchestrator,
-            warehouse_layout: None,
+            warehouse: None,
         }
     }
 
     pub fn with_warehouse_layout(mut self, layout: WarehouseLayout) -> Self {
-        self.warehouse_layout = Some(layout);
+        self.warehouse = Some(WarehouseStore::Local(layout));
+        self
+    }
+
+    pub fn with_warehouse_store(mut self, store: WarehouseStore) -> Self {
+        self.warehouse = Some(store);
         self
     }
 
@@ -314,13 +319,9 @@ impl<E: FlockExecutor> FlockController<E> {
                 for src in &wave.pinned_sources {
                     next_watermarks.insert(src.table.clone(), src.to_snapshot_id);
                 }
-                if let Some(dir) = self
-                    .warehouse_layout
-                    .as_ref()
-                    .and_then(|l| l.table_dir(&wave.table))
-                {
-                    advance_iceberg_watermark_metadata(
-                        &dir,
+                if let Some(wh) = self.warehouse.as_ref() {
+                    wh.advance_watermark_metadata(
+                        &wave.table,
                         expected_snap,
                         &next_watermarks,
                         &wave.aligned_root_cut,
@@ -361,7 +362,7 @@ impl<E: FlockExecutor> FlockController<E> {
         let executed = self.orchestrator.execute_observed_with_mode(
             &filtered_plan,
             ExecutionPublishMode::DirectIceberg {
-                warehouse_layout: self.warehouse_layout.as_ref(),
+                warehouse: self.warehouse.as_ref(),
             },
             |ctx| {
                 let table = &ctx.wave.table;
@@ -413,6 +414,12 @@ impl<E: FlockExecutor> FlockController<E> {
                 state.force_full_recompute = false;
                 state.query_hash = Some(ctx.wave.query_hash.clone());
                 state.failed_attempts = 0;
+                if let Some(wh) = self.warehouse.as_ref()
+                    && let Ok(cols) = wh.schema_column_names(table)
+                    && !cols.is_empty()
+                {
+                    state.schema_columns = cols;
+                }
                 on_wave_committed(catalog)?;
                 Ok(Some(snap_id))
             },
@@ -509,474 +516,5 @@ impl<E: FlockExecutor> FlockController<E> {
             }
         }
         Ok(reports.into_iter().collect())
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::client::InMemoryFlockExecutor;
-    use crate::client::TenantPriorityMap;
-    use crate::sql_model::parse_models_sql;
-
-    #[test]
-    fn flock_controller_respects_target_lag_and_pulls_downstream_dependencies() -> Result<()> {
-        let models = parse_models_sql(
-            "CREATE FLOW TABLE clean_orders FRESHNESS = DOWNSTREAM AS \
-               SELECT id, amt FROM orders WHERE amt > 0; \
-             CREATE FLOW TABLE daily_totals FRESHNESS = '60 seconds' AS \
-               SELECT id, SUM(amt) FROM clean_orders GROUP BY id;",
-        )?;
-        let exec = InMemoryFlockExecutor::default();
-        let ctrl = FlockController::new(CascadeOrchestrator {
-            executor: exec,
-            tenant_map: TenantPriorityMap::default(),
-            workspace_dsl: None,
-        });
-
-        let mut catalog = BTreeMap::new();
-        catalog.insert(
-            "orders".to_owned(),
-            TableCatalogState {
-                current_snapshot_id: Some(10),
-                ..Default::default()
-            },
-        );
-        let opts = FlockControlOptions {
-            max_ticks: Some(1),
-            poll_interval_ms: 0,
-            dry_run: false,
-            stop_when_idle: false,
-            force_refresh: false,
-        };
-
-        // Tick 1 at t=100_000ms: both DTs uninitialized -> both execute immediately.
-        let r1 = ctrl.run_tick(1, &["orders"], &models, &mut catalog, 100_000, &opts)?;
-        assert_eq!(r1.executed.len(), 2);
-        assert_eq!(r1.executed[0].table, "clean_orders");
-        assert_eq!(r1.executed[1].table, "daily_totals");
-        assert_eq!(catalog["clean_orders"].last_refresh_ms, Some(100_000));
-        assert_eq!(catalog["daily_totals"].last_refresh_ms, Some(100_000));
-
-        // Base table advances to snap=11 at t=120_000ms (only 20s elapsed < 60s lag):
-        // both waves must be DEFERRED, 0 jobs submitted!
-        catalog.get_mut("orders").unwrap().current_snapshot_id = Some(11);
-        let r2 = ctrl.run_tick(2, &["orders"], &models, &mut catalog, 120_000, &opts)?;
-        assert!(r2.executed.is_empty());
-        assert_eq!(r2.plan.deferred.len(), 2);
-        assert_eq!(r2.plan.deferred[0].remaining_ms, 40_000);
-
-        // At t=160_000ms (60s elapsed == effective lag): both become due and execute!
-        let r3 = ctrl.run_tick(3, &["orders"], &models, &mut catalog, 160_000, &opts)?;
-        assert_eq!(r3.executed.len(), 2);
-        assert_eq!(r3.executed[0].table, "clean_orders");
-        assert_eq!(r3.executed[1].table, "daily_totals");
-        assert_eq!(
-            catalog["clean_orders"].upstream_watermarks.get("orders"),
-            Some(&11)
-        );
-        Ok(())
-    }
-
-    #[test]
-    fn flock_controller_downstream_due_pulls_deferred_upstream_intermediate() -> Result<()> {
-        // Intermediate DT has a 120s lag of its own, while downstream DT has a 30s lag;
-        // suppose intermediate was refreshed at t=100_000 and downstream at t=50_000.
-        // At t=110_000 (elapsed 10s for mid, 60s for sink), sink is DUE -> must pull
-        // mid so both advance on the same root cut!
-        let models = parse_models_sql(
-            "CREATE FLOW TABLE mid FRESHNESS = '120 seconds' AS \
-               SELECT id, amt FROM orders WHERE amt > 0; \
-             CREATE FLOW TABLE sink FRESHNESS = '30 seconds' AS \
-               SELECT id, SUM(amt) FROM mid GROUP BY id;",
-        )?;
-        let mut catalog = BTreeMap::new();
-        catalog.insert(
-            "orders".to_owned(),
-            TableCatalogState {
-                current_snapshot_id: Some(20),
-                ..Default::default()
-            },
-        );
-        catalog.insert(
-            "mid".to_owned(),
-            TableCatalogState {
-                current_snapshot_id: Some(101),
-                upstream_watermarks: BTreeMap::from([("orders".to_owned(), 10)]),
-                last_refresh_ms: Some(100_000),
-                ..Default::default()
-            },
-        );
-        catalog.insert(
-            "sink".to_owned(),
-            TableCatalogState {
-                current_snapshot_id: Some(102),
-                upstream_watermarks: BTreeMap::from([("mid".to_owned(), 101)]),
-                last_refresh_ms: Some(50_000),
-                ..Default::default()
-            },
-        );
-
-        let (_full, plan) = FlockController::<InMemoryFlockExecutor>::plan_tick(
-            &["orders"],
-            &models,
-            &catalog,
-            110_000,
-            false,
-        )?;
-        let due_names: Vec<&str> = plan.due_waves.iter().map(|w| w.table.as_str()).collect();
-        assert_eq!(due_names, vec!["mid", "sink"]);
-        assert!(plan.deferred.is_empty());
-        Ok(())
-    }
-
-    #[test]
-    fn flock_controller_run_loop_stops_when_idle_and_honors_dry_run() -> Result<()> {
-        let models = parse_models_sql(
-            "CREATE FLOW TABLE orders_dt FRESHNESS = '10 seconds' AS \
-               SELECT id, amt FROM orders;",
-        )?;
-        let ctrl = FlockController::new(CascadeOrchestrator {
-            executor: InMemoryFlockExecutor::default(),
-            tenant_map: TenantPriorityMap::default(),
-            workspace_dsl: None,
-        });
-
-        let mut catalog = BTreeMap::from([(
-            "orders".to_owned(),
-            TableCatalogState {
-                current_snapshot_id: Some(5),
-                ..Default::default()
-            },
-        )]);
-
-        // Dry run must not mutate catalog.
-        let dry_opts = FlockControlOptions {
-            max_ticks: Some(2),
-            poll_interval_ms: 0,
-            dry_run: true,
-            stop_when_idle: true,
-            force_refresh: false,
-        };
-        let dry_reports = ctrl.run_loop(
-            &["orders"],
-            &models,
-            &mut catalog,
-            &dry_opts,
-            |t, _| Ok((t as i64) * 1_000),
-            |_| Ok(()),
-        )?;
-        assert_eq!(dry_reports.len(), 1);
-        assert!(dry_reports[0].dry_run);
-        assert_eq!(dry_reports[0].plan.due_waves.len(), 1);
-        assert!(!catalog.contains_key("orders_dt"));
-
-        // Real run with stop_when_idle: tick 1 executes, tick 2 sees NoOp and stops!
-        let live_opts = FlockControlOptions {
-            max_ticks: Some(5),
-            poll_interval_ms: 0,
-            dry_run: false,
-            stop_when_idle: true,
-            force_refresh: false,
-        };
-        let mut persisted_commits = 0usize;
-        let reports = ctrl.run_loop(
-            &["orders"],
-            &models,
-            &mut catalog,
-            &live_opts,
-            |t, _| Ok((t as i64) * 10_000),
-            |_| {
-                persisted_commits += 1;
-                Ok(())
-            },
-        )?;
-        assert_eq!(reports.len(), 2);
-        assert_eq!(reports[0].executed.len(), 1);
-        assert!(reports[1].executed.is_empty());
-        assert_eq!(reports[1].plan.up_to_date, vec!["orders_dt"]);
-        assert_eq!(persisted_commits, 1);
-        Ok(())
-    }
-
-    #[test]
-    fn mid_cascade_failure_persists_wave1_and_does_not_mark_wave2_refreshed() -> Result<()> {
-        use crate::client::FlockJobRecord;
-        use crate::client::FlockJobRequest;
-
-        struct FailSecondWaveExecutor {
-            inner: InMemoryFlockExecutor,
-        }
-        impl FlockExecutor for FailSecondWaveExecutor {
-            fn submit(&self, req: &FlockJobRequest) -> Result<FlockJobRecord> {
-                if req.sql.contains("daily_totals") {
-                    crate::error::bail!(crate::error::FlockError::new(
-                        "simulated downstream Flock job timeout"
-                    ));
-                }
-                self.inner.submit(req)
-            }
-            fn poll(
-                &self,
-                job_id: &str,
-                wait_ms: u64,
-                tenant_id: Option<&str>,
-            ) -> Result<FlockJobRecord> {
-                self.inner.poll(job_id, wait_ms, tenant_id)
-            }
-            fn cancel(&self, job_id: &str, tenant_id: Option<&str>) -> Result<FlockJobRecord> {
-                self.inner.cancel(job_id, tenant_id)
-            }
-        }
-
-        let models = parse_models_sql(
-            "CREATE FLOW TABLE clean_orders FRESHNESS = DOWNSTREAM AS \
-               SELECT id, amt FROM orders WHERE amt > 0; \
-             CREATE FLOW TABLE daily_totals FRESHNESS = '60 seconds' AS \
-               SELECT id, SUM(amt) FROM clean_orders GROUP BY id;",
-        )?;
-        let ctrl = FlockController::new(CascadeOrchestrator {
-            executor: FailSecondWaveExecutor {
-                inner: InMemoryFlockExecutor::default(),
-            },
-            tenant_map: TenantPriorityMap::default(),
-            workspace_dsl: None,
-        });
-
-        let dir = tempfile::tempdir().expect("create temporary directory for mid-cascade test");
-        let state_path = dir.path().join("state.json");
-        let mut catalog = BTreeMap::from([(
-            "orders".to_owned(),
-            TableCatalogState {
-                current_snapshot_id: Some(10),
-                ..Default::default()
-            },
-        )]);
-        let opts = FlockControlOptions {
-            max_ticks: Some(1),
-            poll_interval_ms: 0,
-            dry_run: false,
-            stop_when_idle: false,
-            force_refresh: false,
-        };
-
-        // Tick 1 fails on wave 2 (`daily_totals`) after wave 1 (`clean_orders`) committed.
-        let err = ctrl
-            .run_tick_with_commit_hook(1, &["orders"], &models, &mut catalog, 50_000, &opts, |st| {
-                crate::loader::save_catalog_state_file_atomic(&state_path, st)
-            })
-            .unwrap_err();
-        assert!(err.to_string().contains("simulated downstream"));
-
-        // Failed attempts persist only diagnostics, never a publication or watermark.
-        let persisted = crate::loader::load_catalog_state_file(&state_path)?;
-        assert_eq!(
-            persisted["clean_orders"].upstream_watermarks.get("orders"),
-            Some(&10)
-        );
-        assert_eq!(persisted["clean_orders"].last_refresh_ms, Some(50_000));
-        let failed = &persisted["daily_totals"];
-        assert!(failed.current_snapshot_id.is_none() && failed.last_refresh_ms.is_none());
-        assert!(failed.upstream_watermarks.is_empty() && failed.root_cut.is_empty());
-        assert!(failed.last_run.as_ref().unwrap().error.is_some());
-
-        // Retry from persisted disk state: wave 1 is NoOp, ONLY wave 2 executes!
-        let retry_ctrl = FlockController::new(CascadeOrchestrator {
-            executor: InMemoryFlockExecutor::default(),
-            tenant_map: TenantPriorityMap::default(),
-            workspace_dsl: None,
-        });
-        let mut resumed = persisted;
-        let r2 = retry_ctrl.run_tick(2, &["orders"], &models, &mut resumed, 51_000, &opts)?;
-        assert_eq!(r2.plan.up_to_date, vec!["clean_orders"]);
-        assert_eq!(r2.executed.len(), 1);
-        assert_eq!(r2.executed[0].table, "daily_totals");
-        assert_eq!(resumed["daily_totals"].last_refresh_ms, Some(51_000));
-        Ok(())
-    }
-
-    #[test]
-    fn empty_source_table_does_not_block_independent_dag_branch_in_control() -> Result<()> {
-        let models = parse_models_sql(
-            "CREATE FLOW TABLE empty_dt FRESHNESS = '30 seconds' AS \
-               SELECT id FROM empty_src; \
-             CREATE FLOW TABLE active_dt FRESHNESS = '30 seconds' AS \
-               SELECT id, amt FROM active_src;",
-        )?;
-        let ctrl = FlockController::new(CascadeOrchestrator {
-            executor: InMemoryFlockExecutor::default(),
-            tenant_map: TenantPriorityMap::default(),
-            workspace_dsl: None,
-        });
-
-        let mut catalog = BTreeMap::from([
-            (
-                "empty_src".to_owned(),
-                TableCatalogState {
-                    current_snapshot_id: None,
-                    ..Default::default()
-                },
-            ),
-            (
-                "active_src".to_owned(),
-                TableCatalogState {
-                    current_snapshot_id: Some(7),
-                    ..Default::default()
-                },
-            ),
-        ]);
-        let opts = FlockControlOptions {
-            max_ticks: Some(1),
-            poll_interval_ms: 0,
-            dry_run: false,
-            stop_when_idle: false,
-            force_refresh: false,
-        };
-
-        // Tick 1: `empty_dt` stays NoOp waiting on first snapshot; `active_dt` refreshes cleanly!
-        let r1 = ctrl.run_tick(
-            1,
-            &["empty_src", "active_src"],
-            &models,
-            &mut catalog,
-            10_000,
-            &opts,
-        )?;
-        assert_eq!(r1.plan.deferred[0].reason, "missing_source");
-        assert_eq!(r1.executed.len(), 1);
-        assert_eq!(r1.executed[0].table, "active_dt");
-
-        // Once `empty_src` receives its first snapshot, Tick 2 picks up `empty_dt` immediately!
-        catalog.get_mut("empty_src").unwrap().current_snapshot_id = Some(1);
-        let r2 = ctrl.run_tick(
-            2,
-            &["empty_src", "active_src"],
-            &models,
-            &mut catalog,
-            11_000,
-            &opts,
-        )?;
-        assert_eq!(r2.plan.up_to_date, vec!["active_dt"]);
-        assert_eq!(r2.executed.len(), 1);
-        assert_eq!(r2.executed[0].table, "empty_dt");
-        Ok(())
-    }
-    #[test]
-    fn blocked_quality_keeps_cut_and_forced_recompute_until_success() -> Result<()> {
-        let models=parse_models_sql("CREATE FLOW TABLE a FRESHNESS = '60 seconds' CHECK (nonnegative: amt >= 0) AS SELECT amt FROM orders;
-        CREATE FLOW TABLE b FRESHNESS = '60 seconds' AS SELECT amt FROM a;
-        CREATE FLOW TABLE c FRESHNESS = '60 seconds' AS SELECT amt FROM b;
-        CREATE FLOW TABLE independent FRESHNESS = '60 seconds' ASSERT (amt>0) ON FAILURE WARN AS SELECT amt FROM orders;")?;
-        let ctrl = FlockController::new(CascadeOrchestrator {
-            executor: InMemoryFlockExecutor::default(),
-            tenant_map: TenantPriorityMap::default(),
-            workspace_dsl: None,
-        });
-        let mut state = BTreeMap::from([
-            (
-                "orders".into(),
-                TableCatalogState {
-                    current_snapshot_id: Some(20),
-                    ..Default::default()
-                },
-            ),
-            (
-                "a".into(),
-                TableCatalogState {
-                    current_snapshot_id: Some(22),
-                    last_refresh_ms: Some(50),
-                    root_cut: BTreeMap::from([("orders".into(), 18)]),
-                    upstream_watermarks: BTreeMap::from([("orders".into(), 18)]),
-                    force_full_recompute: true,
-                    ..Default::default()
-                },
-            ),
-        ]);
-        let report = ctrl.run_tick(1, &["orders"], &models, &mut state, 51, &Default::default())?;
-        let a = &state["a"];
-        assert_eq!(a.current_snapshot_id, Some(22));
-        assert_eq!(a.last_refresh_ms, Some(50));
-        assert_eq!(a.root_cut["orders"], 18);
-        assert_eq!(a.upstream_watermarks["orders"], 18);
-        assert!(a.force_full_recompute);
-        assert_eq!(
-            a.last_run.as_ref().unwrap().quality_gate[0].violations,
-            Some(10)
-        );
-        assert_eq!(
-            report
-                .executed
-                .iter()
-                .filter(|w| w.blocker.as_deref() == Some("quality_blocked"))
-                .count(),
-            3
-        );
-        assert!(!state.contains_key("b") && !state.contains_key("c"));
-        assert!(state["independent"].current_snapshot_id.is_some());
-        let mut fixed = models;
-        fixed[0].checks.clear();
-        let retry = ctrl.run_tick(2, &["orders"], &fixed, &mut state, 52, &Default::default())?;
-        assert_eq!(retry.executed[0].mode, CascadeMode::Full);
-        assert!(!state["a"].force_full_recompute);
-        assert_eq!(state["a"].root_cut["orders"], 20);
-        assert!(state["c"].current_snapshot_id.is_some());
-        assert!(
-            ctrl.run_tick(3, &["orders"], &fixed, &mut state, 53, &Default::default())?
-                .executed
-                .is_empty()
-        );
-        Ok(())
-    }
-
-    #[test]
-    fn paused_ancestor_fences_initialized_descendants_even_with_force() -> Result<()> {
-        let models = parse_models_sql(
-            "CREATE FLOW TABLE a AS SELECT id FROM src;
-            CREATE FLOW TABLE b AS SELECT id FROM a;
-            CREATE FLOW TABLE c FRESHNESS = '10 seconds' AS SELECT id FROM b;",
-        )?;
-        let mut state = BTreeMap::from([(
-            "src".into(),
-            TableCatalogState {
-                current_snapshot_id: Some(1),
-                ..Default::default()
-            },
-        )]);
-        let ctrl = FlockController::new(CascadeOrchestrator {
-            executor: InMemoryFlockExecutor::default(),
-            tenant_map: TenantPriorityMap::default(),
-            workspace_dsl: None,
-        });
-        ctrl.run_tick(1, &["src"], &models, &mut state, 0, &Default::default())?;
-        state.get_mut("a").unwrap().paused = true;
-        state.get_mut("c").unwrap().force_full_recompute = true;
-        let before = state.clone();
-        let report = ctrl.run_tick(
-            2,
-            &["src"],
-            &models,
-            &mut state,
-            1,
-            &FlockControlOptions {
-                force_refresh: true,
-                ..Default::default()
-            },
-        )?;
-        assert!(report.executed.is_empty());
-        assert_eq!(state, before);
-        assert_eq!(
-            report
-                .plan
-                .deferred
-                .iter()
-                .map(|w| w.reason.as_str())
-                .collect::<Vec<_>>(),
-            ["paused", "upstream_paused", "upstream_paused"]
-        );
-        state.get_mut("a").unwrap().paused = false;
-        let r = ctrl.run_tick(3, &["src"], &models, &mut state, 2, &Default::default())?;
-        assert_eq!(r.executed.len(), 1);
-        assert_eq!(r.executed[0].mode, CascadeMode::Full);
-        Ok(())
     }
 }

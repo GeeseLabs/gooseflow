@@ -219,9 +219,9 @@ fn make_orders_batch(rows: &[(i64, i64, i64)]) -> (Schema, RowVector) {
     let batch = RowVector::new(
         Arc::new(schema.clone()),
         vec![
-            Arc::new(Vector::from_scalars(&DataType::Int64, &ids).expect("id vector")),
-            Arc::new(Vector::from_scalars(&DataType::Int64, &uids).expect("uid vector")),
-            Arc::new(Vector::from_scalars(&DataType::Int64, &amts).expect("amt vector")),
+            Vector::from_scalars(&DataType::Int64, &ids).expect("id vector"),
+            Vector::from_scalars(&DataType::Int64, &uids).expect("uid vector"),
+            Vector::from_scalars(&DataType::Int64, &amts).expect("amt vector"),
         ],
     )
     .expect("construct orders RowVector");

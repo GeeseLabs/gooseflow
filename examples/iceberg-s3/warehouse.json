@@ -1,0 +1,15 @@
+{
+  "catalog": {
+    "kind": "iceberg-s3",
+    "warehouse": "s3://warehouse/postberg",
+    "namespace": "public",
+    "catalog_alias": "lake",
+    "endpoint": "http://127.0.0.1:9000",
+    "region": "us-east-1",
+    "path_style": true
+  },
+  "sources": {
+    "lake.public.orders": "public.orders"
+  },
+  "tables": []
+}

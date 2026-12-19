@@ -12,9 +12,30 @@ export AWS_SECRET_ACCESS_KEY=minioadmin
 export AWS_REGION=us-east-1
 ```
 
-Ensure the bucket `warehouse` exists on your S3 endpoint (`http://127.0.0.1:9000` by default in `Goosefile.toml`).
+For a fresh local endpoint matching `Goosefile.toml`, create the bucket once
+with the AWS CLI. Skip this step if the bucket already exists.
+
+```bash
+aws --endpoint-url http://127.0.0.1:9000 --region us-east-1 s3 mb s3://warehouse
+```
 
 ## 2. Ingest PostgreSQL 16 into Serverless `iceberg-s3` via Postberg
+
+Use a fresh source database with `wal_level = logical` and an existing
+`postberg` login with replication privileges. In that database, run the
+following as a role that can create tables and publications and grant schema
+access. The columns match `models.sql`.
+
+```sql
+CREATE TABLE public.orders (id bigint PRIMARY KEY, uid bigint, amt bigint);
+INSERT INTO public.orders VALUES (1, 10, 20), (2, 10, 30);
+GRANT USAGE ON SCHEMA public TO postberg;
+GRANT SELECT ON TABLE public.orders TO postberg;
+CREATE PUBLICATION postberg_pub FOR TABLE public.orders;
+```
+
+Set the source publication to `postberg_pub` and use the same database for
+the initial backfill and replication.
 
 Configure Postberg with `destination.kind = "iceberg-s3"`, `warehouse = "s3://warehouse/postberg"`, `namespace = "public"`, and `tables = ["orders"]`, then start replication so `public.orders` commits Iceberg v3 snapshots into `s3://warehouse/postberg/_catalog/tables/public/orders.json`.
 

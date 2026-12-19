@@ -88,11 +88,24 @@ pub struct FlockTickPlan {
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct FlockTickReport {
+    #[serde(default)]
+    pub wake_tier: WakeTier,
+    #[serde(default)]
+    pub published_views: Vec<(String, crate::ViewPublishOutcome)>,
     pub tick: u64,
     pub now_ms: i64,
     pub dry_run: bool,
     pub plan: FlockTickPlan,
     pub executed: Vec<ExecutedWave>,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum WakeTier {
+    #[default]
+    L0Idle,
+    L1MetadataOnly,
+    L2Incremental,
+    L3FullRecompute,
 }
 
 /// Returns current UTC time in epoch milliseconds using `jiff`.
@@ -113,6 +126,7 @@ pub fn format_utc_ms(ms: i64) -> Option<String> {
 pub struct FlockController<E: FlockExecutor> {
     pub orchestrator: CascadeOrchestrator<E>,
     pub warehouse: Option<WarehouseStore>,
+    views: Vec<crate::ViewModel>,
 }
 
 impl<E: FlockExecutor> FlockController<E> {
@@ -120,7 +134,14 @@ impl<E: FlockExecutor> FlockController<E> {
         Self {
             orchestrator,
             warehouse: None,
+            views: vec![],
         }
+    }
+
+    /// Views in dependency-first order, as returned by the mixed model loader.
+    pub fn with_views(mut self, views: Vec<crate::ViewModel>) -> Self {
+        self.views = views;
+        self
     }
 
     pub fn with_warehouse_layout(mut self, layout: WarehouseLayout) -> Self {
@@ -296,12 +317,23 @@ impl<E: FlockExecutor> FlockController<E> {
             return Ok(FlockTickReport {
                 tick,
                 now_ms,
+                wake_tier: WakeTier::L0Idle,
+                published_views: vec![],
                 dry_run: true,
                 plan: tick_plan,
                 executed: Vec::new(),
             });
         }
 
+        let published_views = if self.views.is_empty() {
+            vec![]
+        } else if let Some(WarehouseStore::S3Cas(wh)) = &self.warehouse {
+            wh.publish_views(&self.views, now_ms)?
+        } else {
+            return Err(
+                FlockError::new("publishing views requires an iceberg-s3 warehouse").into(),
+            );
+        };
         // Advance watermarks for pure compaction-only NoOp waves without running compute.
         let mut advanced_any_compaction = false;
         for wave in &full_plan.waves {
@@ -342,6 +374,16 @@ impl<E: FlockExecutor> FlockController<E> {
             return Ok(FlockTickReport {
                 tick,
                 now_ms,
+                wake_tier: if advanced_any_compaction
+                    || published_views
+                        .iter()
+                        .any(|(_, v)| *v != crate::ViewPublishOutcome::Unchanged)
+                {
+                    WakeTier::L1MetadataOnly
+                } else {
+                    WakeTier::L0Idle
+                },
+                published_views,
                 dry_run: false,
                 plan: tick_plan,
                 executed: Vec::new(),
@@ -430,6 +472,12 @@ impl<E: FlockExecutor> FlockController<E> {
             now_ms,
             dry_run: false,
             plan: tick_plan,
+            wake_tier: if executed.iter().any(|w| w.mode == CascadeMode::Full) {
+                WakeTier::L3FullRecompute
+            } else {
+                WakeTier::L2Incremental
+            },
+            published_views,
             executed,
         })
     }

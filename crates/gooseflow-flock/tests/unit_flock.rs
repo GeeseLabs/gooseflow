@@ -231,6 +231,7 @@ mod controller_tests {
 
         // Tick 1 at t=100_000ms: both DTs uninitialized -> both execute immediately.
         let r1 = ctrl.run_tick(1, &["orders"], &models, &mut catalog, 100_000, &opts)?;
+        assert_eq!(r1.wake_tier, WakeTier::L3FullRecompute);
         assert_eq!(r1.executed.len(), 2);
         assert_eq!(r1.executed[0].table, "clean_orders");
         assert_eq!(r1.executed[1].table, "daily_totals");
@@ -241,12 +242,14 @@ mod controller_tests {
         // both waves must be DEFERRED, 0 jobs submitted!
         catalog.get_mut("orders").unwrap().current_snapshot_id = Some(11);
         let r2 = ctrl.run_tick(2, &["orders"], &models, &mut catalog, 120_000, &opts)?;
+        assert_eq!(r2.wake_tier, WakeTier::L0Idle);
         assert!(r2.executed.is_empty());
         assert_eq!(r2.plan.deferred.len(), 2);
         assert_eq!(r2.plan.deferred[0].remaining_ms, 40_000);
 
         // At t=160_000ms (60s elapsed == effective lag): both become due and execute!
         let r3 = ctrl.run_tick(3, &["orders"], &models, &mut catalog, 160_000, &opts)?;
+        assert_eq!(r3.wake_tier, WakeTier::L2Incremental);
         assert_eq!(r3.executed.len(), 2);
         assert_eq!(r3.executed[0].table, "clean_orders");
         assert_eq!(r3.executed[1].table, "daily_totals");

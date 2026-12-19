@@ -479,6 +479,19 @@ mod flock_cmd_tests {
             Some(1)
         );
 
+        let config = dir.path().join("empty.toml");
+        std::fs::write(&config, "[connections]\n").unwrap();
+        let args = vec_str(&[
+            model_path.to_str().unwrap(),
+            "--catalog-state",
+            state_path.to_str().unwrap(),
+            "--once",
+            "--client-config",
+            config.to_str().unwrap(),
+        ]);
+        let err = run_flock_cli("control", &args).unwrap_err();
+        assert!(err.to_string().contains("--endpoint"), "{err:?}");
+
         // Live control loop: tick 1 executes a single direct CTAS job, tick 2 sees NoOp and stops
         // via --stop-when-idle.
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -511,6 +524,14 @@ mod flock_cmd_tests {
         server.join().unwrap();
         let ticks = live["ticks"].as_array().unwrap();
         assert_eq!(ticks.len(), 2);
+        assert_eq!(ticks[0]["wake_tier"], "L3FullRecompute");
+        assert_eq!(ticks[1]["wake_tier"], "L0Idle");
+        // Even a missing client config must be invisible when no job is due.
+        std::fs::remove_file(config).unwrap();
+        assert_eq!(
+            run_flock_cli("control", &args)?["ticks"][0]["wake_tier"],
+            "L0Idle"
+        );
         assert_eq!(ticks[0]["executed"].as_array().map(Vec::len), Some(1));
         assert_eq!(ticks[1]["executed"].as_array().map(Vec::len), Some(0));
         assert_eq!(ticks[1]["plan"]["up_to_date"], json!(["orders_dt"]));
@@ -807,4 +828,43 @@ mod main_cli_tests {
             "expected nested SQL cause in formatted error, got:\n{rendered}"
         );
     }
+}
+
+#[test]
+fn validate_mixed_models_across_files() -> gooseflow_flock::Result<()> {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().to_str().unwrap().to_string();
+    std::fs::write(dir.path().join("a.sql"),"CREATE FLOW TABLE target FRESHNESS='1 minute' AS SELECT id FROM filtered; CREATE VIEW filtered AS SELECT id FROM src_view WHERE id > 0;").unwrap();
+    std::fs::write(
+        dir.path().join("b.sql"),
+        "CREATE VIEW src_view AS SELECT id FROM orders;",
+    )
+    .unwrap();
+    let args = [path];
+    let res = gooseflow_cli::flock_cmd::run_flock_cli("validate", &args)?;
+    assert_eq!(res["views"], serde_json::json!(["src_view", "filtered"]));
+    assert_eq!(res["models"], 1);
+    let state = dir.path().join("state.json");
+    std::fs::write(&state, r#"{"orders":{"current_snapshot_id":42}}"#).unwrap();
+    let plan = gooseflow_cli::flock_cmd::run_flock_cli(
+        "plan",
+        &[
+            args[0].clone(),
+            "--catalog-state".into(),
+            state.to_string_lossy().into_owned(),
+        ],
+    )?;
+    assert_eq!(plan["topological_order"], serde_json::json!(["target"]));
+    let sql = plan["waves"][0]["sql"].as_str().unwrap();
+    assert!(
+        sql.contains("VERSION AS OF 42") && sql.contains("id > 0"),
+        "{sql}"
+    );
+    std::fs::write(
+        dir.path().join("c.sql"),
+        "CREATE VIEW TARGET AS SELECT id FROM orders;",
+    )
+    .unwrap();
+    assert!(gooseflow_cli::flock_cmd::run_flock_cli("validate", &args).is_err());
+    Ok(())
 }

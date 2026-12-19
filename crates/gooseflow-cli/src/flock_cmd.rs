@@ -26,6 +26,9 @@ use gooseflow_flock::FlockClientConfig;
 use gooseflow_flock::FlockControlOptions;
 use gooseflow_flock::FlockController;
 use gooseflow_flock::FlockError;
+use gooseflow_flock::FlockExecutor;
+use gooseflow_flock::FlockJobRecord;
+use gooseflow_flock::FlockJobRequest;
 use gooseflow_flock::FlowTableModel;
 use gooseflow_flock::HttpFlockClient;
 use gooseflow_flock::Result as FlockResult;
@@ -41,7 +44,7 @@ use gooseflow_flock::error::bail;
 use gooseflow_flock::error::ensure;
 use gooseflow_flock::load_catalog_state_file;
 use gooseflow_flock::load_goosefile;
-use gooseflow_flock::load_models_from_path;
+use gooseflow_flock::load_model_decls_from_path;
 use gooseflow_flock::load_warehouse_store;
 use gooseflow_flock::loader::FlockConnectionRequest;
 use gooseflow_flock::loader::GoosefileSpec;
@@ -664,7 +667,7 @@ pub fn run_flock_cli(subcmd: &str, extra: &[String]) -> FlockResult<Value> {
     };
     let flags = parse_flock_flags(flag_args)?;
     validate_flags_for_subcommand(subcmd, &flags)?;
-    let models = load_models_from_path(Path::new(models_path))?;
+    let (models, views) = load_model_decls_from_path(Path::new(models_path))?;
 
     if let Some(table) = table {
         return intervene(subcmd, table, &flags, &models);
@@ -736,6 +739,7 @@ pub fn run_flock_cli(subcmd: &str, extra: &[String]) -> FlockResult<Value> {
             Ok(json!({
                 "valid": true,
                 "models": models.len(),
+                "views": views.iter().map(|v| &v.name).collect::<Vec<_>>(),
                 "base_tables": bases,
                 "topo_order": plan.topological_order,
                 "effective_policies": plan.policies,
@@ -772,30 +776,22 @@ pub fn run_flock_cli(subcmd: &str, extra: &[String]) -> FlockResult<Value> {
                 }));
             }
 
-            let conn = resolve_flock_connection(&FlockConnectionRequest {
-                explicit_endpoint: flags.endpoint.as_deref(),
-                explicit_connection: flags.connection.as_deref(),
-                goosefile_compute: goosefile_compute.as_deref(),
-                explicit_client_config: flags.client_config.as_deref(),
-                explicit_token_env: flags.token_env.as_deref(),
-                explicit_timeout_ms: flags.timeout_ms,
-                allow_default_connection: true,
-            })?
-            .ok_or_raise(|| {
-                FlockError::new(
-                    "`gooseflow flock up` requires --endpoint URL, --connection NAME (via client.toml), or a Goosefile catalog `compute` connection (or pass --dry-run)",
-                )
-            })?;
+            let client = LazyClient {
+                flags: &flags,
+                compute: goosefile_compute.as_deref(),
+                command: "up",
+                client: std::cell::OnceCell::new(),
+            };
             let workspace_dsl = loaded_goosefile
                 .as_ref()
                 .and_then(LoadedGoosefile::remote_workspace_dsl);
-            let client = build_http_client_from_resolved(&conn)?;
+
             let orchestrator = CascadeOrchestrator {
                 executor: client,
                 tenant_map: TenantPriorityMap::default(),
                 workspace_dsl,
             };
-            let mut controller = FlockController::new(orchestrator);
+            let mut controller = FlockController::new(orchestrator).with_views(views);
             if let Some(store) = warehouse_store {
                 controller = controller.with_warehouse_store(store);
             }
@@ -847,6 +843,8 @@ pub fn run_flock_cli(subcmd: &str, extra: &[String]) -> FlockResult<Value> {
                 "base_tables": bases,
                 "topo_order": plan.topological_order,
                 "executed": executed,
+                "published_views": report.published_views,
+                "wake_tier": report.wake_tier,
                 "catalog_state_saved": flags.catalog_state.is_some(),
             }))
         }
@@ -882,6 +880,8 @@ pub fn run_flock_cli(subcmd: &str, extra: &[String]) -> FlockResult<Value> {
                     "ticks": [
                         {
                             "tick": 1,
+                            "wake_tier": gooseflow_flock::WakeTier::L0Idle,
+                            "published_views": [],
                             "now_ms": now_ms,
                             "dry_run": true,
                             "plan": tick_plan,
@@ -891,29 +891,22 @@ pub fn run_flock_cli(subcmd: &str, extra: &[String]) -> FlockResult<Value> {
                 }));
             }
 
-            let conn = resolve_flock_connection(&FlockConnectionRequest {
-                explicit_endpoint: flags.endpoint.as_deref(),
-                explicit_connection: flags.connection.as_deref(),
-                goosefile_compute: goosefile_compute.as_deref(),
-                explicit_client_config: flags.client_config.as_deref(),
-                explicit_token_env: flags.token_env.as_deref(),
-                explicit_timeout_ms: flags.timeout_ms,
-                allow_default_connection: true,
-            })?
-            .ok_or_raise(|| {
-                FlockError::new(
-                    "`gooseflow flock control` requires --endpoint URL, --connection NAME (via client.toml), or a Goosefile catalog `compute` connection (or pass --dry-run)",
-                )
-            })?;
+            let client = LazyClient {
+                flags: &flags,
+                compute: goosefile_compute.as_deref(),
+                command: "control",
+                client: std::cell::OnceCell::new(),
+            };
             let workspace_dsl = loaded_goosefile
                 .as_ref()
                 .and_then(LoadedGoosefile::remote_workspace_dsl);
-            let client = build_http_client_from_resolved(&conn)?;
+
             let mut controller = FlockController::new(CascadeOrchestrator {
                 executor: client,
                 tenant_map: TenantPriorityMap::default(),
                 workspace_dsl,
-            });
+            })
+            .with_views(views);
             if let Some(store) = warehouse_store.clone() {
                 controller = controller.with_warehouse_store(store);
             }
@@ -953,5 +946,49 @@ pub fn run_flock_cli(subcmd: &str, extra: &[String]) -> FlockResult<Value> {
         other => bail!(FlockError::new(format!(
             "unknown flock subcommand `{other}`\n{FLOCK_HELP}"
         ))),
+    }
+}
+
+/// Resolve credentials only on first compute use, then reuse the client across ticks.
+struct LazyClient<'a> {
+    flags: &'a FlockFlags,
+    compute: Option<&'a str>,
+    command: &'static str,
+    client: std::cell::OnceCell<HttpFlockClient>,
+}
+impl LazyClient<'_> {
+    fn get(&self) -> FlockResult<&HttpFlockClient> {
+        if let Some(c) = self.client.get() {
+            return Ok(c);
+        }
+        let flags = self.flags;
+        let conn = resolve_flock_connection(&FlockConnectionRequest {
+                explicit_endpoint: flags.endpoint.as_deref(),
+                explicit_connection: flags.connection.as_deref(),
+                goosefile_compute:self.compute,
+                explicit_client_config:flags.client_config.as_deref(),
+                explicit_token_env:flags.token_env.as_deref(),
+                explicit_timeout_ms:flags.timeout_ms,
+                allow_default_connection:true,
+            })?
+        .ok_or_raise(|| {
+            FlockError::new(format!(
+                "a due wave in gooseflow flock {} requires --endpoint URL, --connection NAME or Goosefile compute",
+                self.command
+            ))
+        })?;
+        let client = build_http_client_from_resolved(&conn)?;
+        Ok(self.client.get_or_init(|| client))
+    }
+}
+impl FlockExecutor for LazyClient<'_> {
+    fn submit(&self, req: &FlockJobRequest) -> FlockResult<FlockJobRecord> {
+        self.get()?.submit(req)
+    }
+    fn poll(&self, id: &str, wait: u64, tenant: Option<&str>) -> FlockResult<FlockJobRecord> {
+        self.get()?.poll(id, wait, tenant)
+    }
+    fn cancel(&self, id: &str, tenant: Option<&str>) -> FlockResult<FlockJobRecord> {
+        self.get()?.cancel(id, tenant)
     }
 }

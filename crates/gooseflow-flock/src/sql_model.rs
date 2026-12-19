@@ -12,7 +12,8 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Declarative SQL parser for `CREATE FLOW TABLE` models (`models/*.sql`).
+//! Declarative SQL parser for `CREATE FLOW TABLE` and `CREATE VIEW` models
+//! (`models/*.sql`).
 
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;
@@ -33,6 +34,7 @@ use crate::sql_ast::extract_sources_from_query;
 use crate::sql_ast::fnv1a_hex64;
 use crate::sql_ast::normalize_sql_tokens;
 use crate::sql_ast::parse_select_query;
+use crate::sql_ast::parse_view_header;
 use crate::sql_ast::validate_predicate_expr;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
@@ -165,15 +167,265 @@ impl FlowTableModel {
     }
 }
 
+/// Declarative SQL view model parsed from `CREATE [OR REPLACE] VIEW <name> AS <SELECT>`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ViewModel {
+    pub name: String,
+    pub or_replace: bool,
+    pub query_sql: String,
+    pub query_hash: String,
+    pub sources: Vec<SourceReference>,
+}
+
+impl ViewModel {
+    /// Deduplicated direct upstream source names preserving first-seen order.
+    pub fn source_names(&self) -> Vec<String> {
+        let mut seen = BTreeSet::new();
+        let mut out = Vec::new();
+        for s in &self.sources {
+            if seen.insert(s.table.clone()) {
+                out.push(s.table.clone());
+            }
+        }
+        out
+    }
+}
+
+/// A single model declaration parsed from `models.sql`: either a materialized
+/// `FLOW TABLE` or a logical `VIEW`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ModelDecl {
+    FlowTable(FlowTableModel),
+    View(ViewModel),
+}
+
+impl ModelDecl {
+    /// Declared relation name (flow table or view).
+    pub fn name(&self) -> &str {
+        match self {
+            Self::FlowTable(ft) => &ft.name,
+            Self::View(v) => &v.name,
+        }
+    }
+
+    /// Underlying `SELECT` query body.
+    pub fn query_sql(&self) -> &str {
+        match self {
+            Self::FlowTable(ft) => &ft.query_sql,
+            Self::View(v) => &v.query_sql,
+        }
+    }
+
+    /// Direct upstream source references extracted from the model's SQL query.
+    pub fn sources(&self) -> &[SourceReference] {
+        match self {
+            Self::FlowTable(ft) => &ft.sources,
+            Self::View(v) => &v.sources,
+        }
+    }
+
+    /// Deduplicated direct upstream source names preserving first-seen order.
+    pub fn source_names(&self) -> Vec<String> {
+        match self {
+            Self::FlowTable(ft) => ft.source_names(),
+            Self::View(v) => v.source_names(),
+        }
+    }
+
+    /// Returns the inner [`FlowTableModel`] if this declaration is a flow table.
+    pub fn as_flow_table(&self) -> Option<&FlowTableModel> {
+        match self {
+            Self::FlowTable(ft) => Some(ft),
+            Self::View(_) => None,
+        }
+    }
+
+    /// Returns the inner [`ViewModel`] if this declaration is a view.
+    pub fn as_view(&self) -> Option<&ViewModel> {
+        match self {
+            Self::FlowTable(_) => None,
+            Self::View(v) => Some(v),
+        }
+    }
+}
+
+/// Parse one or more semicolon-separated `CREATE [OR REPLACE] FLOW TABLE` and
+/// `CREATE [OR REPLACE] VIEW` statements in declaration order.
+///
+/// Validates that all declared model names are unique (case-insensitive) and
+/// that the mixed model dependency graph is acyclic.
+pub fn parse_model_decls(input: &str) -> Result<Vec<ModelDecl>> {
+    let cleaned = strip_sql_comments(input);
+    let mut decls = Vec::new();
+    for stmt in split_statements(&cleaned)? {
+        let trimmed = strip_leading_ws_and_block_comments(stmt)?;
+        if trimmed.is_empty() {
+            continue;
+        }
+        let decl = match classify_statement_kind(trimmed)? {
+            StatementKind::FlowTable => ModelDecl::FlowTable(parse_flow_table(trimmed)?),
+            StatementKind::View => ModelDecl::View(parse_view(trimmed)?),
+        };
+        decls.push(decl);
+    }
+    ensure!(
+        !decls.is_empty(),
+        FlockError::new("no CREATE FLOW TABLE or CREATE VIEW statements found")
+    );
+    validate_model_dag(&decls)?;
+    Ok(decls)
+}
+
+/// Validates that all model declarations have unique names (case-insensitive)
+/// and that their mixed dependency graph is acyclic.
+pub fn validate_model_dag(decls: &[ModelDecl]) -> Result<()> {
+    let _ = topological_order_indices(decls)?;
+    Ok(())
+}
+
+/// Returns references to `decls` in dependency-first topological order
+/// (every upstream declared view or flow table appears before any downstream
+/// model that references it).
+///
+/// Fails if model names collide (case-insensitively) or if a cycle exists.
+pub fn topological_order_models(decls: &[ModelDecl]) -> Result<Vec<&ModelDecl>> {
+    let order = topological_order_indices(decls)?;
+    Ok(order.into_iter().map(|idx| &decls[idx]).collect())
+}
+
+/// Computes the transitive external (non-declared) upstream base sources for
+/// every declared model in `decls`, expanding through both declared views and
+/// declared flow tables.
+///
+/// Each returned source list is deduplicated (case-insensitively) and sorted
+/// deterministically by lowercased source name. Fails if model names collide
+/// or if a cycle exists.
+pub fn resolve_transitive_sources(decls: &[ModelDecl]) -> Result<BTreeMap<String, Vec<String>>> {
+    let order = topological_order_indices(decls)?;
+    let mut name_to_idx: BTreeMap<String, usize> = BTreeMap::new();
+    for (idx, decl) in decls.iter().enumerate() {
+        name_to_idx.insert(decl.name().to_ascii_lowercase(), idx);
+    }
+
+    let mut bases_by_idx: Vec<BTreeMap<String, String>> = vec![BTreeMap::new(); decls.len()];
+    for &idx in &order {
+        let mut resolved = BTreeMap::new();
+        for src in decls[idx].sources() {
+            let lower = src.table.to_ascii_lowercase();
+            if let Some(&dep_idx) = name_to_idx.get(&lower) {
+                for (k, v) in &bases_by_idx[dep_idx] {
+                    resolved.entry(k.clone()).or_insert_with(|| v.clone());
+                }
+            } else {
+                resolved.entry(lower).or_insert_with(|| src.table.clone());
+            }
+        }
+        bases_by_idx[idx] = resolved;
+    }
+
+    let mut out = BTreeMap::new();
+    for (idx, decl) in decls.iter().enumerate() {
+        let sources = bases_by_idx[idx].values().cloned().collect();
+        out.insert(decl.name().to_owned(), sources);
+    }
+    Ok(out)
+}
+
+fn topological_order_indices(decls: &[ModelDecl]) -> Result<Vec<usize>> {
+    let mut name_to_idx: BTreeMap<String, usize> = BTreeMap::new();
+    for (idx, decl) in decls.iter().enumerate() {
+        let key = decl.name().to_ascii_lowercase();
+        if let Some(&prev_idx) = name_to_idx.get(&key) {
+            bail!(FlockError::new(format!(
+                "duplicate model name `{}` (conflicts with `{}`)",
+                decl.name(),
+                decls[prev_idx].name()
+            )));
+        }
+        name_to_idx.insert(key, idx);
+    }
+
+    // Adjacency list: deps[i] holds indices of declared models that decls[i] reads from.
+    let mut deps: Vec<Vec<usize>> = Vec::with_capacity(decls.len());
+    for decl in decls {
+        let mut edges = Vec::new();
+        let mut seen = BTreeSet::new();
+        for src in decl.sources() {
+            let key = src.table.to_ascii_lowercase();
+            if let Some(&dep_idx) = name_to_idx.get(&key)
+                && seen.insert(dep_idx)
+            {
+                edges.push(dep_idx);
+            }
+        }
+        deps.push(edges);
+    }
+
+    // 3-color DFS: 0 = unvisited, 1 = on active stack, 2 = finished.
+    let mut state = vec![0u8; decls.len()];
+    let mut stack = Vec::new();
+    let mut order = Vec::with_capacity(decls.len());
+
+    fn dfs(
+        node: usize,
+        decls: &[ModelDecl],
+        deps: &[Vec<usize>],
+        state: &mut [u8],
+        stack: &mut Vec<usize>,
+        order: &mut Vec<usize>,
+    ) -> Result<()> {
+        state[node] = 1;
+        stack.push(node);
+        for &dep in &deps[node] {
+            match state[dep] {
+                0 => dfs(dep, decls, deps, state, stack, order)?,
+                1 => {
+                    let start = stack.iter().position(|&idx| idx == dep).unwrap_or(0);
+                    let mut cycle: Vec<&str> = stack[start..]
+                        .iter()
+                        .map(|&idx| decls[idx].name())
+                        .collect();
+                    cycle.push(decls[dep].name());
+                    bail!(FlockError::new(format!(
+                        "cycle detected in model DAG: {}",
+                        cycle.join(" -> ")
+                    )));
+                }
+                _ => {}
+            }
+        }
+        stack.pop();
+        state[node] = 2;
+        order.push(node);
+        Ok(())
+    }
+
+    for idx in 0..decls.len() {
+        if state[idx] == 0 {
+            dfs(idx, decls, &deps, &mut state, &mut stack, &mut order)?;
+        }
+    }
+
+    Ok(order)
+}
+
 /// Parse one or more semicolon-separated `CREATE FLOW TABLE` statements.
+///
+/// Returns an error if the input contains `CREATE VIEW` statements; use
+/// [`parse_model_decls`] for mixed `VIEW` and `FLOW TABLE` files.
 pub fn parse_models_sql(input: &str) -> Result<Vec<FlowTableModel>> {
     let cleaned = strip_sql_comments(input);
     let mut models = Vec::new();
     let mut seen_lower = BTreeSet::new();
-    for stmt in split_statements(&cleaned) {
-        let trimmed = stmt.trim();
+    for stmt in split_statements(&cleaned)? {
+        let trimmed = strip_leading_ws_and_block_comments(stmt)?;
         if trimmed.is_empty() {
             continue;
+        }
+        if matches!(classify_statement_kind(trimmed)?, StatementKind::View) {
+            bail!(FlockError::new(
+                "CREATE VIEW statements are not supported by parse_models_sql; use parse_model_decls instead"
+            ));
         }
         let model = parse_flow_table(trimmed)?;
         let key = model.name.to_ascii_lowercase();
@@ -188,6 +440,37 @@ pub fn parse_models_sql(input: &str) -> Result<Vec<FlowTableModel>> {
         FlockError::new("no CREATE FLOW TABLE statements found")
     );
     Ok(models)
+}
+
+/// Parse a single `CREATE [OR REPLACE] VIEW <name> AS <SELECT>` statement.
+pub fn parse_view(statement: &str) -> Result<ViewModel> {
+    let cleaned = strip_sql_comments(statement);
+    let s = cleaned.trim().trim_end_matches(';').trim();
+    let (header, query_sql) = split_at_top_level_as(s)?;
+    let query_sql = query_sql.trim().to_owned();
+    ensure!(
+        !query_sql.is_empty(),
+        FlockError::new("empty query body after AS")
+    );
+
+    let parsed_header = parse_view_header(header)?;
+    let parsed_query = parse_select_query(&query_sql).or_raise(|| {
+        FlockError::new(format!(
+            "invalid SELECT query in view `{}`",
+            parsed_header.name
+        ))
+    })?;
+    let sources = extract_sources_from_query(&parsed_query);
+    let norm_sql = normalize_sql_tokens(&query_sql).unwrap_or_else(|_| query_sql.clone());
+    let query_hash = fnv1a_hex64(&[norm_sql.as_str()]);
+
+    Ok(ViewModel {
+        name: parsed_header.name,
+        or_replace: parsed_header.or_replace,
+        query_sql,
+        query_hash,
+        sources,
+    })
 }
 
 /// Deprecated alias for [`parse_flow_table`].
@@ -469,6 +752,120 @@ fn unquote(s: &str) -> String {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum StatementKind {
+    FlowTable,
+    View,
+}
+
+fn skip_block_comment(bytes: &[u8], start: usize) -> Result<usize> {
+    let mut i = start + 2;
+    let mut depth = 1usize;
+    while i < bytes.len() && depth > 0 {
+        if i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'*' {
+            depth += 1;
+            i += 2;
+        } else if i + 1 < bytes.len() && bytes[i] == b'*' && bytes[i + 1] == b'/' {
+            depth -= 1;
+            i += 2;
+        } else {
+            i += 1;
+        }
+    }
+    ensure!(
+        depth == 0,
+        FlockError::new("unterminated block comment in SQL")
+    );
+    Ok(i)
+}
+
+fn strip_leading_ws_and_block_comments(s: &str) -> Result<&str> {
+    let bytes = s.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i].is_ascii_whitespace() {
+            i += 1;
+        } else if i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'*' {
+            i = skip_block_comment(bytes, i)?;
+        } else {
+            break;
+        }
+    }
+    Ok(s[i..].trim_end())
+}
+
+fn leading_keywords(stmt: &str, max: usize) -> Result<Vec<&str>> {
+    let mut words = Vec::with_capacity(max);
+    let bytes = stmt.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() && words.len() < max {
+        if bytes[i].is_ascii_whitespace() {
+            i += 1;
+            continue;
+        }
+        if i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'*' {
+            i = skip_block_comment(bytes, i)?;
+            continue;
+        }
+        let start = i;
+        if bytes[i].is_ascii_alphabetic() || bytes[i] == b'_' {
+            while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
+                i += 1;
+            }
+            words.push(&stmt[start..i]);
+        } else {
+            break;
+        }
+    }
+    Ok(words)
+}
+
+fn classify_statement_kind(stmt: &str) -> Result<StatementKind> {
+    let words = leading_keywords(stmt, 5)?;
+    let first = words
+        .first()
+        .copied()
+        .ok_or_raise(|| FlockError::new("expected CREATE FLOW TABLE or CREATE VIEW statement"))?;
+    ensure!(
+        first.eq_ignore_ascii_case("CREATE"),
+        FlockError::new(format!(
+            "expected `CREATE FLOW TABLE` or `CREATE VIEW`, found `{first}`"
+        ))
+    );
+    let mut idx = 1usize;
+    if words.get(idx).is_some_and(|w| w.eq_ignore_ascii_case("OR")) {
+        idx += 1;
+        ensure!(
+            words
+                .get(idx)
+                .is_some_and(|w| w.eq_ignore_ascii_case("REPLACE")),
+            FlockError::new(format!(
+                "expected keyword `REPLACE` after `OR`, found `{}`",
+                words.get(idx).copied().unwrap_or("<eof>")
+            ))
+        );
+        idx += 1;
+    }
+    let kind = words.get(idx).copied().unwrap_or("<eof>");
+    if kind.eq_ignore_ascii_case("VIEW") {
+        Ok(StatementKind::View)
+    } else if kind.eq_ignore_ascii_case("FLOW") || kind.eq_ignore_ascii_case("DYNAMIC") {
+        Ok(StatementKind::FlowTable)
+    } else if kind.eq_ignore_ascii_case("TEMP") || kind.eq_ignore_ascii_case("TEMPORARY") {
+        bail!(FlockError::new(format!(
+            "unsupported clause `{kind}` in CREATE VIEW; only persistent views are supported"
+        )))
+    } else if kind.eq_ignore_ascii_case("MATERIALIZED") {
+        bail!(FlockError::new(
+            "unsupported clause `MATERIALIZED` in CREATE VIEW; use CREATE FLOW TABLE instead"
+        ))
+    } else {
+        bail!(FlockError::new(format!(
+            "expected `FLOW TABLE` or `VIEW` after `CREATE`, found `{kind}`"
+        )))
+    }
+}
+
 fn strip_sql_comments(input: &str) -> String {
     let mut out = String::with_capacity(input.len());
     let mut chars = input.chars().peekable();
@@ -499,42 +896,62 @@ fn strip_sql_comments(input: &str) -> String {
     out
 }
 
-fn split_statements(input: &str) -> Vec<&str> {
+fn split_statements(input: &str) -> Result<Vec<&str>> {
+    let bytes = input.as_bytes();
     let mut parts = Vec::new();
     let mut start = 0usize;
     let mut in_single = false;
+    let mut in_double = false;
     let mut depth = 0usize;
-    for (i, ch) in input.char_indices() {
-        match ch {
-            '\'' => in_single = !in_single,
-            '(' if !in_single => depth += 1,
-            ')' if !in_single => depth = depth.saturating_sub(1),
-            ';' if !in_single && depth == 0 => {
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if !in_single && !in_double && b == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'*' {
+            i = skip_block_comment(bytes, i)?;
+            continue;
+        }
+        match b {
+            b'\'' if !in_double => in_single = !in_single,
+            b'"' if !in_single => in_double = !in_double,
+            b'(' if !in_single && !in_double => depth += 1,
+            b')' if !in_single && !in_double => depth = depth.saturating_sub(1),
+            b';' if !in_single && !in_double && depth == 0 => {
                 parts.push(&input[start..i]);
                 start = i + 1;
             }
             _ => {}
         }
+        i += 1;
     }
     if start < input.len() {
         parts.push(&input[start..]);
     }
-    parts
+    Ok(parts)
 }
 
 fn split_at_top_level_as(s: &str) -> Result<(&str, &str)> {
     let bytes = s.as_bytes();
     let mut in_single = false;
+    let mut in_double = false;
     let mut depth = 0usize;
     let mut i = 0usize;
     while i < bytes.len() {
         let b = bytes[i];
-        if b == b'\'' {
+        if !in_single && !in_double && b == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'*' {
+            i = skip_block_comment(bytes, i)?;
+            continue;
+        }
+        if b == b'\'' && !in_double {
             in_single = !in_single;
             i += 1;
             continue;
         }
-        if !in_single {
+        if b == b'"' && !in_single {
+            in_double = !in_double;
+            i += 1;
+            continue;
+        }
+        if !in_single && !in_double {
             if b == b'(' {
                 depth += 1;
             } else if b == b')' {
@@ -553,7 +970,7 @@ fn split_at_top_level_as(s: &str) -> Result<(&str, &str)> {
         i += 1;
     }
     bail!(FlockError::new(
-        "missing top-level AS <SELECT ...> in CREATE FLOW TABLE"
+        "missing top-level AS <SELECT ...> in model statement"
     ))
 }
 

@@ -85,8 +85,11 @@ impl FlockClientConfig {
     }
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FlockJobRequest {
+    /// Manager identity for writes submitted to Flock.
+    #[serde(default = "gooseflow_origin", skip_serializing_if = "Option::is_none")]
+    pub write_origin: Option<String>,
     pub sql: String,
     /// Sent via `X-Tenant-Id` HTTP header (never inside JSON body).
     #[serde(skip)]
@@ -108,6 +111,28 @@ pub struct FlockJobRequest {
     /// Read-only, materialized upstream job results keyed by SQL alias.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub inputs: BTreeMap<String, String>,
+}
+
+pub(crate) fn gooseflow_origin() -> Option<String> {
+    Some(goose_iceberg_catalog::MANAGED_BY_GOOSEFLOW.to_owned())
+}
+
+impl Default for FlockJobRequest {
+    fn default() -> Self {
+        Self {
+            write_origin: gooseflow_origin(),
+            sql: String::new(),
+            tenant_id: None,
+            memory_limit: None,
+            idempotency_key: None,
+            timeout_ms: None,
+            max_scan_bytes: None,
+            workspace: None,
+            wait_ms: None,
+            result_mode: None,
+            inputs: BTreeMap::new(),
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]

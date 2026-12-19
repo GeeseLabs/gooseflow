@@ -265,6 +265,9 @@ mod flock_cmd_tests {
         let reqs = captured.lock().unwrap();
         assert_eq!(reqs.len(), 3);
         assert!(reqs[1].contains("CATALOG lake TYPE ICEBERG"));
+        for req in &reqs[1..] {
+            assert!(req.contains(r#""write_origin":"gooseflow""#));
+        }
         assert!(reqs[1].contains("CREATE OR REPLACE TABLE clean_orders USING ICEBERG"));
         assert!(reqs[2].contains("CATALOG lake TYPE ICEBERG"));
         assert!(reqs[2].contains("CREATE OR REPLACE TABLE user_totals USING ICEBERG"));

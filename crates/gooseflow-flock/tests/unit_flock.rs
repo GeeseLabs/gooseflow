@@ -1498,3 +1498,11 @@ mod sql_ast_tests {
         }
     }
 }
+
+#[test]
+fn legacy_job_defaults_to_gooseflow() {
+    use gooseflow_flock::client::FlockJobRequest;
+    let req: FlockJobRequest = serde_json::from_str(r#"{"sql":"SELECT 1"}"#).unwrap();
+    assert_eq!(req.write_origin.as_deref(), Some("gooseflow"));
+    assert_eq!(req.write_origin, FlockJobRequest::default().write_origin);
+}

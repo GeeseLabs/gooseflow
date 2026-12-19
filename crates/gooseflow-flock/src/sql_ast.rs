@@ -2309,6 +2309,63 @@ fn is_disallowed_expr_start_kw(w: &str) -> bool {
     )
 }
 
+/// Parsed header of a `CREATE [OR REPLACE] VIEW <name>` declaration.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct ViewHeader {
+    pub name: String,
+    pub or_replace: bool,
+}
+
+/// Parses and validates the header portion (before `AS`) of a
+/// `CREATE [OR REPLACE] VIEW <name>` statement.
+pub(crate) fn parse_view_header(header: &str) -> Result<ViewHeader> {
+    let mut parser = Parser::new(header)?;
+    ensure!(
+        !parser.tokens.is_empty(),
+        FlockError::new("empty CREATE VIEW header")
+    );
+    parser.expect_kw("CREATE")?;
+    let or_replace = if parser.eat_kw("OR") {
+        parser.expect_kw("REPLACE")?;
+        true
+    } else {
+        false
+    };
+    if parser.is_kw("TEMP") || parser.is_kw("TEMPORARY") {
+        let kw = parser.peek_display();
+        bail!(FlockError::new(format!(
+            "unsupported clause `{kw}` in CREATE VIEW; only persistent views are supported"
+        )));
+    }
+    if parser.is_kw("MATERIALIZED") {
+        bail!(FlockError::new(
+            "unsupported clause `MATERIALIZED` in CREATE VIEW; use CREATE FLOW TABLE instead"
+        ));
+    }
+    parser.expect_kw("VIEW")?;
+    ensure!(
+        parser.peek().is_some(),
+        FlockError::new("missing view name in CREATE VIEW")
+    );
+    if parser.is_kw("IF") && parser.peek_at(1).is_some_and(|t| t.is_kw("NOT")) {
+        bail!(FlockError::new(
+            "unsupported clause `IF NOT EXISTS` in CREATE VIEW; use CREATE OR REPLACE VIEW"
+        ));
+    }
+    let mut parts = vec![parser.parse_ident_text()?];
+    while parser.eat_sym(".") {
+        parts.push(parser.parse_ident_text()?);
+    }
+    let name = parts.join(".");
+    if parser.peek().is_some() {
+        bail!(FlockError::new(format!(
+            "unsupported clause `{}` in CREATE VIEW `{name}`",
+            parser.peek_display()
+        )));
+    }
+    Ok(ViewHeader { name, or_replace })
+}
+
 /// Parses and strictly validates a single read-only SQL `SELECT` query
 /// (including `WITH ... SELECT ...` and set operations). Rejects DML/DDL,
 /// malformed syntax, empty projections, unbalanced parens, and trailing tokens.
@@ -2325,7 +2382,7 @@ pub fn parse_select_query(sql: &str) -> Result<Query> {
     ensure!(
         first_ok,
         FlockError::new(format!(
-            "flow table query must be a SELECT statement, found `{}`",
+            "SQL query must be a SELECT statement, found `{}`",
             parser.peek_display()
         ))
     );

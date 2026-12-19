@@ -32,6 +32,7 @@ gooseflow-plan.workspace = true
 jiff.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+toml.workspace = true
 
 [dev-dependencies]
 goose-dataframe.workspace = true

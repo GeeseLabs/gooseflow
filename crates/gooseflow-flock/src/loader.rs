@@ -18,6 +18,7 @@
 
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;
+use std::fmt;
 use std::io::Write;
 use std::path::Path;
 use std::path::PathBuf;
@@ -42,6 +43,7 @@ use crate::error::bail;
 use crate::error::ensure;
 use crate::s3_cas::LINEAGE_SNAPSHOT_ID_PROP;
 use crate::s3_cas::S3CasCatalogConfig;
+use crate::s3_cas::S3CasStaticCredentials;
 use crate::s3_cas::S3CasWarehouse;
 use crate::sql_model::FlowTableModel;
 use crate::sql_model::parse_models_sql;
@@ -704,7 +706,11 @@ impl WarehouseStore {
     }
 }
 
-/// Resolved local Iceberg warehouse table directory layout parsed from `warehouse.json`.
+/// Deprecation warning emitted when legacy `--warehouse` (`warehouse.json`) is used.
+pub const LEGACY_WAREHOUSE_DEPRECATION_WARNING: &str = "warning: `--warehouse` (`warehouse.json`) is deprecated and will be removed in a future release; configure `[catalogs.*]` in `Goosefile.toml` and pass `--goosefile` instead";
+
+/// Resolved local Iceberg warehouse table directory layout parsed from `Goosefile.toml`
+/// or legacy `warehouse.json`.
 #[derive(Clone, Debug, Default)]
 pub struct WarehouseLayout {
     /// Explicitly configured `sources` and `tables` paths (resolved relative to config dir).
@@ -726,12 +732,1345 @@ impl WarehouseLayout {
         {
             return Some(p.clone());
         }
-        self.warehouse_root.as_ref().map(|root| root.join(table))
+        let root = self.warehouse_root.as_ref()?;
+        let direct = root.join(table);
+        if direct.exists() || !table.contains('.') {
+            return Some(direct);
+        }
+        let parts: Vec<&str> = table.split('.').collect();
+        if parts.len() >= 2 {
+            let mut nested = root.clone();
+            for seg in &parts[1..] {
+                nested.push(seg);
+            }
+            if nested.exists() {
+                return Some(nested);
+            }
+            if let Some(last) = parts.last() {
+                let leaf = root.join(last);
+                if leaf.exists() {
+                    return Some(leaf);
+                }
+            }
+        }
+        Some(direct)
     }
 }
 
-/// Opens a warehouse JSON manifest as either a local directory layout or a
-/// serverless S3-CAS (`iceberg-s3`) catalog store.
+fn default_goosefile_version() -> u32 {
+    1
+}
+
+fn default_read_only() -> bool {
+    true
+}
+
+/// Parsed GooseDB `Goosefile.toml` (or JSON) workspace specification.
+#[derive(Clone, Debug, PartialEq, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct GoosefileSpec {
+    #[serde(default = "default_goosefile_version")]
+    pub version: u32,
+    #[serde(default)]
+    pub include: Vec<PathBuf>,
+    #[serde(default)]
+    pub defaults: GoosefileDefaults,
+    #[serde(default)]
+    pub limits: Option<Value>,
+    #[serde(default)]
+    pub auth: BTreeMap<String, GoosefileAuthSpec>,
+    #[serde(default)]
+    pub catalogs: BTreeMap<String, GoosefileCatalogSpec>,
+    #[serde(default)]
+    pub tables: BTreeMap<String, GoosefileTableSpec>,
+    #[serde(default)]
+    pub views: BTreeMap<String, Value>,
+    #[serde(default)]
+    pub profiles: BTreeMap<String, Value>,
+}
+
+impl Default for GoosefileSpec {
+    fn default() -> Self {
+        Self {
+            version: 1,
+            include: Vec::new(),
+            defaults: GoosefileDefaults::default(),
+            limits: None,
+            auth: BTreeMap::new(),
+            catalogs: BTreeMap::new(),
+            tables: BTreeMap::new(),
+            views: BTreeMap::new(),
+            profiles: BTreeMap::new(),
+        }
+    }
+}
+
+/// `[defaults]` section of a `Goosefile.toml`.
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct GoosefileDefaults {
+    #[serde(rename = "use", alias = "database")]
+    pub database: Option<String>,
+    pub timezone: Option<String>,
+    pub stage_execution_mode: Option<String>,
+    pub read_only: Option<bool>,
+}
+
+/// Secret reference matching GooseDB's `{ env = "..." }`, `{ file = "..." }`, or `{ literal = "..."
+/// }`.
+#[derive(Clone, PartialEq, Eq, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GoosefileSecretValue {
+    Env(String),
+    File(PathBuf),
+    Literal(String),
+}
+
+impl fmt::Debug for GoosefileSecretValue {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Env(key) => f.debug_tuple("Env").field(key).finish(),
+            Self::File(path) => f.debug_tuple("File").field(path).finish(),
+            Self::Literal(_) => f.write_str("Literal(***)"),
+        }
+    }
+}
+
+impl GoosefileSecretValue {
+    fn is_host_bound(&self) -> bool {
+        matches!(self, Self::Env(_) | Self::File(_))
+    }
+
+    fn resolve_with_env(
+        &self,
+        base_dir: &Path,
+        label: &str,
+        env_lookup: &impl Fn(&str) -> Option<String>,
+    ) -> Result<String> {
+        match self {
+            Self::Literal(v) => {
+                ensure!(
+                    !v.is_empty(),
+                    FlockError::new(format!("Goosefile {label} literal secret cannot be empty"))
+                );
+                Ok(v.clone())
+            }
+            Self::Env(var) => {
+                let trimmed = var.trim();
+                ensure!(
+                    !trimmed.is_empty(),
+                    FlockError::new(format!(
+                        "Goosefile {label} credential env var name cannot be empty"
+                    ))
+                );
+                let value = env_lookup(trimmed).ok_or_raise(|| {
+                    FlockError::new(format!(
+                        "Goosefile {label} requires environment variable `{trimmed}` to be set"
+                    ))
+                })?;
+                ensure!(
+                    !value.is_empty(),
+                    FlockError::new(format!(
+                        "Goosefile {label} environment variable `{trimmed}` is empty"
+                    ))
+                );
+                Ok(value)
+            }
+            Self::File(rel) => {
+                let path = if rel.is_absolute() {
+                    rel.clone()
+                } else {
+                    base_dir.join(rel)
+                };
+                let raw = std::fs::read_to_string(&path).or_raise(|| {
+                    FlockError::new(format!(
+                        "reading Goosefile {label} credential file {}",
+                        path.display()
+                    ))
+                })?;
+                let trimmed = raw.trim_end_matches(['\r', '\n']);
+                ensure!(
+                    !trimmed.is_empty(),
+                    FlockError::new(format!(
+                        "Goosefile {label} credential file {} is empty",
+                        path.display()
+                    ))
+                );
+                Ok(trimmed.to_owned())
+            }
+        }
+    }
+}
+
+/// `[auth.<name>]` entry in a `Goosefile.toml`.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
+pub enum GoosefileAuthSpec {
+    S3 {
+        #[serde(default)]
+        internal: bool,
+        #[serde(default)]
+        region: Option<String>,
+        #[serde(default)]
+        endpoint: Option<String>,
+        #[serde(default)]
+        url_style: Option<String>,
+        #[serde(default)]
+        access_key_id: Option<GoosefileSecretValue>,
+        #[serde(default)]
+        secret_access_key: Option<GoosefileSecretValue>,
+        #[serde(default)]
+        session_token: Option<GoosefileSecretValue>,
+        #[serde(default)]
+        scope: Option<String>,
+    },
+    AwsChain {
+        #[serde(default)]
+        profile: Option<String>,
+        #[serde(default)]
+        region: Option<String>,
+        #[serde(default)]
+        endpoint: Option<String>,
+        #[serde(default)]
+        scope: Option<String>,
+    },
+    OidcSts {
+        role_arn: String,
+        region: String,
+        #[serde(default)]
+        sts_endpoint: Option<String>,
+        #[serde(default)]
+        role_session_name: Option<String>,
+        #[serde(default)]
+        session_policy: Option<String>,
+        #[serde(default)]
+        scope: Option<String>,
+    },
+    Gcs {
+        #[serde(default)]
+        credential_file: Option<PathBuf>,
+        #[serde(default)]
+        token: Option<GoosefileSecretValue>,
+        #[serde(default)]
+        scope: Option<String>,
+    },
+    Azure {
+        account_name: String,
+        #[serde(default)]
+        endpoint: Option<String>,
+        #[serde(default)]
+        sas_token: Option<GoosefileSecretValue>,
+        #[serde(default)]
+        access_key: Option<GoosefileSecretValue>,
+        #[serde(default)]
+        scope: Option<String>,
+    },
+    Bearer {
+        token: GoosefileSecretValue,
+    },
+    #[serde(rename = "oauth2")]
+    OAuth2 {
+        token_url: String,
+        client_id: GoosefileSecretValue,
+        client_secret: GoosefileSecretValue,
+        #[serde(default)]
+        audience: Option<String>,
+        #[serde(default)]
+        scope: Option<String>,
+    },
+    Passthrough {
+        #[serde(default)]
+        token_exchange_uri: Option<String>,
+        #[serde(default)]
+        audience: Option<String>,
+        #[serde(default)]
+        scope: Option<String>,
+    },
+}
+
+impl GoosefileAuthSpec {
+    fn kind_name(&self) -> &'static str {
+        match self {
+            Self::S3 { .. } => "s3",
+            Self::AwsChain { .. } => "aws_chain",
+            Self::OidcSts { .. } => "oidc_sts",
+            Self::Gcs { .. } => "gcs",
+            Self::Azure { .. } => "azure",
+            Self::Bearer { .. } => "bearer",
+            Self::OAuth2 { .. } => "oauth2",
+            Self::Passthrough { .. } => "passthrough",
+        }
+    }
+
+    fn is_host_bound(&self) -> bool {
+        match self {
+            Self::S3 {
+                access_key_id,
+                secret_access_key,
+                session_token,
+                ..
+            } => {
+                access_key_id
+                    .as_ref()
+                    .is_some_and(GoosefileSecretValue::is_host_bound)
+                    || secret_access_key
+                        .as_ref()
+                        .is_some_and(GoosefileSecretValue::is_host_bound)
+                    || session_token
+                        .as_ref()
+                        .is_some_and(GoosefileSecretValue::is_host_bound)
+            }
+            Self::AwsChain { .. } => true,
+            Self::Gcs {
+                credential_file,
+                token,
+                ..
+            } => {
+                credential_file.is_some()
+                    || token
+                        .as_ref()
+                        .is_some_and(GoosefileSecretValue::is_host_bound)
+            }
+            Self::Azure {
+                sas_token,
+                access_key,
+                ..
+            } => {
+                sas_token
+                    .as_ref()
+                    .is_some_and(GoosefileSecretValue::is_host_bound)
+                    || access_key
+                        .as_ref()
+                        .is_some_and(GoosefileSecretValue::is_host_bound)
+            }
+            Self::Bearer { token } => token.is_host_bound(),
+            Self::OAuth2 {
+                client_id,
+                client_secret,
+                ..
+            } => client_id.is_host_bound() || client_secret.is_host_bound(),
+            Self::OidcSts { .. } | Self::Passthrough { .. } => false,
+        }
+    }
+}
+
+/// `[catalogs.<alias>]` entry in a `Goosefile.toml`.
+#[derive(Clone, Debug, PartialEq, serde::Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
+pub enum GoosefileCatalogSpec {
+    #[serde(rename = "iceberg-s3", alias = "iceberg_s3")]
+    IcebergS3 {
+        #[serde(default)]
+        description: Option<String>,
+        uri: String,
+        #[serde(default)]
+        auth: Option<String>,
+        #[serde(default)]
+        namespace: Option<String>,
+        #[serde(default)]
+        compute: Option<String>,
+        #[serde(default = "default_read_only")]
+        read_only: bool,
+        #[serde(default)]
+        limits: Option<Value>,
+        #[serde(default)]
+        allow_roles: Vec<String>,
+        #[serde(default)]
+        write_roles: Vec<String>,
+    },
+    Iceberg {
+        #[serde(default)]
+        description: Option<String>,
+        uri: String,
+        #[serde(default)]
+        auth: Option<String>,
+        #[serde(default)]
+        compute: Option<String>,
+        #[serde(default = "default_read_only")]
+        read_only: bool,
+        #[serde(default)]
+        limits: Option<Value>,
+        #[serde(default)]
+        allow_roles: Vec<String>,
+        #[serde(default)]
+        write_roles: Vec<String>,
+    },
+    Directory {
+        #[serde(default)]
+        description: Option<String>,
+        uri: String,
+        #[serde(default)]
+        auth: Option<String>,
+        #[serde(default)]
+        compute: Option<String>,
+        #[serde(default = "default_read_only")]
+        read_only: bool,
+        #[serde(default)]
+        limits: Option<Value>,
+        #[serde(default)]
+        allow_roles: Vec<String>,
+        #[serde(default)]
+        write_roles: Vec<String>,
+    },
+    IcebergRest {
+        #[serde(default)]
+        description: Option<String>,
+        uri: String,
+        #[serde(default)]
+        warehouse: Option<String>,
+        #[serde(default)]
+        prefix: Option<String>,
+        #[serde(default)]
+        auth: Option<String>,
+        #[serde(default)]
+        compute: Option<String>,
+        #[serde(default = "default_read_only")]
+        read_only: bool,
+        #[serde(default)]
+        limits: Option<Value>,
+        #[serde(default)]
+        allow_roles: Vec<String>,
+        #[serde(default)]
+        write_roles: Vec<String>,
+    },
+    Remote {
+        #[serde(default)]
+        description: Option<String>,
+        compute: String,
+    },
+    Sample {
+        #[serde(default)]
+        description: Option<String>,
+        dataset: String,
+        #[serde(default)]
+        sf: Option<f64>,
+        #[serde(default)]
+        seed: Option<u64>,
+    },
+    Plugin {
+        #[serde(default)]
+        description: Option<String>,
+        driver: String,
+        #[serde(default)]
+        uri: Option<String>,
+        #[serde(default)]
+        auth: Option<String>,
+        #[serde(default)]
+        compute: Option<String>,
+        #[serde(default = "default_read_only")]
+        read_only: bool,
+        #[serde(default)]
+        options: BTreeMap<String, Value>,
+        #[serde(default)]
+        allow_roles: Vec<String>,
+        #[serde(default)]
+        write_roles: Vec<String>,
+    },
+}
+
+impl GoosefileCatalogSpec {
+    /// Returns the named compute connection configured on this catalog, if any.
+    pub fn compute(&self) -> Option<&str> {
+        match self {
+            Self::Remote { compute, .. } => Some(compute.as_str()),
+            Self::IcebergS3 { compute, .. }
+            | Self::Iceberg { compute, .. }
+            | Self::Directory { compute, .. }
+            | Self::IcebergRest { compute, .. }
+            | Self::Plugin { compute, .. } => {
+                compute.as_deref().map(str::trim).filter(|s| !s.is_empty())
+            }
+            Self::Sample { .. } => None,
+        }
+    }
+
+    fn is_warehouse_backed(&self) -> bool {
+        matches!(
+            self,
+            Self::IcebergS3 { .. } | Self::Iceberg { .. } | Self::Directory { .. }
+        )
+    }
+}
+
+/// `[tables.<name>]` entry in a `Goosefile.toml`.
+#[derive(Clone, Debug, PartialEq, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct GoosefileTableSpec {
+    pub uri: GoosefileOneOrMany,
+    #[serde(default)]
+    pub format: Option<Value>,
+    #[serde(default)]
+    pub auth: Option<String>,
+    #[serde(default = "default_read_only")]
+    pub read_only: bool,
+    #[serde(default)]
+    pub limits: Option<Value>,
+    #[serde(default)]
+    pub description: Option<String>,
+}
+
+/// Single string or list of strings for `[tables.<name>].uri`.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Deserialize)]
+#[serde(untagged)]
+pub enum GoosefileOneOrMany {
+    One(String),
+    Many(Vec<String>),
+}
+
+impl GoosefileOneOrMany {
+    fn first(&self) -> Option<&str> {
+        match self {
+            Self::One(s) => Some(s.as_str()),
+            Self::Many(items) => items.first().map(String::as_str),
+        }
+    }
+}
+
+fn is_remote_uri(uri: &str) -> bool {
+    let lower = uri.trim().to_ascii_lowercase();
+    lower.contains("://") && !lower.starts_with("file://")
+}
+
+fn resolve_local_uri(uri: &str, base_dir: &Path) -> PathBuf {
+    let trimmed = uri.trim();
+    let stripped = trimmed
+        .strip_prefix("file://")
+        .or_else(|| trimmed.strip_prefix("FILE://"))
+        .unwrap_or(trimmed);
+    let p = Path::new(stripped);
+    if p.is_absolute() {
+        p.to_path_buf()
+    } else {
+        base_dir.join(p)
+    }
+}
+
+fn infer_local_directory_catalogs(doc: &mut Value) {
+    if let Some(catalogs) = doc.get_mut("catalogs").and_then(Value::as_object_mut) {
+        for catalog in catalogs.values_mut() {
+            if catalog.get("type").is_some() {
+                continue;
+            }
+            let Some(uri) = catalog.get("uri").and_then(Value::as_str) else {
+                continue;
+            };
+            if !uri.is_empty() && !is_remote_uri(uri) {
+                catalog["type"] = Value::String("directory".to_owned());
+            }
+        }
+    }
+}
+
+/// Parses a `Goosefile.toml` (or JSON Goosefile) workspace document.
+pub fn parse_goosefile_spec(text: &str) -> Result<GoosefileSpec> {
+    let trimmed = text.trim_start_matches('\u{feff}').trim();
+    ensure!(!trimmed.is_empty(), FlockError::new("Goosefile is empty"));
+    let mut doc: Value = if trimmed.starts_with('{') {
+        serde_json::from_str(trimmed)
+            .or_raise(|| FlockError::new("parsing Goosefile JSON workspace document"))?
+    } else {
+        toml::from_str(trimmed)
+            .or_raise(|| FlockError::new("parsing Goosefile TOML workspace document"))?
+    };
+    if let Some(ver) = doc.get("version")
+        && ver.as_u64() != Some(1)
+    {
+        bail!(FlockError::new(
+            "unsupported Goosefile version; expected version = 1"
+        ));
+    }
+    infer_local_directory_catalogs(&mut doc);
+    let spec: GoosefileSpec = serde_json::from_value(doc)
+        .or_raise(|| FlockError::new("invalid Goosefile workspace schema"))?;
+    ensure!(
+        spec.version == 1,
+        FlockError::new("unsupported Goosefile version; expected version = 1")
+    );
+    Ok(spec)
+}
+
+/// Reads and parses a `Goosefile.toml` (or JSON Goosefile) from disk.
+pub fn load_goosefile_spec(path: &Path) -> Result<GoosefileSpec> {
+    let text = load_goosefile(path)?;
+    parse_goosefile_spec(&text)
+        .or_raise(|| FlockError::new(format!("loading Goosefile {}", path.display())))
+}
+
+/// Returns `true` when `spec` declares host-bound credentials (`{ env = ... }`,
+/// `{ file = ... }`, `aws_chain`) or local filesystem catalog/table paths that
+/// should remain host-mounted (`goose serve -w Goosefile.toml`) instead of being
+/// forwarded in untrusted per-request `/api/v1/jobs` payloads.
+pub fn goosefile_has_host_bound_resources(spec: &GoosefileSpec) -> bool {
+    if spec.auth.values().any(GoosefileAuthSpec::is_host_bound) {
+        return true;
+    }
+    if spec.catalogs.values().any(|cat| match cat {
+        GoosefileCatalogSpec::Iceberg { uri, .. } | GoosefileCatalogSpec::Directory { uri, .. } => {
+            !is_remote_uri(uri)
+        }
+        _ => false,
+    }) {
+        return true;
+    }
+    spec.tables
+        .values()
+        .any(|tbl| tbl.uri.first().is_some_and(|u| !is_remote_uri(u)))
+}
+
+/// Resolves a named compute connection from `[catalogs.<alias>].compute`,
+/// preferring the catalog named by `[defaults].use` if present and otherwise
+/// returning the unique `compute` name declared across `[catalogs.*]`.
+pub fn goosefile_compute_connection(spec: &GoosefileSpec) -> Option<String> {
+    if let Some(default_use) = spec.defaults.database.as_deref() {
+        let alias = default_use.trim().split('.').next().unwrap_or_default();
+        if !alias.is_empty()
+            && let Some((_, cat)) = spec
+                .catalogs
+                .iter()
+                .find(|(k, _)| k.eq_ignore_ascii_case(alias))
+            && let Some(compute) = cat.compute()
+        {
+            return Some(compute.to_owned());
+        }
+    }
+    let unique: BTreeSet<&str> = spec
+        .catalogs
+        .values()
+        .filter_map(GoosefileCatalogSpec::compute)
+        .collect();
+    if unique.len() == 1 {
+        unique.into_iter().next().map(str::to_owned)
+    } else {
+        None
+    }
+}
+
+fn parse_url_style(raw: Option<&str>, auth_name: &str) -> Result<Option<bool>> {
+    let Some(style) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(None);
+    };
+    if style.eq_ignore_ascii_case("path") {
+        Ok(Some(true))
+    } else if style.eq_ignore_ascii_case("vhost")
+        || style.eq_ignore_ascii_case("virtual_host")
+        || style.eq_ignore_ascii_case("virtual-host")
+    {
+        Ok(Some(false))
+    } else {
+        bail!(FlockError::new(format!(
+            "invalid `url_style` (`{style}`) in Goosefile `[auth.{auth_name}]`; expected `path` or `vhost`"
+        )));
+    }
+}
+
+fn select_goosefile_warehouse_catalog(
+    spec: &GoosefileSpec,
+) -> Result<Option<(&str, &GoosefileCatalogSpec, String)>> {
+    let default_use = spec
+        .defaults
+        .database
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
+    if let Some(use_str) = default_use {
+        let (head, rest) = match use_str.split_once('.') {
+            Some((h, r)) => (h.trim(), Some(r.trim()).filter(|s| !s.is_empty())),
+            None => (use_str, None),
+        };
+        if let Some((alias, cat)) = spec
+            .catalogs
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case(head))
+        {
+            if cat.is_warehouse_backed() {
+                let ns = rest.unwrap_or("main").to_owned();
+                return Ok(Some((alias.as_str(), cat, ns)));
+            }
+            if matches!(cat, GoosefileCatalogSpec::IcebergRest { .. }) {
+                bail!(FlockError::new(format!(
+                    "Goosefile catalog `{alias}` uses `iceberg_rest`, which cannot be opened directly as a local or S3-CAS warehouse; pass `--catalog-state` for snapshot tracking"
+                )));
+            }
+        }
+    }
+
+    let warehouse_cats: Vec<(&str, &GoosefileCatalogSpec)> = spec
+        .catalogs
+        .iter()
+        .filter(|(_, cat)| cat.is_warehouse_backed())
+        .map(|(k, v)| (k.as_str(), v))
+        .collect();
+
+    match warehouse_cats.as_slice() {
+        [] => Ok(None),
+        [(alias, cat)] => {
+            let ns = default_use
+                .filter(|u| {
+                    !u.contains('.') && !spec.catalogs.keys().any(|k| k.eq_ignore_ascii_case(u))
+                })
+                .unwrap_or("main")
+                .to_owned();
+            Ok(Some((*alias, *cat, ns)))
+        }
+        many => {
+            let names: Vec<&str> = many.iter().map(|(k, _)| *k).collect();
+            bail!(FlockError::new(format!(
+                "Goosefile defines multiple warehouse catalogs ({}); set `[defaults].use = \"<alias>\"` (or `\"<alias>.<namespace>\"`) to select one",
+                names.join(", ")
+            )));
+        }
+    }
+}
+
+/// Resolves an `iceberg-s3` catalog and its referenced `[auth.*]` entry from a
+/// parsed [`GoosefileSpec`] into [`S3CasCatalogConfig`] and optional static
+/// credentials, using a caller-provided environment lookup for deterministic tests.
+pub fn resolve_goosefile_s3_config_with_env(
+    spec: &GoosefileSpec,
+    base_dir: &Path,
+    env_lookup: &impl Fn(&str) -> Option<String>,
+) -> Result<Option<(S3CasCatalogConfig, Option<S3CasStaticCredentials>)>> {
+    let Some((alias, cat, default_ns)) = select_goosefile_warehouse_catalog(spec)? else {
+        return Ok(None);
+    };
+    let GoosefileCatalogSpec::IcebergS3 {
+        uri,
+        auth,
+        namespace,
+        ..
+    } = cat
+    else {
+        return Ok(None);
+    };
+
+    let ns = namespace
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .unwrap_or(default_ns);
+
+    let mut cfg = S3CasCatalogConfig {
+        warehouse: uri.trim().to_owned(),
+        namespace: ns,
+        catalog_alias: Some(alias.to_owned()),
+        endpoint: None,
+        region: None,
+        path_style: None,
+        access_key_env: None,
+        secret_key_env: None,
+        session_token_env: None,
+    };
+    let mut static_creds: Option<S3CasStaticCredentials> = None;
+
+    if let Some(auth_name) = auth.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        let auth_spec = spec.auth.get(auth_name).ok_or_raise(|| {
+            FlockError::new(format!(
+                "Goosefile catalog `{alias}` references unknown auth `{auth_name}`"
+            ))
+        })?;
+        match auth_spec {
+            GoosefileAuthSpec::S3 {
+                region,
+                endpoint,
+                url_style,
+                access_key_id,
+                secret_access_key,
+                session_token,
+                ..
+            } => {
+                cfg.region = region.clone();
+                cfg.endpoint = endpoint.clone();
+                cfg.path_style = parse_url_style(url_style.as_deref(), auth_name)?;
+
+                let ak = access_key_id
+                    .as_ref()
+                    .map(|v| {
+                        v.resolve_with_env(
+                            base_dir,
+                            &format!("`[auth.{auth_name}].access_key_id`"),
+                            env_lookup,
+                        )
+                    })
+                    .transpose()?;
+                let sk = secret_access_key
+                    .as_ref()
+                    .map(|v| {
+                        v.resolve_with_env(
+                            base_dir,
+                            &format!("`[auth.{auth_name}].secret_access_key`"),
+                            env_lookup,
+                        )
+                    })
+                    .transpose()?;
+                let st = session_token
+                    .as_ref()
+                    .map(|v| {
+                        v.resolve_with_env(
+                            base_dir,
+                            &format!("`[auth.{auth_name}].session_token`"),
+                            env_lookup,
+                        )
+                    })
+                    .transpose()?;
+
+                if ak.is_some() || sk.is_some() || st.is_some() {
+                    ensure!(
+                        ak.is_some() && sk.is_some(),
+                        FlockError::new(format!(
+                            "Goosefile `[auth.{auth_name}]` must specify both `access_key_id` and `secret_access_key`"
+                        ))
+                    );
+                    static_creds = Some(S3CasStaticCredentials {
+                        access_key_id: ak,
+                        secret_access_key: sk,
+                        session_token: st,
+                    });
+                }
+            }
+            GoosefileAuthSpec::AwsChain {
+                region, endpoint, ..
+            } => {
+                cfg.region = region.clone();
+                cfg.endpoint = endpoint.clone();
+            }
+            other => {
+                bail!(FlockError::new(format!(
+                    "Goosefile catalog `{alias}` (`iceberg-s3`) requires `s3` or `aws_chain` auth, got `{}` in `[auth.{auth_name}]`",
+                    other.kind_name()
+                )));
+            }
+        }
+    }
+
+    Ok(Some((cfg, static_creds)))
+}
+
+/// Resolves an `iceberg-s3` catalog and its referenced `[auth.*]` entry from a
+/// parsed [`GoosefileSpec`] using the process environment.
+pub fn resolve_goosefile_s3_config(
+    spec: &GoosefileSpec,
+    base_dir: &Path,
+) -> Result<Option<(S3CasCatalogConfig, Option<S3CasStaticCredentials>)>> {
+    resolve_goosefile_s3_config_with_env(spec, base_dir, &|k| std::env::var(k).ok())
+}
+
+fn local_iceberg_tables_from_goosefile(
+    spec: &GoosefileSpec,
+    base_dir: &Path,
+) -> BTreeMap<String, PathBuf> {
+    let mut configured = BTreeMap::new();
+    for (name, tbl) in &spec.tables {
+        let is_iceberg = match tbl.format.as_ref() {
+            Some(Value::String(s)) => s.eq_ignore_ascii_case("iceberg"),
+            Some(Value::Object(map)) => map
+                .get("type")
+                .and_then(Value::as_str)
+                .is_some_and(|s| s.eq_ignore_ascii_case("iceberg")),
+            _ => false,
+        };
+        if is_iceberg
+            && let Some(uri) = tbl.uri.first()
+            && !is_remote_uri(uri)
+        {
+            configured.insert(name.clone(), resolve_local_uri(uri, base_dir));
+        }
+    }
+    configured
+}
+
+/// Opens a [`WarehouseStore`] from a `Goosefile.toml` if it declares a
+/// warehouse-backed catalog (`iceberg-s3`, `iceberg`, `directory`) or local
+/// Iceberg `[tables.*]`, returning `Ok(None)` if the Goosefile declares none
+/// (for example, a `[defaults]`-only Goosefile).
+pub fn try_load_warehouse_store_from_goosefile(path: &Path) -> Result<Option<WarehouseStore>> {
+    let spec = load_goosefile_spec(path)?;
+    let base_dir = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+
+    let Some((alias, cat, _default_ns)) = select_goosefile_warehouse_catalog(&spec)? else {
+        let configured_paths = local_iceberg_tables_from_goosefile(&spec, base_dir);
+        if configured_paths.is_empty() {
+            return Ok(None);
+        }
+        let warehouse_root = configured_paths
+            .values()
+            .next()
+            .and_then(|p| p.parent())
+            .map(Path::to_path_buf);
+        return Ok(Some(WarehouseStore::Local(WarehouseLayout {
+            configured_paths,
+            warehouse_root,
+        })));
+    };
+
+    match cat {
+        GoosefileCatalogSpec::IcebergS3 { .. } => {
+            let (cfg, static_creds) = resolve_goosefile_s3_config(&spec, base_dir)?
+                .ok_or_raise(|| FlockError::new("expected iceberg-s3 catalog config"))?;
+            let s3 = S3CasWarehouse::open_with_credentials(
+                &cfg,
+                &BTreeMap::new(),
+                static_creds.as_ref(),
+            )?;
+            Ok(Some(WarehouseStore::S3Cas(Arc::new(s3))))
+        }
+        GoosefileCatalogSpec::Iceberg { uri, .. } | GoosefileCatalogSpec::Directory { uri, .. } => {
+            ensure!(
+                !is_remote_uri(uri),
+                FlockError::new(format!(
+                    "Goosefile catalog `{alias}` has remote URI `{uri}`; use `type = \"iceberg-s3\"` for serverless S3-CAS catalogs"
+                ))
+            );
+            let root = resolve_local_uri(uri, base_dir);
+            let configured_paths = local_iceberg_tables_from_goosefile(&spec, base_dir);
+            Ok(Some(WarehouseStore::Local(WarehouseLayout {
+                configured_paths,
+                warehouse_root: Some(root),
+            })))
+        }
+        _ => Ok(None),
+    }
+}
+
+/// Opens a [`WarehouseStore`] (`iceberg-s3` or local `iceberg`/`directory`)
+/// directly from a `Goosefile.toml` workspace specification.
+///
+/// Fails with a descriptive error if the Goosefile declares no supported
+/// warehouse catalog.
+pub fn load_warehouse_store_from_goosefile(path: &Path) -> Result<WarehouseStore> {
+    if let Some(store) = try_load_warehouse_store_from_goosefile(path)? {
+        return Ok(store);
+    }
+    let spec = load_goosefile_spec(path)?;
+    if spec
+        .catalogs
+        .values()
+        .any(|c| matches!(c, GoosefileCatalogSpec::IcebergRest { .. }))
+    {
+        bail!(FlockError::new(format!(
+            "Goosefile {} only declares `iceberg_rest` catalogs; pass `--catalog-state` for snapshot tracking",
+            path.display()
+        )));
+    }
+    bail!(FlockError::new(format!(
+        "Goosefile {} declares no supported warehouse catalog (`iceberg-s3`, `iceberg`, or `directory`)",
+        path.display()
+    )));
+}
+
+/// `[defaults]` or `[client]` section of a `client.toml` file.
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Deserialize)]
+#[serde(default)]
+pub struct ClientConfigDefaults {
+    pub connection: Option<String>,
+}
+
+/// Named Flock / GooseDB server connection entry under `[connections.<name>]`
+/// (or GooseDB's `[connection.<name>]`).
+#[derive(Clone, PartialEq, Eq, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ClientConnectionSpec {
+    /// Base HTTP URL of the Flock / GooseDB server (`url` or `endpoint`).
+    #[serde(alias = "endpoint")]
+    pub url: String,
+    /// Optional inline bearer token.
+    #[serde(default)]
+    pub bearer_token: Option<String>,
+    /// Optional environment variable name containing the bearer token.
+    #[serde(default)]
+    pub token_env: Option<String>,
+    /// Optional file path containing the bearer token (resolved relative to `client.toml`).
+    #[serde(default)]
+    pub token_file: Option<PathBuf>,
+    /// Optional request timeout in milliseconds.
+    #[serde(default)]
+    pub timeout_ms: Option<u64>,
+}
+
+impl fmt::Debug for ClientConnectionSpec {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ClientConnectionSpec")
+            .field("url", &self.url)
+            .field("bearer_token", &self.bearer_token.as_ref().map(|_| "***"))
+            .field("token_env", &self.token_env)
+            .field("token_file", &self.token_file)
+            .field("timeout_ms", &self.timeout_ms)
+            .finish()
+    }
+}
+
+/// Parsed GooseDB/GooseFlow `client.toml` configuration.
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Deserialize)]
+#[serde(default)]
+pub struct ClientConfigSpec {
+    pub defaults: ClientConfigDefaults,
+    pub client: ClientConfigDefaults,
+    pub connections: BTreeMap<String, ClientConnectionSpec>,
+    pub connection: BTreeMap<String, ClientConnectionSpec>,
+}
+
+impl ClientConfigSpec {
+    /// Returns the default connection name from `[defaults].connection` or `[client].connection`.
+    pub fn default_connection(&self) -> Option<&str> {
+        self.defaults
+            .connection
+            .as_deref()
+            .or(self.client.connection.as_deref())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+    }
+
+    /// Looks up a named connection from `[connections.<name>]` or `[connection.<name>]`.
+    pub fn get_connection(&self, name: &str) -> Option<&ClientConnectionSpec> {
+        self.connections
+            .get(name)
+            .or_else(|| self.connection.get(name))
+    }
+
+    /// Returns all declared connection names in deterministic sorted order.
+    pub fn connection_names(&self) -> Vec<&str> {
+        let mut names: BTreeSet<&str> = self.connections.keys().map(String::as_str).collect();
+        names.extend(self.connection.keys().map(String::as_str));
+        names.into_iter().collect()
+    }
+}
+
+/// Resolved Flock HTTP endpoint and authentication settings ready to construct
+/// an [`HttpFlockClient`](crate::HttpFlockClient).
+#[derive(Clone, PartialEq, Eq)]
+pub struct ResolvedFlockConnection {
+    pub endpoint: String,
+    pub bearer_token: Option<String>,
+    pub timeout_ms: Option<u64>,
+    pub connection_name: Option<String>,
+}
+
+impl fmt::Debug for ResolvedFlockConnection {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ResolvedFlockConnection")
+            .field("endpoint", &self.endpoint)
+            .field("bearer_token", &self.bearer_token.as_ref().map(|_| "***"))
+            .field("timeout_ms", &self.timeout_ms)
+            .field("connection_name", &self.connection_name)
+            .finish()
+    }
+}
+
+/// Inputs for resolving a Flock connection from CLI flags, `Goosefile.toml`,
+/// and `client.toml`.
+#[derive(Clone, Debug, Default)]
+pub struct FlockConnectionRequest<'a> {
+    pub explicit_endpoint: Option<&'a str>,
+    pub explicit_connection: Option<&'a str>,
+    pub goosefile_compute: Option<&'a str>,
+    pub explicit_client_config: Option<&'a Path>,
+    pub explicit_token_env: Option<&'a str>,
+    pub explicit_timeout_ms: Option<u64>,
+    pub allow_default_connection: bool,
+}
+
+/// Parses a `client.toml` document and validates connection invariants.
+pub fn parse_client_config(text: &str) -> Result<ClientConfigSpec> {
+    let spec: ClientConfigSpec = toml::from_str(text.trim_start_matches('\u{feff}'))
+        .or_raise(|| FlockError::new("parsing client.toml configuration"))?;
+    for name in spec.connections.keys() {
+        ensure!(
+            !spec.connection.contains_key(name),
+            FlockError::new(format!(
+                "duplicate connection `{name}` declared in both `[connections.{name}]` and `[connection.{name}]`"
+            ))
+        );
+    }
+    for (name, conn) in spec.connections.iter().chain(spec.connection.iter()) {
+        ensure!(
+            !conn.url.trim().is_empty(),
+            FlockError::new(format!(
+                "connection `{name}` in client.toml has an empty `url`"
+            ))
+        );
+        let auth_count = usize::from(conn.bearer_token.is_some())
+            + usize::from(conn.token_env.is_some())
+            + usize::from(conn.token_file.is_some());
+        ensure!(
+            auth_count <= 1,
+            FlockError::new(format!(
+                "connection `{name}` in client.toml specifies multiple credential sources; set at most one of `bearer_token`, `token_env`, or `token_file`"
+            ))
+        );
+        if let Some(ms) = conn.timeout_ms {
+            ensure!(
+                ms > 0,
+                FlockError::new(format!(
+                    "connection `{name}` in client.toml has invalid `timeout_ms = 0`; must be > 0"
+                ))
+            );
+        }
+    }
+    Ok(spec)
+}
+
+/// Reads and parses a `client.toml` configuration file from disk.
+pub fn load_client_config(path: &Path) -> Result<ClientConfigSpec> {
+    let raw = std::fs::read_to_string(path)
+        .or_raise(|| FlockError::new(format!("reading client config {}", path.display())))?;
+    parse_client_config(&raw)
+        .or_raise(|| FlockError::new(format!("loading client config {}", path.display())))
+}
+
+/// Resolves the `client.toml` path using explicit path or environment variables:
+/// `--client-config` > `$GOOSE_CONFIG_DIR/client.toml` >
+/// `$XDG_CONFIG_HOME/goose/client.toml` > `$HOME/.config/goose/client.toml`.
+pub fn resolve_client_config_path_with_env(
+    explicit: Option<&Path>,
+    goose_config_dir: Option<&str>,
+    xdg_config_home: Option<&str>,
+    home: Option<&str>,
+) -> Option<PathBuf> {
+    if let Some(path) = explicit {
+        return Some(path.to_path_buf());
+    }
+    if let Some(dir) = goose_config_dir.map(str::trim).filter(|s| !s.is_empty()) {
+        return Some(PathBuf::from(dir).join("client.toml"));
+    }
+    if let Some(xdg) = xdg_config_home.map(str::trim).filter(|s| !s.is_empty()) {
+        return Some(PathBuf::from(xdg).join("goose").join("client.toml"));
+    }
+    home.map(str::trim).filter(|s| !s.is_empty()).map(|h| {
+        PathBuf::from(h)
+            .join(".config")
+            .join("goose")
+            .join("client.toml")
+    })
+}
+
+/// Returns the default `client.toml` path for the current process environment.
+pub fn default_client_config_path() -> Option<PathBuf> {
+    let goose_dir = std::env::var("GOOSE_CONFIG_DIR").ok();
+    let xdg = std::env::var("XDG_CONFIG_HOME").ok();
+    let home = std::env::var("HOME").ok();
+    resolve_client_config_path_with_env(None, goose_dir.as_deref(), xdg.as_deref(), home.as_deref())
+}
+
+fn read_non_empty_env_token(
+    var: &str,
+    env_lookup: &impl Fn(&str) -> Option<String>,
+) -> Result<String> {
+    let trimmed = var.trim();
+    ensure!(
+        !trimmed.is_empty(),
+        FlockError::new("bearer token env var name cannot be empty")
+    );
+    let tok = env_lookup(trimmed)
+        .ok_or_raise(|| FlockError::new(format!("reading bearer token from env `{trimmed}`")))?;
+    ensure!(
+        !tok.is_empty(),
+        FlockError::new(format!("bearer token env `{trimmed}` is empty"))
+    );
+    Ok(tok)
+}
+
+fn resolve_connection_entry(
+    name: &str,
+    conn: &ClientConnectionSpec,
+    config_path: &Path,
+    explicit_token_env: Option<&str>,
+    explicit_timeout_ms: Option<u64>,
+    env_lookup: &impl Fn(&str) -> Option<String>,
+) -> Result<ResolvedFlockConnection> {
+    let bearer_token = if let Some(var) = explicit_token_env {
+        Some(read_non_empty_env_token(var, env_lookup)?)
+    } else if let Some(tok) = &conn.bearer_token {
+        ensure!(
+            !tok.is_empty(),
+            FlockError::new(format!(
+                "connection `{name}` in {} has an empty `bearer_token`",
+                config_path.display()
+            ))
+        );
+        Some(tok.clone())
+    } else if let Some(var) = &conn.token_env {
+        Some(read_non_empty_env_token(var, env_lookup)?)
+    } else if let Some(rel) = &conn.token_file {
+        let base_dir = config_path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        let full = if rel.is_absolute() {
+            rel.clone()
+        } else {
+            base_dir.join(rel)
+        };
+        let raw = std::fs::read_to_string(&full).or_raise(|| {
+            FlockError::new(format!(
+                "reading bearer token file {} for connection `{name}`",
+                full.display()
+            ))
+        })?;
+        let trimmed = raw.trim_end_matches(['\r', '\n']);
+        ensure!(
+            !trimmed.is_empty(),
+            FlockError::new(format!(
+                "bearer token file {} for connection `{name}` is empty",
+                full.display()
+            ))
+        );
+        Some(trimmed.to_owned())
+    } else {
+        None
+    };
+
+    let timeout_ms = explicit_timeout_ms.or(conn.timeout_ms);
+    if let Some(ms) = timeout_ms {
+        ensure!(ms > 0, FlockError::new("--timeout-ms must be > 0"));
+    }
+
+    Ok(ResolvedFlockConnection {
+        endpoint: conn.url.trim().to_owned(),
+        bearer_token,
+        timeout_ms,
+        connection_name: Some(name.to_owned()),
+    })
+}
+
+/// Resolves a Flock HTTP connection using explicit flags, `Goosefile.toml`
+/// `[catalogs.<alias>].compute`, and `client.toml` defaults, with an injected
+/// environment lookup for hermetic tests.
+///
+/// Precedence:
+/// 1. Explicit `--endpoint` (highest; `--token-env` and `--timeout-ms` apply)
+/// 2. Explicit `--connection <name>`
+/// 3. Goosefile `[catalogs.<alias>].compute`
+/// 4. `client.toml` `[defaults].connection` / `[client].connection` (when
+///    `allow_default_connection` is true)
+pub fn resolve_flock_connection_with_env(
+    req: &FlockConnectionRequest<'_>,
+    env_lookup: &impl Fn(&str) -> Option<String>,
+) -> Result<Option<ResolvedFlockConnection>> {
+    if let Some(ms) = req.explicit_timeout_ms {
+        ensure!(ms > 0, FlockError::new("--timeout-ms must be > 0"));
+    }
+
+    // Validate explicit --client-config eagerly so missing/malformed files fail clearly.
+    let explicit_cfg = match req.explicit_client_config {
+        Some(path) => Some((path.to_path_buf(), load_client_config(path)?)),
+        None => None,
+    };
+
+    if let Some(endpoint) = req.explicit_endpoint {
+        let trimmed = endpoint.trim();
+        ensure!(
+            !trimmed.is_empty(),
+            FlockError::new("--endpoint URL cannot be empty")
+        );
+        let bearer_token = req
+            .explicit_token_env
+            .map(|var| read_non_empty_env_token(var, env_lookup))
+            .transpose()?;
+        return Ok(Some(ResolvedFlockConnection {
+            endpoint: trimmed.to_owned(),
+            bearer_token,
+            timeout_ms: req.explicit_timeout_ms,
+            connection_name: None,
+        }));
+    }
+
+    let requested_name = req
+        .explicit_connection
+        .or(req.goosefile_compute)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
+    let loaded_cfg = if let Some(pair) = explicit_cfg {
+        Some(pair)
+    } else if requested_name.is_some() || req.allow_default_connection {
+        let goose_dir = env_lookup("GOOSE_CONFIG_DIR");
+        let xdg = env_lookup("XDG_CONFIG_HOME");
+        let home = env_lookup("HOME");
+        let path = resolve_client_config_path_with_env(
+            None,
+            goose_dir.as_deref(),
+            xdg.as_deref(),
+            home.as_deref(),
+        );
+        match path {
+            Some(p) if p.exists() => Some((p.clone(), load_client_config(&p)?)),
+            Some(p) if requested_name.is_some() => {
+                let name = requested_name.unwrap_or_default();
+                bail!(FlockError::new(format!(
+                    "connection `{name}` requested, but client config {} does not exist (pass `--client-config <path>` or `--endpoint <url>`)",
+                    p.display()
+                )));
+            }
+            None if requested_name.is_some() => {
+                let name = requested_name.unwrap_or_default();
+                bail!(FlockError::new(format!(
+                    "connection `{name}` requested, but no `client.toml` path could be resolved from `GOOSE_CONFIG_DIR`, `XDG_CONFIG_HOME`, or `HOME` (pass `--client-config <path>` or `--endpoint <url>`)"
+                )));
+            }
+            _ => None,
+        }
+    } else {
+        None
+    };
+
+    let Some((cfg_path, cfg)) = loaded_cfg else {
+        return Ok(None);
+    };
+
+    let selected_name = if let Some(name) = requested_name {
+        Some(name.to_owned())
+    } else if req.allow_default_connection {
+        cfg.default_connection().map(str::to_owned)
+    } else {
+        None
+    };
+
+    let Some(name) = selected_name else {
+        return Ok(None);
+    };
+
+    let conn = cfg.get_connection(&name).ok_or_raise(|| {
+        let available = cfg.connection_names();
+        if available.is_empty() {
+            FlockError::new(format!(
+                "unknown connection `{name}` in {} (no connections are defined)",
+                cfg_path.display()
+            ))
+        } else {
+            FlockError::new(format!(
+                "unknown connection `{name}` in {} (available: {})",
+                cfg_path.display(),
+                available.join(", ")
+            ))
+        }
+    })?;
+
+    resolve_connection_entry(
+        &name,
+        conn,
+        &cfg_path,
+        req.explicit_token_env,
+        req.explicit_timeout_ms,
+        env_lookup,
+    )
+    .map(Some)
+}
+
+/// Resolves a Flock HTTP connection using the process environment.
+pub fn resolve_flock_connection(
+    req: &FlockConnectionRequest<'_>,
+) -> Result<Option<ResolvedFlockConnection>> {
+    resolve_flock_connection_with_env(req, &|k| std::env::var(k).ok())
+}
+
+/// Opens a legacy `warehouse.json` manifest as either a local directory layout
+/// or a serverless S3-CAS (`iceberg-s3`) catalog store.
+///
+/// Deprecated in favor of [`load_warehouse_store_from_goosefile`].
 pub fn load_warehouse_store(cfg_path: &Path) -> Result<WarehouseStore> {
     let raw = std::fs::read(cfg_path)
         .or_raise(|| FlockError::new(format!("reading warehouse config {}", cfg_path.display())))?;

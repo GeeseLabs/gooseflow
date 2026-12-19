@@ -32,7 +32,7 @@ curl -sf -X POST http://127.0.0.1:8080/api/v1/jobs \
   }'
 ```
 
-Validate workspace, inspect the plan, materialize all Flow Tables, and inspect status:
+Validate workspace, inspect the plan, materialize all Flow Tables, and inspect status (prefer `Goosefile.toml` + `client.toml` as in `examples/iceberg-s3/`; legacy `--warehouse examples/warehouse.json` remains supported behind a deprecation warning):
 
 ```bash
 gooseflow flock validate examples/models.sql --goosefile examples/Goosefile --endpoint http://127.0.0.1:8080

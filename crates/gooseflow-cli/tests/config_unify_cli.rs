@@ -1,0 +1,356 @@
+// Copyright 2026 GooseFlow Developers
+//
+// Licensed under the Elastic License 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     https://www.elastic.co/licensing/elastic-license
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+use std::io::Read;
+use std::io::Write;
+use std::net::Shutdown;
+use std::net::TcpListener;
+use std::net::TcpStream;
+use std::path::Path;
+use std::process::Command;
+use std::sync::Arc;
+use std::sync::Mutex;
+use std::thread;
+use std::time::Duration;
+
+use gooseflow_cli::flock_cmd::run_flock_cli;
+use gooseflow_flock::Result;
+use serde_json::Value;
+use serde_json::json;
+
+fn vec_str(items: &[&str]) -> Vec<String> {
+    items.iter().map(|s| (*s).to_owned()).collect()
+}
+
+fn read_http_request(stream: &mut TcpStream) -> String {
+    stream
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+    let mut raw = Vec::new();
+    let mut buf = [0u8; 4096];
+    let mut header_end: Option<usize> = None;
+    let mut content_length = 0usize;
+    loop {
+        if let Some(pos) = header_end
+            && raw.len() >= pos + 4 + content_length
+        {
+            break;
+        }
+        let n = stream.read(&mut buf).unwrap();
+        if n == 0 {
+            break;
+        }
+        raw.extend_from_slice(&buf[..n]);
+        if header_end.is_none()
+            && let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n")
+        {
+            header_end = Some(pos);
+            let headers = std::str::from_utf8(&raw[..pos]).unwrap();
+            for line in headers.lines().skip(1) {
+                if let Some((k, v)) = line.split_once(':')
+                    && k.trim().eq_ignore_ascii_case("content-length")
+                {
+                    content_length = v.trim().parse::<usize>().unwrap();
+                }
+            }
+        }
+    }
+    String::from_utf8(raw).unwrap()
+}
+
+fn write_http_json_response(stream: &mut TcpStream, body: &str) {
+    write!(
+        stream,
+        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}",
+        body.len()
+    )
+    .unwrap();
+    stream.flush().unwrap();
+    let _ = stream.shutdown(Shutdown::Write);
+    let mut drain = [0u8; 64];
+    while matches!(stream.read(&mut drain), Ok(n) if n > 0) {}
+}
+
+fn write_iceberg_metadata(table_dir: &Path, snapshot_id: i64) {
+    let meta_dir = table_dir.join("metadata");
+    std::fs::create_dir_all(&meta_dir).unwrap();
+    let hint = meta_dir.join("version-hint.text");
+    let current = std::fs::read_to_string(&hint)
+        .ok()
+        .and_then(|s| s.trim().parse::<u64>().ok());
+    let version = current.map_or(1, |v| v + 1);
+    let mut meta = current
+        .and_then(|v| std::fs::read(meta_dir.join(format!("v{v}.metadata.json"))).ok())
+        .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
+        .unwrap_or_else(|| {
+            json!({
+                "format-version": 2,
+                "current-snapshot-id": snapshot_id,
+                "snapshots": [],
+            })
+        });
+    meta["current-snapshot-id"] = json!(snapshot_id);
+    if let Some(snaps) = meta["snapshots"].as_array_mut()
+        && !snaps.iter().any(|s| s["snapshot-id"] == snapshot_id)
+    {
+        snaps.push(json!({
+            "snapshot-id": snapshot_id,
+            "timestamp-ms": 1_700_000_000_000i64,
+            "summary": { "operation": "append" }
+        }));
+    }
+    std::fs::write(
+        meta_dir.join(format!("v{version}.metadata.json")),
+        serde_json::to_vec(&meta).unwrap(),
+    )
+    .unwrap();
+    std::fs::write(&hint, format!("{version}\n")).unwrap();
+}
+
+#[test]
+fn cli_goosefile_warehouse_and_client_toml_connection_end_to_end() -> Result<()> {
+    let dir = tempfile::tempdir().unwrap();
+    let wh_dir = dir.path().join("warehouse");
+    write_iceberg_metadata(&wh_dir.join("orders"), 1001);
+
+    let model_path = dir.path().join("models.sql");
+    std::fs::write(
+        &model_path,
+        "CREATE FLOW TABLE orders_dt FRESHNESS = '60 seconds' AS SELECT id, amt FROM orders WHERE amt > 0;",
+    )
+    .unwrap();
+
+    let goosefile = dir.path().join("Goosefile.toml");
+    std::fs::write(
+        &goosefile,
+        r#"
+[defaults]
+use = "lake"
+
+[catalogs.lake]
+type = "iceberg"
+uri = "./warehouse"
+read_only = false
+compute = "staging"
+"#,
+    )
+    .unwrap();
+
+    // 1. Offline validate + plan + status work directly from --goosefile (no warehouse.json).
+    let val = run_flock_cli(
+        "validate",
+        &vec_str(&[
+            model_path.to_str().unwrap(),
+            "--goosefile",
+            goosefile.to_str().unwrap(),
+        ]),
+    )?;
+    assert_eq!(val["valid"].as_bool(), Some(true));
+    assert_eq!(
+        val["workspace_validation"]["remote_validated"].as_bool(),
+        Some(false)
+    );
+
+    let plan = run_flock_cli(
+        "plan",
+        &vec_str(&[
+            model_path.to_str().unwrap(),
+            "--goosefile",
+            goosefile.to_str().unwrap(),
+        ]),
+    )?;
+    assert_eq!(
+        plan["waves"][0]["pinned_sources"][0]["to_snapshot_id"].as_i64(),
+        Some(1001)
+    );
+
+    let st = run_flock_cli(
+        "status",
+        &vec_str(&[
+            model_path.to_str().unwrap(),
+            "--goosefile",
+            goosefile.to_str().unwrap(),
+        ]),
+    )?;
+    assert!(st["tables"]["orders_dt"].is_object());
+
+    // 2. Start loopback mock Flock server; wire it into client.toml under [connections.staging] and
+    //    [connections.explicit_conn] so we verify Goosefile `compute` and `--connection` precedence
+    //    as well as Authorization header and omission of host-bound workspace payload.
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let endpoint = format!("http://{}", listener.local_addr().unwrap());
+    let client_cfg = dir.path().join("client.toml");
+    std::fs::write(
+        &client_cfg,
+        format!(
+            r#"
+[defaults]
+connection = "unused_default"
+
+[connections.unused_default]
+url = "http://127.0.0.1:1"
+
+[connections.staging]
+url = "{endpoint}"
+bearer_token = "tok-from-staging"
+
+[connections.explicit_conn]
+url = "{endpoint}"
+bearer_token = "tok-from-explicit"
+"#
+        ),
+    )
+    .unwrap();
+
+    let captured = Arc::new(Mutex::new(Vec::<String>::new()));
+    let captured_srv = Arc::clone(&captured);
+    let dt_dir = wh_dir.join("orders_dt");
+    let server = thread::spawn(move || {
+        for seq in 1..=2u64 {
+            let (mut stream, _) = listener.accept().unwrap();
+            let req = read_http_request(&mut stream);
+            captured_srv.lock().unwrap().push(req);
+            let snap = 5000 + seq as i64;
+            write_iceberg_metadata(&dt_dir, snap);
+            let body = serde_json::to_string(&json!({
+                "job_id": seq,
+                "state": "SUCCEEDED",
+                "total_rows": 5,
+                "wall_ms": 1.0,
+                "sink_summary": {
+                    "target_path": dt_dir.to_string_lossy(),
+                    "snapshot_id": snap,
+                    "rows_written": 5
+                }
+            }))
+            .unwrap();
+            write_http_json_response(&mut stream, &body);
+        }
+    });
+
+    let state_path = dir.path().join("state.json");
+
+    // 2a. `flock up` without --endpoint or --connection resolves Goosefile `compute = "staging"`.
+    let up_res = run_flock_cli(
+        "up",
+        &vec_str(&[
+            model_path.to_str().unwrap(),
+            "--goosefile",
+            goosefile.to_str().unwrap(),
+            "--client-config",
+            client_cfg.to_str().unwrap(),
+            "--catalog-state",
+            state_path.to_str().unwrap(),
+        ]),
+    )?;
+    assert_eq!(up_res["executed"].as_array().map(Vec::len), Some(1));
+
+    // Advance the upstream source snapshot so the next control tick has a due wave to submit
+    // (a `control --force` tick on an unchanged source plans a NoOp wave and submits nothing).
+    write_iceberg_metadata(&wh_dir.join("orders"), 1002);
+
+    // 2b. `flock control` with explicit `--connection explicit_conn` overrides Goosefile `compute`.
+    let ctrl_res = run_flock_cli(
+        "control",
+        &vec_str(&[
+            model_path.to_str().unwrap(),
+            "--goosefile",
+            goosefile.to_str().unwrap(),
+            "--client-config",
+            client_cfg.to_str().unwrap(),
+            "--connection",
+            "explicit_conn",
+            "--catalog-state",
+            state_path.to_str().unwrap(),
+            "--once",
+            "--force",
+        ]),
+    )?;
+    assert_eq!(ctrl_res["ticks"].as_array().map(Vec::len), Some(1));
+    server.join().unwrap();
+
+    let reqs = captured.lock().unwrap();
+    assert_eq!(reqs.len(), 2);
+    assert!(
+        reqs[0].contains("Authorization: Bearer tok-from-staging"),
+        "expected staging bearer token, got: {}",
+        reqs[0]
+    );
+    assert!(
+        reqs[1].contains("Authorization: Bearer tok-from-explicit"),
+        "expected explicit_conn bearer token, got: {}",
+        reqs[1]
+    );
+    // Host-bound local Goosefile must NOT be forwarded in per-request `workspace` JSON.
+    for raw_req in reqs.iter() {
+        let (_, body) = raw_req.split_once("\r\n\r\n").unwrap();
+        let payload: Value = serde_json::from_str(body).unwrap();
+        assert!(
+            payload.get("workspace").is_none() || payload["workspace"].is_null(),
+            "host-bound Goosefile should not be forwarded in HTTP job payload: {payload}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn cli_legacy_warehouse_flag_emits_deprecation_warning_and_succeeds() {
+    let dir = tempfile::tempdir().unwrap();
+    let orders_dir = dir.path().join("orders");
+    write_iceberg_metadata(&orders_dir, 2026);
+
+    let cfg_path = dir.path().join("warehouse.json");
+    std::fs::write(
+        &cfg_path,
+        serde_json::to_vec(&json!({
+            "sources": { "orders": "orders" },
+            "tables": []
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let model_path = dir.path().join("m.sql");
+    std::fs::write(
+        &model_path,
+        "CREATE FLOW TABLE dt FRESHNESS = '60s' AS SELECT id FROM orders;",
+    )
+    .unwrap();
+
+    let out = Command::new(env!("CARGO_BIN_EXE_gooseflow"))
+        .args([
+            "flock",
+            "plan",
+            model_path.to_str().unwrap(),
+            "--warehouse",
+            cfg_path.to_str().unwrap(),
+        ])
+        .output()
+        .expect("run gooseflow binary");
+
+    assert!(
+        out.status.success(),
+        "legacy --warehouse plan should still succeed; stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("deprecated") && stderr.contains("Goosefile.toml"),
+        "expected deprecation warning on stderr, got: {stderr}"
+    );
+    let stdout_json: Value = serde_json::from_slice(&out.stdout).expect("valid JSON stdout");
+    assert_eq!(
+        stdout_json["waves"][0]["pinned_sources"][0]["to_snapshot_id"].as_i64(),
+        Some(2026)
+    );
+}

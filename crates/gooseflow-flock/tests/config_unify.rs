@@ -1,0 +1,640 @@
+// Copyright 2026 GooseFlow Developers
+//
+// Licensed under the Elastic License 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     https://www.elastic.co/licensing/elastic-license
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+use std::collections::BTreeMap;
+use std::path::Path;
+use std::path::PathBuf;
+
+use gooseflow_flock::Result;
+use gooseflow_flock::loader::FlockConnectionRequest;
+use gooseflow_flock::loader::goosefile_compute_connection;
+use gooseflow_flock::loader::goosefile_has_host_bound_resources;
+use gooseflow_flock::loader::load_client_config;
+use gooseflow_flock::loader::load_goosefile_spec;
+use gooseflow_flock::loader::load_warehouse_store_from_goosefile;
+use gooseflow_flock::loader::parse_client_config;
+use gooseflow_flock::loader::parse_goosefile_spec;
+use gooseflow_flock::loader::resolve_client_config_path_with_env;
+use gooseflow_flock::loader::resolve_flock_connection_with_env;
+use gooseflow_flock::loader::resolve_goosefile_s3_config_with_env;
+use gooseflow_flock::loader::try_load_warehouse_store_from_goosefile;
+use serde_json::json;
+
+fn env_map(pairs: &[(&str, &str)]) -> impl Fn(&str) -> Option<String> + use<> {
+    let map: BTreeMap<String, String> = pairs
+        .iter()
+        .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
+        .collect();
+    move |key: &str| map.get(key).cloned()
+}
+
+fn write_local_iceberg_table(table_dir: &Path, snapshot_id: i64) {
+    let meta_dir = table_dir.join("metadata");
+    std::fs::create_dir_all(&meta_dir).unwrap();
+    std::fs::write(
+        meta_dir.join("v1.metadata.json"),
+        serde_json::to_vec(&json!({
+            "format-version": 2,
+            "current-snapshot-id": snapshot_id,
+            "snapshots": [{
+                "snapshot-id": snapshot_id,
+                "timestamp-ms": 1_700_000_000_000i64,
+                "summary": { "operation": "append" }
+            }]
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    std::fs::write(meta_dir.join("version-hint.text"), "1\n").unwrap();
+}
+
+#[test]
+fn goosefile_iceberg_s3_and_auth_resolution() -> Result<()> {
+    let dir = tempfile::tempdir().unwrap();
+    let secret_file = dir.path().join("s3_secret.txt");
+    std::fs::write(&secret_file, "file-secret-value\n").unwrap();
+
+    let toml_text = r#"
+[defaults]
+use = "lake.public"
+
+[auth.s3_lake]
+type = "s3"
+endpoint = "http://127.0.0.1:9000"
+region = "us-west-2"
+url_style = "path"
+access_key_id = { env = "TEST_S3_KEY" }
+secret_access_key = { file = "s3_secret.txt" }
+session_token = { literal = "tok-123" }
+
+[catalogs.lake]
+type = "iceberg-s3"
+uri = "s3://warehouse/postberg"
+auth = "s3_lake"
+read_only = false
+compute = "analytics"
+"#;
+
+    let spec = parse_goosefile_spec(toml_text)?;
+    assert!(goosefile_has_host_bound_resources(&spec));
+    assert_eq!(
+        goosefile_compute_connection(&spec).as_deref(),
+        Some("analytics")
+    );
+
+    let env = env_map(&[("TEST_S3_KEY", "ak-from-env")]);
+    let (cfg, creds) = resolve_goosefile_s3_config_with_env(&spec, dir.path(), &env)?
+        .expect("should resolve iceberg-s3 catalog");
+    assert_eq!(cfg.warehouse, "s3://warehouse/postberg");
+    assert_eq!(cfg.namespace, "public");
+    assert_eq!(cfg.catalog_alias.as_deref(), Some("lake"));
+    assert_eq!(cfg.endpoint.as_deref(), Some("http://127.0.0.1:9000"));
+    assert_eq!(cfg.region.as_deref(), Some("us-west-2"));
+    assert_eq!(cfg.path_style, Some(true));
+
+    let creds = creds.expect("static credentials should be resolved");
+    assert_eq!(creds.access_key_id.as_deref(), Some("ak-from-env"));
+    assert_eq!(
+        creds.secret_access_key.as_deref(),
+        Some("file-secret-value")
+    );
+    assert_eq!(creds.session_token.as_deref(), Some("tok-123"));
+    // Debug must redact credentials.
+    let dbg = format!("{creds:?}");
+    assert!(!dbg.contains("ak-from-env"));
+    assert!(!dbg.contains("file-secret-value"));
+    assert!(!dbg.contains("tok-123"));
+
+    // Verify vhost url_style and aws_chain auth variant.
+    let vhost_spec = parse_goosefile_spec(
+        r#"
+[auth.chain]
+type = "aws_chain"
+region = "eu-central-1"
+
+[catalogs.prod]
+type = "iceberg-s3"
+uri = "s3://prod-bucket/iceberg"
+auth = "chain"
+"#,
+    )?;
+    assert!(goosefile_has_host_bound_resources(&vhost_spec));
+    let (chain_cfg, chain_creds) =
+        resolve_goosefile_s3_config_with_env(&vhost_spec, dir.path(), &env_map(&[]))?
+            .expect("should resolve aws_chain catalog");
+    assert_eq!(chain_cfg.namespace, "main");
+    assert_eq!(chain_cfg.catalog_alias.as_deref(), Some("prod"));
+    assert_eq!(chain_cfg.region.as_deref(), Some("eu-central-1"));
+    assert_eq!(chain_cfg.path_style, None);
+    assert!(chain_creds.is_none());
+
+    let literal_spec = parse_goosefile_spec(
+        r#"
+[auth.lit]
+type = "s3"
+region = "us-east-1"
+url_style = "vhost"
+access_key_id = { literal = "ak" }
+secret_access_key = { literal = "sk" }
+
+[catalogs.c]
+type = "iceberg-s3"
+uri = "s3://bucket/wh"
+auth = "lit"
+"#,
+    )?;
+    assert!(!goosefile_has_host_bound_resources(&literal_spec));
+    let (lit_cfg, lit_creds) =
+        resolve_goosefile_s3_config_with_env(&literal_spec, dir.path(), &env_map(&[]))?
+            .expect("should resolve literal catalog");
+    assert_eq!(lit_cfg.path_style, Some(false));
+    assert_eq!(
+        lit_creds.as_ref().and_then(|c| c.access_key_id.as_deref()),
+        Some("ak")
+    );
+    Ok(())
+}
+
+#[test]
+fn goosefile_local_iceberg_catalog_and_defaults_selection() -> Result<()> {
+    let dir = tempfile::tempdir().unwrap();
+    write_local_iceberg_table(&dir.path().join("wh_a").join("orders"), 77);
+    write_local_iceberg_table(&dir.path().join("wh_b").join("orders"), 88);
+
+    // Ambiguous multiple warehouse catalogs without [defaults].use must fail clearly.
+    let multi_no_default = dir.path().join("Goosefile.ambiguous.toml");
+    std::fs::write(
+        &multi_no_default,
+        r#"
+[catalogs.a]
+type = "iceberg"
+uri = "./wh_a"
+
+[catalogs.b]
+type = "iceberg"
+uri = "./wh_b"
+"#,
+    )
+    .unwrap();
+    let err = load_warehouse_store_from_goosefile(&multi_no_default).unwrap_err();
+    assert!(err.to_string().contains("multiple warehouse catalogs"));
+
+    // Selecting via [defaults].use opens the chosen local warehouse.
+    let selected = dir.path().join("Goosefile.toml");
+    std::fs::write(
+        &selected,
+        r#"
+[defaults]
+use = "b"
+
+[catalogs.a]
+type = "iceberg"
+uri = "./wh_a"
+
+[catalogs.b]
+type = "iceberg"
+uri = "./wh_b"
+read_only = false
+"#,
+    )
+    .unwrap();
+    let store = load_warehouse_store_from_goosefile(&selected)?;
+    let meta = store
+        .load_table_metadata("orders")?
+        .expect("orders metadata should load");
+    assert_eq!(meta["current-snapshot-id"].as_i64(), Some(88));
+
+    // Qualified alias.table also resolves cleanly against local warehouse root.
+    let qual_meta = store
+        .load_table_metadata("b.orders")?
+        .expect("qualified b.orders metadata should load");
+    assert_eq!(qual_meta["current-snapshot-id"].as_i64(), Some(88));
+    Ok(())
+}
+
+#[test]
+fn goosefile_errors_on_missing_or_invalid_config() {
+    let dir = tempfile::tempdir().unwrap();
+
+    // Missing file
+    let missing = dir.path().join("nonexistent.toml");
+    let err = load_warehouse_store_from_goosefile(&missing).unwrap_err();
+    assert!(err.to_string().contains("nonexistent.toml"));
+
+    // Unknown auth reference
+    let spec = parse_goosefile_spec(
+        r#"
+[catalogs.lake]
+type = "iceberg-s3"
+uri = "s3://bucket/wh"
+auth = "does_not_exist"
+"#,
+    )
+    .unwrap();
+    let err = resolve_goosefile_s3_config_with_env(&spec, dir.path(), &env_map(&[])).unwrap_err();
+    assert!(err.to_string().contains("does_not_exist"));
+
+    // Invalid url_style
+    let bad_style = parse_goosefile_spec(
+        r#"
+[auth.s3_lake]
+type = "s3"
+region = "us-east-1"
+url_style = "invalid_style"
+
+[catalogs.lake]
+type = "iceberg-s3"
+uri = "s3://bucket/wh"
+auth = "s3_lake"
+"#,
+    )
+    .unwrap();
+    let err =
+        resolve_goosefile_s3_config_with_env(&bad_style, dir.path(), &env_map(&[])).unwrap_err();
+    assert!(err.to_string().contains("url_style"));
+
+    // Wrong auth type for iceberg-s3
+    let wrong_auth = parse_goosefile_spec(
+        r#"
+[auth.gcs_auth]
+type = "gcs"
+
+[catalogs.lake]
+type = "iceberg-s3"
+uri = "s3://bucket/wh"
+auth = "gcs_auth"
+"#,
+    )
+    .unwrap();
+    let err =
+        resolve_goosefile_s3_config_with_env(&wrong_auth, dir.path(), &env_map(&[])).unwrap_err();
+    assert!(err.to_string().contains("s3"));
+
+    // Missing env var in auth secret
+    let missing_env = parse_goosefile_spec(
+        r#"
+[auth.s3_lake]
+type = "s3"
+region = "us-east-1"
+access_key_id = { env = "MISSING_ACCESS_KEY_VAR" }
+secret_access_key = { literal = "sk" }
+
+[catalogs.lake]
+type = "iceberg-s3"
+uri = "s3://bucket/wh"
+auth = "s3_lake"
+"#,
+    )
+    .unwrap();
+    let err =
+        resolve_goosefile_s3_config_with_env(&missing_env, dir.path(), &env_map(&[])).unwrap_err();
+    assert!(err.to_string().contains("MISSING_ACCESS_KEY_VAR"));
+
+    // Defaults-only Goosefile: try_load returns Ok(None), strict load returns clear error
+    let defaults_only = dir.path().join("defaults_only.toml");
+    std::fs::write(&defaults_only, "[defaults]\nuse = \"main\"\n").unwrap();
+    assert!(
+        try_load_warehouse_store_from_goosefile(&defaults_only)
+            .unwrap()
+            .is_none()
+    );
+    let err = load_warehouse_store_from_goosefile(&defaults_only).unwrap_err();
+    assert!(err.to_string().contains("no supported warehouse catalog"));
+
+    // REST-only Goosefile gives helpful error
+    let rest_only = dir.path().join("rest_only.toml");
+    std::fs::write(
+        &rest_only,
+        r#"
+[catalogs.rest]
+type = "iceberg_rest"
+uri = "http://127.0.0.1:8181"
+"#,
+    )
+    .unwrap();
+    let err = load_warehouse_store_from_goosefile(&rest_only).unwrap_err();
+    assert!(err.to_string().contains("iceberg_rest"));
+}
+
+#[test]
+fn examples_iceberg_s3_goosefile_and_client_toml_are_valid_and_warehouse_json_retired() -> Result<()>
+{
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .unwrap()
+        .parent()
+        .unwrap();
+    let ex_dir = root.join("examples/iceberg-s3");
+
+    // warehouse.json must be retired from examples/iceberg-s3.
+    assert!(
+        !ex_dir.join("warehouse.json").exists(),
+        "examples/iceberg-s3/warehouse.json should be deleted"
+    );
+
+    // Goosefile.toml must parse with BOTH GooseFlow's loader and GooseDB's WorkspaceSpec.
+    let gf_path = ex_dir.join("Goosefile.toml");
+    let raw_gf = std::fs::read_to_string(&gf_path).unwrap();
+    let _goosedb_spec = goose_io::workspace::WorkspaceSpec::parse(&raw_gf)
+        .expect("examples/iceberg-s3/Goosefile.toml must remain valid for GooseDB");
+
+    let spec = load_goosefile_spec(&gf_path)?;
+    let env = env_map(&[
+        ("AWS_ACCESS_KEY_ID", "minioadmin"),
+        ("AWS_SECRET_ACCESS_KEY", "minioadmin"),
+    ]);
+    let (cfg, creds) = resolve_goosefile_s3_config_with_env(&spec, &ex_dir, &env)?
+        .expect("examples/iceberg-s3/Goosefile.toml should resolve iceberg-s3");
+    assert_eq!(cfg.warehouse, "s3://warehouse/postberg");
+    assert_eq!(cfg.namespace, "public");
+    assert_eq!(cfg.catalog_alias.as_deref(), Some("lake"));
+    assert_eq!(cfg.endpoint.as_deref(), Some("http://127.0.0.1:9000"));
+    assert_eq!(cfg.region.as_deref(), Some("us-east-1"));
+    assert_eq!(cfg.path_style, Some(true));
+    assert_eq!(
+        creds.as_ref().and_then(|c| c.access_key_id.as_deref()),
+        Some("minioadmin")
+    );
+
+    // client.toml example must load and select the default local connection.
+    let client_path = ex_dir.join("client.toml");
+    let client_cfg = load_client_config(&client_path)?;
+    assert_eq!(client_cfg.default_connection(), Some("local"));
+    let resolved = resolve_flock_connection_with_env(
+        &FlockConnectionRequest {
+            explicit_client_config: Some(&client_path),
+            allow_default_connection: true,
+            ..Default::default()
+        },
+        &env_map(&[]),
+    )?
+    .expect("default local connection should resolve");
+    assert_eq!(resolved.endpoint, "http://127.0.0.1:8080");
+    assert_eq!(resolved.timeout_ms, Some(30_000));
+    assert_eq!(resolved.connection_name.as_deref(), Some("local"));
+    Ok(())
+}
+
+#[test]
+fn client_toml_discovery_selection_and_flag_precedence() -> Result<()> {
+    // Path discovery precedence: explicit > GOOSE_CONFIG_DIR > XDG_CONFIG_HOME > HOME.
+    assert_eq!(
+        resolve_client_config_path_with_env(
+            Some(Path::new("/explicit/client.toml")),
+            Some("/goose_dir"),
+            Some("/xdg"),
+            Some("/home/u"),
+        ),
+        Some(PathBuf::from("/explicit/client.toml"))
+    );
+    assert_eq!(
+        resolve_client_config_path_with_env(
+            None,
+            Some("/goose_dir"),
+            Some("/xdg"),
+            Some("/home/u")
+        ),
+        Some(PathBuf::from("/goose_dir/client.toml"))
+    );
+    assert_eq!(
+        resolve_client_config_path_with_env(None, None, Some("/xdg"), Some("/home/u")),
+        Some(PathBuf::from("/xdg/goose/client.toml"))
+    );
+    assert_eq!(
+        resolve_client_config_path_with_env(None, None, None, Some("/home/u")),
+        Some(PathBuf::from("/home/u/.config/goose/client.toml"))
+    );
+
+    let dir = tempfile::tempdir().unwrap();
+    let xdg_goose = dir.path().join("xdg").join("goose");
+    std::fs::create_dir_all(&xdg_goose).unwrap();
+    std::fs::write(xdg_goose.join("prod.token"), "token-from-file\n").unwrap();
+    let client_toml = xdg_goose.join("client.toml");
+    std::fs::write(
+        &client_toml,
+        r#"
+[defaults]
+connection = "default_conn"
+
+[connections.default_conn]
+url = "http://default.local:8080"
+bearer_token = "inline-default-tok"
+timeout_ms = 12000
+
+[connections.staging]
+url = "http://staging.local:8080"
+token_env = "STAGING_TOK"
+timeout_ms = 25000
+
+[connection.prod]
+endpoint = "http://prod.local:8080"
+token_file = "prod.token"
+"#,
+    )
+    .unwrap();
+
+    let xdg_str = dir.path().join("xdg").to_string_lossy().into_owned();
+    let env = env_map(&[
+        ("XDG_CONFIG_HOME", &xdg_str),
+        ("STAGING_TOK", "tok-staging-env"),
+        ("OVERRIDE_TOK", "tok-cli-override"),
+    ]);
+
+    // 1. Default connection from $XDG_CONFIG_HOME/goose/client.toml when allowed.
+    let def = resolve_flock_connection_with_env(
+        &FlockConnectionRequest {
+            allow_default_connection: true,
+            ..Default::default()
+        },
+        &env,
+    )?
+    .expect("default connection should resolve");
+    assert_eq!(def.endpoint, "http://default.local:8080");
+    assert_eq!(def.bearer_token.as_deref(), Some("inline-default-tok"));
+    assert_eq!(def.timeout_ms, Some(12_000));
+    assert_eq!(def.connection_name.as_deref(), Some("default_conn"));
+
+    // Default connection is skipped when allow_default_connection = false (e.g. offline validate).
+    let none = resolve_flock_connection_with_env(
+        &FlockConnectionRequest {
+            allow_default_connection: false,
+            ..Default::default()
+        },
+        &env,
+    )?;
+    assert!(none.is_none());
+
+    // 2. Goosefile [catalogs.<alias>].compute overrides client.toml default.
+    let via_compute = resolve_flock_connection_with_env(
+        &FlockConnectionRequest {
+            goosefile_compute: Some("staging"),
+            allow_default_connection: true,
+            ..Default::default()
+        },
+        &env,
+    )?
+    .expect("compute connection should resolve");
+    assert_eq!(via_compute.endpoint, "http://staging.local:8080");
+    assert_eq!(via_compute.bearer_token.as_deref(), Some("tok-staging-env"));
+    assert_eq!(via_compute.timeout_ms, Some(25_000));
+    assert_eq!(via_compute.connection_name.as_deref(), Some("staging"));
+
+    // 3. Explicit --connection overrides Goosefile compute and supports GooseDB [connection.*] +
+    //    token_file.
+    let via_flag = resolve_flock_connection_with_env(
+        &FlockConnectionRequest {
+            explicit_connection: Some("prod"),
+            goosefile_compute: Some("staging"),
+            allow_default_connection: true,
+            ..Default::default()
+        },
+        &env,
+    )?
+    .expect("explicit connection should resolve");
+    assert_eq!(via_flag.endpoint, "http://prod.local:8080");
+    assert_eq!(via_flag.bearer_token.as_deref(), Some("token-from-file"));
+    assert_eq!(via_flag.connection_name.as_deref(), Some("prod"));
+
+    // 4. Explicit --token-env and --timeout-ms override connection settings.
+    let overridden_auth = resolve_flock_connection_with_env(
+        &FlockConnectionRequest {
+            explicit_connection: Some("staging"),
+            explicit_token_env: Some("OVERRIDE_TOK"),
+            explicit_timeout_ms: Some(9_000),
+            allow_default_connection: true,
+            ..Default::default()
+        },
+        &env,
+    )?
+    .expect("connection with flag overrides should resolve");
+    assert_eq!(overridden_auth.endpoint, "http://staging.local:8080");
+    assert_eq!(
+        overridden_auth.bearer_token.as_deref(),
+        Some("tok-cli-override")
+    );
+    assert_eq!(overridden_auth.timeout_ms, Some(9_000));
+
+    // 5. Explicit --endpoint overrides --connection, Goosefile compute, and client.toml defaults,
+    //    and never leaks a named connection's token.
+    let explicit_ep = resolve_flock_connection_with_env(
+        &FlockConnectionRequest {
+            explicit_endpoint: Some("http://override.local:9999"),
+            explicit_connection: Some("staging"),
+            goosefile_compute: Some("prod"),
+            allow_default_connection: true,
+            ..Default::default()
+        },
+        &env,
+    )?
+    .expect("explicit endpoint should resolve");
+    assert_eq!(explicit_ep.endpoint, "http://override.local:9999");
+    assert_eq!(explicit_ep.bearer_token, None);
+    assert_eq!(explicit_ep.connection_name, None);
+    Ok(())
+}
+
+#[test]
+fn client_toml_errors_for_missing_or_invalid_config() {
+    let dir = tempfile::tempdir().unwrap();
+
+    // Missing explicit --client-config fails clearly even if --endpoint is provided.
+    let missing_path = dir.path().join("missing_client.toml");
+    let err = resolve_flock_connection_with_env(
+        &FlockConnectionRequest {
+            explicit_endpoint: Some("http://127.0.0.1:8080"),
+            explicit_client_config: Some(&missing_path),
+            ..Default::default()
+        },
+        &env_map(&[]),
+    )
+    .unwrap_err();
+    assert!(err.to_string().contains("missing_client.toml"));
+
+    // Named connection requested when default client.toml does not exist.
+    let absent_xdg = dir.path().join("no_xdg");
+    let absent_xdg_str = absent_xdg.to_string_lossy().into_owned();
+    let err = resolve_flock_connection_with_env(
+        &FlockConnectionRequest {
+            explicit_connection: Some("prod"),
+            ..Default::default()
+        },
+        &env_map(&[("XDG_CONFIG_HOME", &absent_xdg_str)]),
+    )
+    .unwrap_err();
+    assert!(err.to_string().contains("prod"));
+    assert!(err.to_string().contains("client.toml"));
+
+    // Unknown connection name lists available connections.
+    let cfg_path = dir.path().join("client.toml");
+    std::fs::write(
+        &cfg_path,
+        "[connections.alpha]\nurl = \"http://a:8080\"\n[connections.beta]\nurl = \"http://b:8080\"\n",
+    )
+    .unwrap();
+    let err = resolve_flock_connection_with_env(
+        &FlockConnectionRequest {
+            explicit_client_config: Some(&cfg_path),
+            explicit_connection: Some("gamma"),
+            ..Default::default()
+        },
+        &env_map(&[]),
+    )
+    .unwrap_err();
+    let msg = err.to_string();
+    assert!(msg.contains("gamma"));
+    assert!(msg.contains("alpha"));
+    assert!(msg.contains("beta"));
+
+    // Conflicting credential fields in a single connection.
+    let err = parse_client_config(
+        r#"
+[connections.bad]
+url = "http://127.0.0.1:8080"
+bearer_token = "a"
+token_env = "B"
+"#,
+    )
+    .unwrap_err();
+    assert!(err.to_string().contains("multiple credential sources"));
+
+    // Duplicate connection across [connections.*] and [connection.*].
+    let err = parse_client_config(
+        r#"
+[connections.dup]
+url = "http://127.0.0.1:8080"
+[connection.dup]
+endpoint = "http://127.0.0.1:8081"
+"#,
+    )
+    .unwrap_err();
+    assert!(err.to_string().contains("duplicate connection"));
+
+    // Missing token_env variable fails clearly.
+    let env_cfg = dir.path().join("env_client.toml");
+    std::fs::write(
+        &env_cfg,
+        "[connections.secure]\nurl = \"http://127.0.0.1:8080\"\ntoken_env = \"MISSING_FLOCK_TOK\"\n",
+    )
+    .unwrap();
+    let err = resolve_flock_connection_with_env(
+        &FlockConnectionRequest {
+            explicit_client_config: Some(&env_cfg),
+            explicit_connection: Some("secure"),
+            ..Default::default()
+        },
+        &env_map(&[]),
+    )
+    .unwrap_err();
+    assert!(err.to_string().contains("MISSING_FLOCK_TOK"));
+}

@@ -1134,14 +1134,43 @@ dependencies = [
 [[package]]
 name = "goose-iceberg-catalog"
 version = "0.1.0"
-source = "git+https://github.com/GeeseLabs/goose-iceberg.git?rev=468e2ed29de58a074ef9179ff24f13b5eaab0628#468e2ed29de58a074ef9179ff24f13b5eaab0628"
+source = "git+https://github.com/GeeseLabs/goose-iceberg.git?rev=379deedc370d972d9c2c9bbe93b59a5b26bf3aee#379deedc370d972d9c2c9bbe93b59a5b26bf3aee"
 dependencies = [
  "anyhow",
- "goose-iceberg-spec",
+ "goose-iceberg-spec 0.1.0 (git+https://github.com/GeeseLabs/goose-iceberg.git?rev=379deedc370d972d9c2c9bbe93b59a5b26bf3aee)",
  "percent-encoding",
  "serde",
  "serde_json",
  "tempfile",
+ "uuid",
+]
+
+[[package]]
+name = "goose-iceberg-catalog"
+version = "0.1.0"
+source = "git+https://github.com/GeeseLabs/goose-iceberg.git?rev=468e2ed29de58a074ef9179ff24f13b5eaab0628#468e2ed29de58a074ef9179ff24f13b5eaab0628"
+dependencies = [
+ "anyhow",
+ "goose-iceberg-spec 0.1.0 (git+https://github.com/GeeseLabs/goose-iceberg.git?rev=468e2ed29de58a074ef9179ff24f13b5eaab0628)",
+ "percent-encoding",
+ "serde",
+ "serde_json",
+ "uuid",
+]
+
+[[package]]
+name = "goose-iceberg-spec"
+version = "0.1.0"
+source = "git+https://github.com/GeeseLabs/goose-iceberg.git?rev=379deedc370d972d9c2c9bbe93b59a5b26bf3aee#379deedc370d972d9c2c9bbe93b59a5b26bf3aee"
+dependencies = [
+ "anyhow",
+ "apache-avro",
+ "crc32fast",
+ "percent-encoding",
+ "roaring",
+ "serde",
+ "serde_json",
+ "time",
  "uuid",
 ]
 
@@ -1164,11 +1193,11 @@ dependencies = [
 [[package]]
 name = "goose-iceberg-storage"
 version = "0.1.0"
-source = "git+https://github.com/GeeseLabs/goose-iceberg.git?rev=468e2ed29de58a074ef9179ff24f13b5eaab0628#468e2ed29de58a074ef9179ff24f13b5eaab0628"
+source = "git+https://github.com/GeeseLabs/goose-iceberg.git?rev=379deedc370d972d9c2c9bbe93b59a5b26bf3aee#379deedc370d972d9c2c9bbe93b59a5b26bf3aee"
 dependencies = [
  "anyhow",
- "goose-iceberg-catalog",
- "goose-iceberg-spec",
+ "goose-iceberg-catalog 0.1.0 (git+https://github.com/GeeseLabs/goose-iceberg.git?rev=379deedc370d972d9c2c9bbe93b59a5b26bf3aee)",
+ "goose-iceberg-spec 0.1.0 (git+https://github.com/GeeseLabs/goose-iceberg.git?rev=379deedc370d972d9c2c9bbe93b59a5b26bf3aee)",
  "opendal",
  "tokio",
 ]
@@ -1197,8 +1226,8 @@ dependencies = [
  "futures-core",
  "goose-format",
  "goose-function",
- "goose-iceberg-catalog",
- "goose-iceberg-spec",
+ "goose-iceberg-catalog 0.1.0 (git+https://github.com/GeeseLabs/goose-iceberg.git?rev=468e2ed29de58a074ef9179ff24f13b5eaab0628)",
+ "goose-iceberg-spec 0.1.0 (git+https://github.com/GeeseLabs/goose-iceberg.git?rev=468e2ed29de58a074ef9179ff24f13b5eaab0628)",
  "goose-ir",
  "goose-parquet",
  "goose-sample",
@@ -1367,8 +1396,8 @@ version = "0.1.0"
 dependencies = [
  "exn",
  "goose-dataframe",
- "goose-iceberg-catalog",
- "goose-iceberg-spec",
+ "goose-iceberg-catalog 0.1.0 (git+https://github.com/GeeseLabs/goose-iceberg.git?rev=379deedc370d972d9c2c9bbe93b59a5b26bf3aee)",
+ "goose-iceberg-spec 0.1.0 (git+https://github.com/GeeseLabs/goose-iceberg.git?rev=379deedc370d972d9c2c9bbe93b59a5b26bf3aee)",
  "goose-iceberg-storage",
  "goose-io",
  "goose-ir",
@@ -1378,6 +1407,7 @@ dependencies = [
  "serde",
  "serde_json",
  "tempfile",
+ "toml",
 ]
 
 [[package]]

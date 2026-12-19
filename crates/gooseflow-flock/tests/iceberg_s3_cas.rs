@@ -39,8 +39,12 @@ use goose_dataframe::ScalarValue;
 use goose_dataframe::Schema;
 use goose_dataframe::SessionContext;
 use goose_dataframe::SqlOutput;
+use goose_iceberg_catalog::CatalogError;
+use goose_iceberg_catalog::MANAGED_BY_GOOSEFLOW;
+use goose_iceberg_catalog::MANAGED_BY_PROPERTY;
 use goose_iceberg_catalog::ObjectIO;
 use goose_iceberg_catalog::S3CasCatalog;
+use goose_iceberg_catalog::WriteOrigin;
 use goose_iceberg_catalog::s3_cas::Namespace;
 use goose_iceberg_catalog::s3_cas::TableIdent;
 use goose_iceberg_spec::Entry;
@@ -228,6 +232,10 @@ fn hermetic_s3_cas_lineage_compaction_recovery_and_overwrite_invalidation() -> R
         meta_after["properties"][LINEAGE_SNAPSHOT_ID_PROP].as_str(),
         Some("100")
     );
+    assert_eq!(
+        meta_after["properties"][MANAGED_BY_PROPERTY],
+        MANAGED_BY_GOOSEFLOW
+    );
     let st = catalog_state_from_iceberg_metadata(&meta_after);
     assert_eq!(st.current_snapshot_id, Some(100));
     assert_eq!(st.upstream_watermarks.get("lake.public.orders"), Some(&50));
@@ -266,6 +274,10 @@ fn hermetic_s3_cas_lineage_compaction_recovery_and_overwrite_invalidation() -> R
     // 4. External pure compaction (`operation = replace`, snap 101) without touching `properties`:
     //    lineage MUST recover cleanly from ancestor snapshot 100!
     let loaded_before_compact = s3_wh.catalog().load_table(&ident).unwrap();
+    assert_eq!(
+        loaded_before_compact.metadata.json()["properties"][MANAGED_BY_PROPERTY],
+        MANAGED_BY_GOOSEFLOW
+    );
     let compacted_meta = append_dummy_snapshot(
         io.as_ref(),
         &loaded_before_compact.metadata,
@@ -273,9 +285,21 @@ fn hermetic_s3_cas_lineage_compaction_recovery_and_overwrite_invalidation() -> R
         "replace",
         20_000,
     );
-    let after_compact = s3_wh
+    let err = s3_wh
         .catalog()
         .commit_table(&ident, &loaded_before_compact.etag, &compacted_meta)
+        .expect_err("adhoc commit should fail");
+    assert!(
+        matches!(err.downcast_ref::<CatalogError>(), Some(CatalogError::OwnershipConflict { managed_by, .. }) if managed_by == MANAGED_BY_GOOSEFLOW)
+    );
+    let after_compact = s3_wh
+        .catalog()
+        .commit_table_with_origin(
+            &ident,
+            &loaded_before_compact.etag,
+            &compacted_meta,
+            &WriteOrigin::managed(MANAGED_BY_GOOSEFLOW),
+        )
         .unwrap();
     let st_compact = catalog_state_from_iceberg_metadata(after_compact.metadata.json());
     assert_eq!(st_compact.current_snapshot_id, Some(101));
@@ -300,12 +324,68 @@ fn hermetic_s3_cas_lineage_compaction_recovery_and_overwrite_invalidation() -> R
     );
     let after_overwrite = s3_wh
         .catalog()
-        .commit_table(&ident, &after_compact.etag, &overwrite_meta)
+        .commit_table_with_origin(
+            &ident,
+            &after_compact.etag,
+            &overwrite_meta,
+            &WriteOrigin::Override,
+        )
         .unwrap();
     let st_overwrite = catalog_state_from_iceberg_metadata(after_overwrite.metadata.json());
     assert_eq!(st_overwrite.current_snapshot_id, Some(102));
     assert_eq!(st_overwrite.query_hash, None);
     assert!(st_overwrite.upstream_watermarks.is_empty());
+
+    // Exercise adoption on the watermark path independently of lineage adoption.
+    for owner in [
+        "",
+        "  ",
+        MANAGED_BY_GOOSEFLOW,
+        "postberg",
+        "another-manager",
+    ] {
+        let catalog = s3_wh.catalog();
+        let prior = catalog.load_table(&ident).unwrap();
+        let mut json = prior.metadata.json().clone();
+        json["properties"][MANAGED_BY_PROPERTY] = owner.into();
+        let seed = TableMetadata::validate(json).unwrap();
+        catalog
+            .commit_table_with_origin(&ident, &prior.etag, &seed, &WriteOrigin::Override)
+            .unwrap();
+        let before = s3.state.lock().unwrap().objects.clone();
+        let table = "lake.public.clean_orders";
+        let marks = BTreeMap::from([("lake.public.orders".to_owned(), 52)]);
+        let advance =
+            s3_wh.advance_watermark_metadata(table, 102, &marks, &marks, "abcd1234abcd1234");
+        let adopted = catalog.load_table(&ident).unwrap();
+        let commit = s3_wh.commit_lineage_summary(table, 102, &lineage);
+        if owner.trim().is_empty() || owner == MANAGED_BY_GOOSEFLOW {
+            advance?;
+            assert_eq!(
+                adopted.metadata.json()["properties"][MANAGED_BY_PROPERTY],
+                MANAGED_BY_GOOSEFLOW
+            );
+            assert_eq!(
+                catalog_state_from_iceberg_metadata(adopted.metadata.json()).upstream_watermarks,
+                marks
+            );
+            commit?;
+            let next = catalog.load_table(&ident).unwrap();
+            assert_eq!(
+                next.metadata.json()["properties"][MANAGED_BY_PROPERTY],
+                MANAGED_BY_GOOSEFLOW
+            );
+        } else {
+            for result in [advance, commit] {
+                let message = result.unwrap_err().to_string();
+                assert!(
+                    message.contains(table) && message.contains(owner),
+                    "{message}"
+                );
+            }
+            assert_eq!(s3.state.lock().unwrap().objects, before);
+        }
+    }
 
     // 6. Cross-warehouse sink path check fails closed
     s3_wh.check_sink_path_within_warehouse("s3://lake/warehouse/public/clean_orders")?;
@@ -329,7 +409,7 @@ struct MockS3State {
 
 struct MockS3Server {
     addr: SocketAddr,
-    _state: Arc<Mutex<MockS3State>>,
+    state: Arc<Mutex<MockS3State>>,
     shutdown: Arc<AtomicBool>,
     join: Option<std::thread::JoinHandle<()>>,
 }
@@ -358,7 +438,7 @@ impl MockS3Server {
         });
         Self {
             addr,
-            _state: state,
+            state,
             shutdown,
             join: Some(join),
         }

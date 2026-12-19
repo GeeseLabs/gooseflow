@@ -1941,6 +1941,7 @@ impl<E: FlockExecutor> CascadeOrchestrator<E> {
         .map_err(|e| (e, false))?;
         let tenant_id = self.tenant_map.tenant_for(wave.priority).to_owned();
         let publish_req = FlockJobRequest {
+            write_origin: crate::client::gooseflow_origin(),
             sql: publish_sql,
             tenant_id: Some(tenant_id),
             idempotency_key: Some(format!("{base_idempotency_key}:publish")),
@@ -2162,6 +2163,7 @@ impl<E: FlockExecutor> CascadeOrchestrator<E> {
                         )?
                     };
                     let publish_req = FlockJobRequest {
+                        write_origin: crate::client::gooseflow_origin(),
                         sql: direct_sql,
                         tenant_id: Some(tenant_id),
                         idempotency_key: Some(format!("{idempotency_key}:publish")),
@@ -2260,6 +2262,7 @@ impl<E: FlockExecutor> CascadeOrchestrator<E> {
             // audit over `gf_candidate`), `ExternalCommit` callers, and in-memory
             // mock incremental waves without local Iceberg schema metadata.
             let req = FlockJobRequest {
+                write_origin: crate::client::gooseflow_origin(),
                 sql: resolved_sql,
                 tenant_id: Some(tenant_id),
                 idempotency_key: Some(idempotency_key.clone()),

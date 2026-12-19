@@ -6,6 +6,15 @@
 
 > **Historical Note:** Sections in this RFC referencing the legacy standalone crates (`gooseflow-zset`, `gooseflow-engine`) and `gooseflow inspect --metrics` reflect the initial prototype architecture. The current implementation uses the Flock Client architecture (`gooseflow-cli`, `gooseflow-flock`, `gooseflow-plan`) with operator commands `gooseflow flock status`, `pause`, `resume`, and `recompute`.
 
+### Managed publication
+
+GooseFlow jobs send `write_origin = "gooseflow"` so a server that enforces
+managed writes can authorise them.
+
+Both lineage and watermark commits check the prior metadata before writing.
+An absent or blank owner is adopted in the same conditional metadata commit.
+An existing GooseFlow owner is preserved. Any other manager blocks the write.
+
 ## 1. Motivation & Product Contract
 
 Modern open lakehouses can already ingest transactional changes into Apache Iceberg in near real time (e.g., PostgreSQL logical replication via Postberg) and run fast analytical queries over Iceberg snapshots (e.g., GooseDB). What is missing is a clean, open-storage **declarative incremental materialization layer** with Flow Table ergonomics:

@@ -25,10 +25,15 @@ use std::collections::BTreeMap;
 use std::fmt;
 use std::sync::Arc;
 
+use goose_iceberg_catalog::MANAGED_BY_GOOSEFLOW;
+use goose_iceberg_catalog::MANAGED_BY_PROPERTY;
 use goose_iceberg_catalog::S3CasCatalog;
 use goose_iceberg_catalog::S3CasError;
+use goose_iceberg_catalog::WriteOrigin;
+use goose_iceberg_catalog::check_managed_write;
 use goose_iceberg_catalog::s3_cas::Namespace;
 use goose_iceberg_catalog::s3_cas::TableIdent;
+use goose_iceberg_catalog::table_properties;
 use goose_iceberg_spec::TableMetadata;
 use goose_iceberg_storage::OpendalObjectIO;
 use goose_iceberg_storage::S3Builder;
@@ -543,6 +548,11 @@ impl S3CasWarehouse {
             ))
         );
 
+        let origin = WriteOrigin::managed(MANAGED_BY_GOOSEFLOW);
+        let prior = table_properties(&loaded.metadata);
+        check_managed_write(table, &prior, &origin)
+            .map_err(|e| FlockError::new(format!("checking ownership of `{table}`: {e}")))?;
+
         let now_ms = crate::current_utc_ms();
         let prev_ts = meta
             .get("last-updated-ms")
@@ -561,7 +571,20 @@ impl S3CasWarehouse {
                 .ok_or_raise(|| {
                     FlockError::new("Iceberg metadata `properties` is not a JSON object")
                 })?;
+            if prior
+                .get(MANAGED_BY_PROPERTY)
+                .is_none_or(|v| v.trim().is_empty())
+            {
+                props.insert(
+                    MANAGED_BY_PROPERTY.into(),
+                    Value::from(MANAGED_BY_GOOSEFLOW),
+                );
+            }
             for (k, v) in updates {
+                // A caller-supplied lineage map cannot change catalog ownership.
+                if k == MANAGED_BY_PROPERTY {
+                    continue;
+                }
                 props.insert(k.clone(), Value::String(v.clone()));
             }
         }
@@ -582,7 +605,7 @@ impl S3CasWarehouse {
             ))
         })?;
         self.catalog
-            .commit_table(&ident, &loaded.etag, &validated)
+            .commit_table_with_origin(&ident, &loaded.etag, &validated, &origin)
             .map_err(|e| {
                 FlockError::new(format!(
                     "committing iceberg-s3 lineage for `{table}` ({ident}): {e:#}"

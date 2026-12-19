@@ -818,12 +818,68 @@ pub struct GoosefileDefaults {
 
 /// Secret reference matching GooseDB's `{ env = "..." }`, `{ file = "..." }`, or `{ literal = "..."
 /// }`.
-#[derive(Clone, PartialEq, Eq, serde::Deserialize)]
-#[serde(rename_all = "snake_case")]
+#[derive(Clone, PartialEq, Eq)]
 pub enum GoosefileSecretValue {
     Env(String),
     File(PathBuf),
     Literal(String),
+}
+
+impl<'de> serde::Deserialize<'de> for GoosefileSecretValue {
+    fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        struct SecretValueVisitor;
+
+        impl<'de> serde::de::Visitor<'de> for SecretValueVisitor {
+            type Value = GoosefileSecretValue;
+
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str(
+                    "a secret reference table such as { env = \"VAR\" }, { file = \"PATH\" } or { literal = \"VALUE\" }",
+                )
+            }
+
+            fn visit_map<A>(self, mut map: A) -> std::result::Result<Self::Value, A::Error>
+            where
+                A: serde::de::MapAccess<'de>,
+            {
+                let Some(key) = map.next_key::<String>()? else {
+                    return Err(serde::de::Error::custom(
+                        "secret reference must not be empty; expected { env | file | literal }",
+                    ));
+                };
+                let value = map.next_value::<String>().map_err(|_| {
+                    serde::de::Error::custom("secret reference value must be a string")
+                })?;
+                if map.next_key::<String>()?.is_some() {
+                    return Err(serde::de::Error::custom(
+                        "secret reference must have exactly one key; expected { env | file | literal }",
+                    ));
+                }
+                match key.as_str() {
+                    "env" => Ok(GoosefileSecretValue::Env(value)),
+                    "file" => Ok(GoosefileSecretValue::File(PathBuf::from(value))),
+                    "literal" => Ok(GoosefileSecretValue::Literal(value)),
+                    _ => Err(serde::de::Error::custom(
+                        "unsupported secret reference key; expected { env | file | literal }",
+                    )),
+                }
+            }
+
+            fn visit_str<E>(self, _value: &str) -> std::result::Result<Self::Value, E>
+            where
+                E: serde::de::Error,
+            {
+                Err(E::custom(
+                    "secret reference must be a table, for example { env = \"VAR\" }; plain string values are rejected",
+                ))
+            }
+        }
+
+        deserializer.deserialize_any(SecretValueVisitor)
+    }
 }
 
 impl fmt::Debug for GoosefileSecretValue {
@@ -1069,8 +1125,8 @@ pub enum GoosefileCatalogSpec {
         namespace: Option<String>,
         #[serde(default)]
         compute: Option<String>,
-        #[serde(default = "default_read_only")]
-        read_only: bool,
+        #[serde(default)]
+        read_only: Option<bool>,
         #[serde(default)]
         limits: Option<Value>,
         #[serde(default)]
@@ -1086,8 +1142,8 @@ pub enum GoosefileCatalogSpec {
         auth: Option<String>,
         #[serde(default)]
         compute: Option<String>,
-        #[serde(default = "default_read_only")]
-        read_only: bool,
+        #[serde(default)]
+        read_only: Option<bool>,
         #[serde(default)]
         limits: Option<Value>,
         #[serde(default)]
@@ -1103,8 +1159,8 @@ pub enum GoosefileCatalogSpec {
         auth: Option<String>,
         #[serde(default)]
         compute: Option<String>,
-        #[serde(default = "default_read_only")]
-        read_only: bool,
+        #[serde(default)]
+        read_only: Option<bool>,
         #[serde(default)]
         limits: Option<Value>,
         #[serde(default)]
@@ -1124,8 +1180,8 @@ pub enum GoosefileCatalogSpec {
         auth: Option<String>,
         #[serde(default)]
         compute: Option<String>,
-        #[serde(default = "default_read_only")]
-        read_only: bool,
+        #[serde(default)]
+        read_only: Option<bool>,
         #[serde(default)]
         limits: Option<Value>,
         #[serde(default)]
@@ -1157,8 +1213,8 @@ pub enum GoosefileCatalogSpec {
         auth: Option<String>,
         #[serde(default)]
         compute: Option<String>,
-        #[serde(default = "default_read_only")]
-        read_only: bool,
+        #[serde(default)]
+        read_only: Option<bool>,
         #[serde(default)]
         options: BTreeMap<String, Value>,
         #[serde(default)]
@@ -1189,6 +1245,18 @@ impl GoosefileCatalogSpec {
             self,
             Self::IcebergS3 { .. } | Self::Iceberg { .. } | Self::Directory { .. }
         )
+    }
+
+    /// Returns the catalog's explicit `read_only` setting, when the catalog kind can be written.
+    pub fn read_only(&self) -> Option<bool> {
+        match self {
+            Self::IcebergS3 { read_only, .. }
+            | Self::Iceberg { read_only, .. }
+            | Self::Directory { read_only, .. }
+            | Self::IcebergRest { read_only, .. }
+            | Self::Plugin { read_only, .. } => *read_only,
+            Self::Remote { .. } | Self::Sample { .. } => None,
+        }
     }
 }
 
@@ -1261,16 +1329,94 @@ fn infer_local_directory_catalogs(doc: &mut Value) {
     }
 }
 
+/// Converts a byte offset into a 1-based line and column.
+fn config_line_column(text: &str, offset: usize) -> (usize, usize) {
+    let prefix = text.get(..offset.min(text.len())).unwrap_or(text);
+    let line = prefix.matches('\n').count() + 1;
+    let column = prefix
+        .rsplit('\n')
+        .next()
+        .map_or(1, |tail| tail.chars().count() + 1);
+    (line, column)
+}
+
+/// Removes secret-bearing values from a config parse error before it is surfaced.
+fn redact_config_error_message(message: &str) -> String {
+    // Drop double-quoted literal values (for example `invalid type: string "TOKEN"`).
+    let mut unquoted = String::with_capacity(message.len());
+    let mut in_quotes = false;
+    for ch in message.chars() {
+        match ch {
+            '"' => {
+                in_quotes = !in_quotes;
+                unquoted.push(ch);
+            }
+            _ if in_quotes => {}
+            _ => unquoted.push(ch),
+        }
+    }
+    // Drop the offending token echoed by `unknown variant`/`unknown field` errors.
+    let mut out = String::with_capacity(unquoted.len());
+    let mut rest = unquoted.as_str();
+    loop {
+        let mut replaced = false;
+        for prefix in ["unknown variant `", "unknown field `"] {
+            if let Some(pos) = rest.find(prefix) {
+                out.push_str(&rest[..pos]);
+                out.push_str(prefix);
+                let after = &rest[pos + prefix.len()..];
+                match after.find('`') {
+                    Some(end) => {
+                        out.push_str("***`");
+                        rest = &after[end + 1..];
+                    }
+                    None => {
+                        out.push_str("***");
+                        rest = "";
+                    }
+                }
+                replaced = true;
+                break;
+            }
+        }
+        if !replaced {
+            out.push_str(rest);
+            break;
+        }
+    }
+    out
+}
+
+/// Builds a sanitized TOML parse error carrying only position and a redacted message.
+fn toml_config_error(context: &str, text: &str, err: &toml::de::Error) -> FlockError {
+    let message = redact_config_error_message(err.message());
+    match err.span() {
+        Some(span) => {
+            let (line, column) = config_line_column(text, span.start);
+            FlockError::new(format!(
+                "{context} at line {line}, column {column}: {message}"
+            ))
+        }
+        None => FlockError::new(format!("{context}: {message}")),
+    }
+}
+
 /// Parses a `Goosefile.toml` (or JSON Goosefile) workspace document.
 pub fn parse_goosefile_spec(text: &str) -> Result<GoosefileSpec> {
     let trimmed = text.trim_start_matches('\u{feff}').trim();
     ensure!(!trimmed.is_empty(), FlockError::new("Goosefile is empty"));
     let mut doc: Value = if trimmed.starts_with('{') {
-        serde_json::from_str(trimmed)
-            .or_raise(|| FlockError::new("parsing Goosefile JSON workspace document"))?
+        serde_json::from_str(trimmed).map_err(|err| {
+            let (line, column) = config_line_column(trimmed, err.line().saturating_sub(1));
+            FlockError::new(format!(
+                "parsing Goosefile JSON workspace document at line {line}, column {column}: {}",
+                redact_config_error_message(&err.to_string())
+            ))
+        })?
     } else {
-        toml::from_str(trimmed)
-            .or_raise(|| FlockError::new("parsing Goosefile TOML workspace document"))?
+        toml::from_str(trimmed).map_err(|err| {
+            toml_config_error("parsing Goosefile TOML workspace document", trimmed, &err)
+        })?
     };
     if let Some(ver) = doc.get("version")
         && ver.as_u64() != Some(1)
@@ -1280,8 +1426,12 @@ pub fn parse_goosefile_spec(text: &str) -> Result<GoosefileSpec> {
         ));
     }
     infer_local_directory_catalogs(&mut doc);
-    let spec: GoosefileSpec = serde_json::from_value(doc)
-        .or_raise(|| FlockError::new("invalid Goosefile workspace schema"))?;
+    let spec: GoosefileSpec = serde_json::from_value(doc).map_err(|err| {
+        FlockError::new(format!(
+            "invalid Goosefile workspace schema: {}",
+            redact_config_error_message(&err.to_string())
+        ))
+    })?;
     ensure!(
         spec.version == 1,
         FlockError::new("unsupported Goosefile version; expected version = 1")
@@ -1315,6 +1465,20 @@ pub fn goosefile_has_host_bound_resources(spec: &GoosefileSpec) -> bool {
     spec.tables
         .values()
         .any(|tbl| tbl.uri.first().is_some_and(|u| !is_remote_uri(u)))
+}
+
+/// Effective `read_only` flag of the warehouse catalog selected by a Goosefile
+/// (`catalogs.<alias>.read_only`, else `[defaults].read_only`, else read-only).
+/// Returns `None` when the Goosefile declares no warehouse-backed catalog.
+pub fn goosefile_warehouse_read_only(spec: &GoosefileSpec) -> Result<Option<(String, bool)>> {
+    let Some((alias, cat, _default_ns)) = select_goosefile_warehouse_catalog(spec)? else {
+        return Ok(None);
+    };
+    let read_only = cat
+        .read_only()
+        .or(spec.defaults.read_only)
+        .unwrap_or_else(default_read_only);
+    Ok(Some((alias.to_owned(), read_only)))
 }
 
 /// Resolves a named compute connection from `[catalogs.<alias>].compute`,
@@ -1775,8 +1939,9 @@ pub struct FlockConnectionRequest<'a> {
 
 /// Parses a `client.toml` document and validates connection invariants.
 pub fn parse_client_config(text: &str) -> Result<ClientConfigSpec> {
-    let spec: ClientConfigSpec = toml::from_str(text.trim_start_matches('\u{feff}'))
-        .or_raise(|| FlockError::new("parsing client.toml configuration"))?;
+    let trimmed = text.trim_start_matches('\u{feff}');
+    let spec: ClientConfigSpec = toml::from_str(trimmed)
+        .map_err(|err| toml_config_error("parsing client.toml configuration", trimmed, &err))?;
     for name in spec.connections.keys() {
         ensure!(
             !spec.connection.contains_key(name),

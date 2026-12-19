@@ -20,6 +20,7 @@ use gooseflow_flock::Result;
 use gooseflow_flock::loader::FlockConnectionRequest;
 use gooseflow_flock::loader::goosefile_compute_connection;
 use gooseflow_flock::loader::goosefile_has_host_bound_resources;
+use gooseflow_flock::loader::goosefile_warehouse_read_only;
 use gooseflow_flock::loader::load_client_config;
 use gooseflow_flock::loader::load_goosefile_spec;
 use gooseflow_flock::loader::load_warehouse_store_from_goosefile;
@@ -637,4 +638,71 @@ endpoint = "http://127.0.0.1:8081"
     )
     .unwrap_err();
     assert!(err.to_string().contains("MISSING_FLOCK_TOK"));
+}
+
+#[test]
+fn config_parse_errors_do_not_leak_secret_values() {
+    // Misspelled key on a client.toml line holding an inline token.
+    let cases = [
+        "[connections.prod]\nurl = \"http://127.0.0.1:8080\"\nbearer_tokn = \"SUPERSECRET123\"\n",
+        "[connections.prod]\nurl = \"http://127.0.0.1:8080\"\nbearer_token = \"SUPERSECRET123\n",
+    ];
+    for text in cases {
+        let err = parse_client_config(text).unwrap_err();
+        for rendered in [err.to_string(), format!("{err:?}")] {
+            assert!(
+                !rendered.contains("SUPERSECRET123"),
+                "client.toml parse error leaked secret: {rendered}"
+            );
+        }
+    }
+
+    // Plain-string auth secret in Goosefile.toml is rejected without echoing the value.
+    let err = parse_goosefile_spec(
+        "[auth.s3]\ntype = \"s3\"\naccess_key_id = \"AKIASECRETVALUE\"\nsecret_access_key = { literal = \"sk\" }\n",
+    )
+    .unwrap_err();
+    for rendered in [err.to_string(), format!("{err:?}")] {
+        assert!(
+            !rendered.contains("AKIASECRETVALUE"),
+            "Goosefile parse error leaked secret: {rendered}"
+        );
+    }
+
+    // Unknown auth kind must not echo the value either.
+    let err = parse_goosefile_spec("[auth.s3]\ntype = \"AKIASECRETVALUE\"\n").unwrap_err();
+    for rendered in [err.to_string(), format!("{err:?}")] {
+        assert!(
+            !rendered.contains("AKIASECRETVALUE"),
+            "Goosefile schema error leaked value: {rendered}"
+        );
+    }
+}
+
+#[test]
+fn goosefile_warehouse_read_only_resolves_catalog_and_defaults() {
+    let default_spec =
+        parse_goosefile_spec("[catalogs.lake]\ntype = \"iceberg\"\nuri = \"./wh\"\n").unwrap();
+    assert_eq!(
+        goosefile_warehouse_read_only(&default_spec).unwrap(),
+        Some(("lake".to_owned(), true))
+    );
+
+    let writable_spec = parse_goosefile_spec(
+        "[catalogs.lake]\ntype = \"iceberg\"\nuri = \"./wh\"\nread_only = false\n",
+    )
+    .unwrap();
+    assert_eq!(
+        goosefile_warehouse_read_only(&writable_spec).unwrap(),
+        Some(("lake".to_owned(), false))
+    );
+
+    let defaults_spec = parse_goosefile_spec(
+        "[defaults]\nread_only = false\n[catalogs.lake]\ntype = \"iceberg\"\nuri = \"./wh\"\n",
+    )
+    .unwrap();
+    assert_eq!(
+        goosefile_warehouse_read_only(&defaults_spec).unwrap(),
+        Some(("lake".to_owned(), false))
+    );
 }

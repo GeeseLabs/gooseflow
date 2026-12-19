@@ -354,3 +354,71 @@ fn cli_legacy_warehouse_flag_emits_deprecation_warning_and_succeeds() {
         Some(2026)
     );
 }
+
+#[test]
+fn cli_up_rejects_read_only_goosefile_catalog_but_plan_and_dry_run_work() {
+    let dir = tempfile::tempdir().unwrap();
+    let wh_dir = dir.path().join("warehouse");
+    write_iceberg_metadata(&wh_dir.join("orders"), 1001);
+    let model_path = dir.path().join("models.sql");
+    std::fs::write(
+        &model_path,
+        "CREATE FLOW TABLE orders_dt FRESHNESS = '60 seconds' AS SELECT id FROM orders;",
+    )
+    .unwrap();
+    let goosefile = dir.path().join("Goosefile.toml");
+    std::fs::write(
+        &goosefile,
+        r#"
+[defaults]
+use = "lake"
+
+[catalogs.lake]
+type = "iceberg"
+uri = "./warehouse"
+compute = "staging"
+"#,
+    )
+    .unwrap();
+
+    // Planning and dry-run never write, so they stay allowed on a read-only catalog.
+    let plan = run_flock_cli(
+        "plan",
+        &vec_str(&[
+            model_path.to_str().unwrap(),
+            "--goosefile",
+            goosefile.to_str().unwrap(),
+        ]),
+    )
+    .unwrap();
+    assert_eq!(plan["waves"].as_array().map(Vec::len), Some(1));
+    let dry = run_flock_cli(
+        "up",
+        &vec_str(&[
+            model_path.to_str().unwrap(),
+            "--goosefile",
+            goosefile.to_str().unwrap(),
+            "--dry-run",
+        ]),
+    )
+    .unwrap();
+    assert_eq!(dry["dry_run"].as_bool(), Some(true));
+
+    // A live write command fails before touching the warehouse.
+    let err = run_flock_cli(
+        "up",
+        &vec_str(&[
+            model_path.to_str().unwrap(),
+            "--goosefile",
+            goosefile.to_str().unwrap(),
+            "--endpoint",
+            "http://127.0.0.1:9",
+        ]),
+    )
+    .unwrap_err();
+    let rendered = format!("{err:?}");
+    assert!(
+        rendered.contains("read_only"),
+        "expected read_only rejection, got: {rendered}"
+    );
+}

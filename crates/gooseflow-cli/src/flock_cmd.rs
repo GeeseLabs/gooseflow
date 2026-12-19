@@ -49,6 +49,7 @@ use gooseflow_flock::loader::LEGACY_WAREHOUSE_DEPRECATION_WARNING;
 use gooseflow_flock::loader::ResolvedFlockConnection;
 use gooseflow_flock::loader::goosefile_compute_connection;
 use gooseflow_flock::loader::goosefile_has_host_bound_resources;
+use gooseflow_flock::loader::goosefile_warehouse_read_only;
 use gooseflow_flock::loader::parse_goosefile_spec;
 use gooseflow_flock::loader::resolve_flock_connection;
 use gooseflow_flock::loader::try_load_warehouse_store_from_goosefile;
@@ -379,6 +380,29 @@ fn load_warehouse_store_from_flags(
         return try_load_warehouse_store_from_goosefile(&gf.path);
     }
     Ok(None)
+}
+
+/// Refuses to run write commands against a Goosefile catalog marked `read_only`.
+fn ensure_writable_goosefile_catalog(
+    loaded_goosefile: Option<&LoadedGoosefile>,
+    dry_run: bool,
+) -> FlockResult<()> {
+    if dry_run {
+        return Ok(());
+    }
+    let Some(spec) = loaded_goosefile.and_then(|gf| gf.spec.as_ref()) else {
+        return Ok(());
+    };
+    let Some((alias, read_only)) = goosefile_warehouse_read_only(spec)? else {
+        return Ok(());
+    };
+    ensure!(
+        !read_only,
+        FlockError::new(format!(
+            "Goosefile catalog `{alias}` is read_only; set `read_only = false` in [catalogs.{alias}] to let GooseFlow write"
+        ))
+    );
+    Ok(())
 }
 
 fn build_http_client_from_resolved(conn: &ResolvedFlockConnection) -> FlockResult<HttpFlockClient> {
@@ -726,6 +750,7 @@ pub fn run_flock_cli(subcmd: &str, extra: &[String]) -> FlockResult<Value> {
             to_value(plan).or_raise(|| FlockError::new("serializing cascade plan JSON"))
         }
         "up" => {
+            ensure_writable_goosefile_catalog(loaded_goosefile.as_ref(), flags.dry_run)?;
             let _guard = if flags.dry_run {
                 None
             } else {
@@ -826,6 +851,7 @@ pub fn run_flock_cli(subcmd: &str, extra: &[String]) -> FlockResult<Value> {
             }))
         }
         "control" => {
+            ensure_writable_goosefile_catalog(loaded_goosefile.as_ref(), flags.dry_run)?;
             let warehouse_store =
                 load_warehouse_store_from_flags(&flags, loaded_goosefile.as_ref())?;
             let mut catalog =

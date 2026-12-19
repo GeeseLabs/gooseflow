@@ -43,18 +43,28 @@ use gooseflow_flock::load_catalog_state_file;
 use gooseflow_flock::load_goosefile;
 use gooseflow_flock::load_models_from_path;
 use gooseflow_flock::load_warehouse_store;
+use gooseflow_flock::loader::FlockConnectionRequest;
+use gooseflow_flock::loader::GoosefileSpec;
+use gooseflow_flock::loader::LEGACY_WAREHOUSE_DEPRECATION_WARNING;
+use gooseflow_flock::loader::ResolvedFlockConnection;
+use gooseflow_flock::loader::goosefile_compute_connection;
+use gooseflow_flock::loader::goosefile_has_host_bound_resources;
+use gooseflow_flock::loader::goosefile_warehouse_read_only;
+use gooseflow_flock::loader::parse_goosefile_spec;
+use gooseflow_flock::loader::resolve_flock_connection;
+use gooseflow_flock::loader::try_load_warehouse_store_from_goosefile;
 use gooseflow_flock::save_catalog_state_file_atomic;
 use serde_json::Value;
 use serde_json::json;
 use serde_json::to_value;
 
 pub const FLOCK_HELP: &str = "Usage:
-  gooseflow flock validate MODELS_PATH [--base TABLE]... [--goosefile PATH] [--endpoint URL] [--token-env VAR] [--timeout-ms N]
-  gooseflow flock plan MODELS_PATH [--base TABLE]... [--catalog-state STATE.json] [--warehouse CONFIG.json]
-  gooseflow flock up MODELS_PATH --endpoint URL [--base TABLE]... [--goosefile PATH] [--catalog-state STATE.json] [--warehouse CONFIG.json] [--dry-run] [--token-env VAR] [--timeout-ms N]
-  gooseflow flock control MODELS_PATH [--endpoint URL] [--base TABLE]... [--goosefile PATH] [--catalog-state STATE.json] [--warehouse CONFIG.json] [--once | --max-ticks N] [--poll-interval-ms N] [--stop-when-idle] [--force] [--dry-run] [--token-env VAR] [--timeout-ms N]
+  gooseflow flock validate MODELS_PATH [--base TABLE]... [--goosefile PATH] [--client-config PATH] [--connection NAME] [--endpoint URL] [--token-env VAR] [--timeout-ms N]
+  gooseflow flock plan MODELS_PATH [--base TABLE]... [--goosefile PATH] [--catalog-state STATE.json] [--warehouse CONFIG.json]
+  gooseflow flock up MODELS_PATH [--goosefile PATH] [--client-config PATH] [--connection NAME] [--endpoint URL] [--base TABLE]... [--catalog-state STATE.json] [--warehouse CONFIG.json] [--dry-run] [--token-env VAR] [--timeout-ms N]
+  gooseflow flock control MODELS_PATH [--goosefile PATH] [--client-config PATH] [--connection NAME] [--endpoint URL] [--base TABLE]... [--catalog-state STATE.json] [--warehouse CONFIG.json] [--once | --max-ticks N] [--poll-interval-ms N] [--stop-when-idle] [--force] [--dry-run] [--token-env VAR] [--timeout-ms N]
 
-  gooseflow flock status MODELS_PATH [--catalog-state STATE.json] [--warehouse CONFIG.json]
+  gooseflow flock status MODELS_PATH [--goosefile PATH] [--catalog-state STATE.json] [--warehouse CONFIG.json]
   gooseflow flock pause MODELS_PATH TABLE --catalog-state STATE.json [--reason TEXT]
   gooseflow flock resume MODELS_PATH TABLE --catalog-state STATE.json
   gooseflow flock recompute MODELS_PATH TABLE --catalog-state STATE.json [--cascade]
@@ -69,7 +79,11 @@ Subcommands:
   resume    Resume a paused Flow Table
   recompute Request a forced FULL recomputation of a Flow Table (and optionally downstream with --cascade)
 
-Note: `--warehouse CONFIG.json` supports both `local` Iceberg directories and serverless `iceberg-s3` S3-CAS catalogs.";
+Configuration:
+  --goosefile PATH       Goosefile.toml defining [auth.*], [catalogs.*] (`iceberg-s3` or local `iceberg`), and [defaults].use
+  --client-config PATH   client.toml defining [connections.<name>] (default: $GOOSE_CONFIG_DIR/client.toml or $XDG_CONFIG_HOME/goose/client.toml)
+  --connection NAME      Named Flock connection from client.toml (overrides Goosefile [catalogs.<alias>].compute and [defaults].connection)
+  --warehouse FILE       Deprecated legacy warehouse.json (prefer --goosefile Goosefile.toml)";
 
 pub fn help_for_args(subcmd: &str, extra: &[String]) -> Option<&'static str> {
     if matches!(subcmd, "--help" | "-h") {
@@ -78,19 +92,19 @@ pub fn help_for_args(subcmd: &str, extra: &[String]) -> Option<&'static str> {
     if extra.iter().any(|a| a == "--help" || a == "-h") {
         return match subcmd {
             "validate" => Some(
-                "Usage:\n  gooseflow flock validate MODELS_PATH [--base TABLE]... [--goosefile PATH] [--endpoint URL] [--token-env VAR] [--timeout-ms N]\n\nParse SQL models, verify cascading DAG & IVM capability, and optionally validate a Goosefile on Flock.",
+                "Usage:\n  gooseflow flock validate MODELS_PATH [--base TABLE]... [--goosefile PATH] [--client-config PATH] [--connection NAME] [--endpoint URL] [--token-env VAR] [--timeout-ms N]\n\nParse SQL models, verify cascading DAG & IVM capability, and optionally validate a Goosefile on Flock.",
             ),
             "plan" => Some(
-                "Usage:\n  gooseflow flock plan MODELS_PATH [--base TABLE]... [--catalog-state STATE.json] [--warehouse CONFIG.json]\n\nCompute cascading wave plan, DOWNSTREAM freshness inheritance, diamond CONSISTENT_ROOT_CUT, and rewritten SQL.",
+                "Usage:\n  gooseflow flock plan MODELS_PATH [--base TABLE]... [--goosefile PATH] [--catalog-state STATE.json] [--warehouse CONFIG.json]\n\nCompute cascading wave plan, DOWNSTREAM freshness inheritance, diamond CONSISTENT_ROOT_CUT, and rewritten SQL.",
             ),
             "up" => Some(
-                "Usage:\n  gooseflow flock up MODELS_PATH --endpoint URL [--base TABLE]... [--goosefile PATH] [--catalog-state STATE.json] [--warehouse CONFIG.json] [--dry-run] [--token-env VAR] [--timeout-ms N]\n\nExecute cascading Flow Table waves against Flock (/api/v1/jobs), materialize Apache Iceberg tables, and persist lineage watermarks.",
+                "Usage:\n  gooseflow flock up MODELS_PATH [--goosefile PATH] [--client-config PATH] [--connection NAME] [--endpoint URL] [--base TABLE]... [--catalog-state STATE.json] [--warehouse CONFIG.json] [--dry-run] [--token-env VAR] [--timeout-ms N]\n\nExecute cascading Flow Table waves against Flock (/api/v1/jobs), materialize Apache Iceberg tables, and persist lineage watermarks.",
             ),
             "control" => Some(
-                "Usage:\n  gooseflow flock control MODELS_PATH [--endpoint URL] [--base TABLE]... [--goosefile PATH] [--catalog-state STATE.json] [--warehouse CONFIG.json] [--once | --max-ticks N] [--poll-interval-ms N] [--stop-when-idle] [--force] [--dry-run] [--token-env VAR] [--timeout-ms N]\n\nRun freshness-driven continuous Flow Table reconciliation loop against Flock (/api/v1/jobs).",
+                "Usage:\n  gooseflow flock control MODELS_PATH [--goosefile PATH] [--client-config PATH] [--connection NAME] [--endpoint URL] [--base TABLE]... [--catalog-state STATE.json] [--warehouse CONFIG.json] [--once | --max-ticks N] [--poll-interval-ms N] [--stop-when-idle] [--force] [--dry-run] [--token-env VAR] [--timeout-ms N]\n\nRun freshness-driven continuous Flow Table reconciliation loop against Flock (/api/v1/jobs).",
             ),
             "status" => Some(
-                "Usage:\n  gooseflow flock status MODELS_PATH [--base TABLE]... [--catalog-state STATE.json] [--warehouse CONFIG.json]\n\nInspect current snapshot, freshness, SLA status, blockers, and quality gate results.",
+                "Usage:\n  gooseflow flock status MODELS_PATH [--base TABLE]... [--goosefile PATH] [--catalog-state STATE.json] [--warehouse CONFIG.json]\n\nInspect current snapshot, freshness, SLA status, blockers, and quality gate results.",
             ),
             "pause" => Some(
                 "Usage:\n  gooseflow flock pause MODELS_PATH TABLE --catalog-state STATE.json [--base TABLE]... [--reason TEXT] [--dry-run]\n\nPause a Flow Table and fence downstream consumers.",
@@ -113,6 +127,8 @@ struct FlockFlags {
     catalog_state: Option<PathBuf>,
     warehouse_config: Option<PathBuf>,
     goosefile: Option<PathBuf>,
+    client_config: Option<PathBuf>,
+    connection: Option<String>,
     endpoint: Option<String>,
     token_env: Option<String>,
     timeout_ms: Option<u64>,
@@ -189,6 +205,14 @@ fn parse_flock_flags(args: &[String]) -> FlockResult<FlockFlags> {
             flags.goosefile = Some(PathBuf::from(take_val("--goosefile", &mut i)?));
         } else if let Some(v) = arg.strip_prefix("--goosefile=") {
             flags.goosefile = Some(PathBuf::from(v));
+        } else if arg == "--client-config" {
+            flags.client_config = Some(PathBuf::from(take_val("--client-config", &mut i)?));
+        } else if let Some(v) = arg.strip_prefix("--client-config=") {
+            flags.client_config = Some(PathBuf::from(v));
+        } else if arg == "--connection" {
+            flags.connection = Some(take_val("--connection", &mut i)?);
+        } else if let Some(v) = arg.strip_prefix("--connection=") {
+            flags.connection = Some(v.to_owned());
         } else if arg == "--endpoint" {
             flags.endpoint = Some(take_val("--endpoint", &mut i)?);
         } else if let Some(v) = arg.strip_prefix("--endpoint=") {
@@ -265,12 +289,21 @@ fn validate_flags_for_subcommand(subcmd: &str, flags: &FlockFlags) -> FlockResul
         FlockError::new(format!("--dry-run is not valid for `flock {subcmd}`"))
     );
     let allows_endpoint = matches!(subcmd, "validate" | "up" | "control");
+    let allows_goosefile = matches!(subcmd, "validate" | "plan" | "up" | "control" | "status");
     ensure!(
         flags.endpoint.is_none() || allows_endpoint,
         FlockError::new(format!("--endpoint is not valid for `flock {subcmd}`"))
     );
     ensure!(
-        flags.goosefile.is_none() || allows_endpoint,
+        flags.client_config.is_none() || allows_endpoint,
+        FlockError::new(format!("--client-config is not valid for `flock {subcmd}`"))
+    );
+    ensure!(
+        flags.connection.is_none() || allows_endpoint,
+        FlockError::new(format!("--connection is not valid for `flock {subcmd}`"))
+    );
+    ensure!(
+        flags.goosefile.is_none() || allows_goosefile,
         FlockError::new(format!("--goosefile is not valid for `flock {subcmd}`"))
     );
     ensure!(
@@ -284,21 +317,101 @@ fn validate_flags_for_subcommand(subcmd: &str, flags: &FlockFlags) -> FlockResul
     Ok(())
 }
 
-fn build_http_client(flags: &FlockFlags, endpoint: &str) -> FlockResult<HttpFlockClient> {
-    let mut cfg = FlockClientConfig::new(endpoint);
-    if let Some(ms) = flags.timeout_ms {
+struct LoadedGoosefile {
+    path: PathBuf,
+    raw_text: String,
+    spec: Option<GoosefileSpec>,
+}
+
+impl LoadedGoosefile {
+    fn load(path: &Path) -> FlockResult<Self> {
+        let raw_text = load_goosefile(path)?;
+        let is_legacy_sql = path.extension().is_none()
+            && raw_text
+                .trim_start()
+                .get(..8)
+                .is_some_and(|prefix| prefix.eq_ignore_ascii_case("CATALOG "));
+        let spec =
+            if is_legacy_sql {
+                None
+            } else {
+                Some(parse_goosefile_spec(&raw_text).or_raise(|| {
+                    FlockError::new(format!("loading Goosefile {}", path.display()))
+                })?)
+            };
+        Ok(Self {
+            path: path.to_path_buf(),
+            raw_text,
+            spec,
+        })
+    }
+
+    fn compute_connection(&self) -> Option<String> {
+        self.spec.as_ref().and_then(goosefile_compute_connection)
+    }
+
+    /// Returns the workspace text to forward on `/api/v1/jobs`, omitting
+    /// Goosefiles with host-bound credentials or local filesystem mounts that
+    /// must stay host-mounted on `goose serve -w`.
+    fn remote_workspace_dsl(&self) -> Option<String> {
+        if self
+            .spec
+            .as_ref()
+            .is_some_and(goosefile_has_host_bound_resources)
+        {
+            None
+        } else {
+            Some(self.raw_text.clone())
+        }
+    }
+}
+
+fn load_warehouse_store_from_flags(
+    flags: &FlockFlags,
+    loaded_goosefile: Option<&LoadedGoosefile>,
+) -> FlockResult<Option<WarehouseStore>> {
+    if let Some(wh_path) = flags.warehouse_config.as_deref() {
+        eprintln!("{LEGACY_WAREHOUSE_DEPRECATION_WARNING}");
+        return Ok(Some(load_warehouse_store(wh_path)?));
+    }
+    if let Some(gf) = loaded_goosefile
+        && gf.spec.is_some()
+    {
+        return try_load_warehouse_store_from_goosefile(&gf.path);
+    }
+    Ok(None)
+}
+
+/// Refuses to run write commands against a Goosefile catalog marked `read_only`.
+fn ensure_writable_goosefile_catalog(
+    loaded_goosefile: Option<&LoadedGoosefile>,
+    dry_run: bool,
+) -> FlockResult<()> {
+    if dry_run {
+        return Ok(());
+    }
+    let Some(spec) = loaded_goosefile.and_then(|gf| gf.spec.as_ref()) else {
+        return Ok(());
+    };
+    let Some((alias, read_only)) = goosefile_warehouse_read_only(spec)? else {
+        return Ok(());
+    };
+    ensure!(
+        !read_only,
+        FlockError::new(format!(
+            "Goosefile catalog `{alias}` is read_only; set `read_only = false` in [catalogs.{alias}] to let GooseFlow write"
+        ))
+    );
+    Ok(())
+}
+
+fn build_http_client_from_resolved(conn: &ResolvedFlockConnection) -> FlockResult<HttpFlockClient> {
+    let mut cfg = FlockClientConfig::new(conn.endpoint.clone());
+    if let Some(ms) = conn.timeout_ms {
         ensure!(ms > 0, FlockError::new("--timeout-ms must be > 0"));
         cfg.read_timeout = Duration::from_millis(ms);
     }
-    if let Some(var) = &flags.token_env {
-        let tok = std::env::var(var)
-            .or_raise(|| FlockError::new(format!("reading bearer token from env `{var}`")))?;
-        ensure!(
-            !tok.is_empty(),
-            FlockError::new(format!("bearer token env `{var}` is empty"))
-        );
-        cfg.bearer_token = Some(tok);
-    }
+    cfg.bearer_token = conn.bearer_token.clone();
     HttpFlockClient::new(cfg)
 }
 
@@ -414,12 +527,9 @@ fn load_combined_catalog_state_with_store(
 fn load_combined_catalog_state(
     flags: &FlockFlags,
     models: &[FlowTableModel],
+    loaded_goosefile: Option<&LoadedGoosefile>,
 ) -> FlockResult<BTreeMap<String, TableCatalogState>> {
-    let warehouse = flags
-        .warehouse_config
-        .as_deref()
-        .map(load_warehouse_store)
-        .transpose()?;
+    let warehouse = load_warehouse_store_from_flags(flags, loaded_goosefile)?;
     load_combined_catalog_state_with_store(flags, models, warehouse.as_ref())
 }
 
@@ -445,8 +555,13 @@ fn lock_state(flags: &FlockFlags) -> FlockResult<Option<std::fs::File>> {
     Ok(Some(file))
 }
 
-fn status(flags: &FlockFlags, models: &[FlowTableModel], now: i64) -> FlockResult<Value> {
-    let state = load_combined_catalog_state(flags, models)?;
+fn status(
+    flags: &FlockFlags,
+    models: &[FlowTableModel],
+    loaded_goosefile: Option<&LoadedGoosefile>,
+    now: i64,
+) -> FlockResult<Value> {
+    let state = load_combined_catalog_state(flags, models, loaded_goosefile)?;
     let bases = resolve_base_tables(&flags.base_tables, models, &state);
     let refs: Vec<_> = bases.iter().map(String::as_str).collect();
     let plan = build_cascade_plan(&refs, models, &state)?;
@@ -554,13 +669,30 @@ pub fn run_flock_cli(subcmd: &str, extra: &[String]) -> FlockResult<Value> {
     if let Some(table) = table {
         return intervene(subcmd, table, &flags, &models);
     }
+    let loaded_goosefile = flags
+        .goosefile
+        .as_deref()
+        .map(LoadedGoosefile::load)
+        .transpose()?;
+    let goosefile_compute = loaded_goosefile
+        .as_ref()
+        .and_then(LoadedGoosefile::compute_connection);
+
     match subcmd {
-        "status" => status(&flags, &models, current_utc_ms()),
+        "status" => status(&flags, &models, loaded_goosefile.as_ref(), current_utc_ms()),
         "validate" => {
-            let mut catalog = load_combined_catalog_state(&flags, &models)?;
-            let bases = resolve_base_tables(&flags.base_tables, &models, &catalog);
             // Offline `validate` checks SQL parsing, DAG acyclicity, DOWNSTREAM consumer
-            // rules, and IVM capability without requiring live catalog snapshots.
+            // rules, Goosefile schema, and IVM capability without requiring live S3
+            // credentials or live catalog snapshots.
+            let legacy_warehouse = if let Some(wh_path) = flags.warehouse_config.as_deref() {
+                eprintln!("{LEGACY_WAREHOUSE_DEPRECATION_WARNING}");
+                Some(load_warehouse_store(wh_path)?)
+            } else {
+                None
+            };
+            let mut catalog =
+                load_combined_catalog_state_with_store(&flags, &models, legacy_warehouse.as_ref())?;
+            let bases = resolve_base_tables(&flags.base_tables, &models, &catalog);
             for base in &bases {
                 catalog
                     .entry(base.clone())
@@ -572,16 +704,31 @@ pub fn run_flock_cli(subcmd: &str, extra: &[String]) -> FlockResult<Value> {
             let base_refs: Vec<&str> = bases.iter().map(String::as_str).collect();
             let plan = build_cascade_plan(&base_refs, &models, &catalog)?;
 
-            let workspace_validation = match (&flags.endpoint, &flags.goosefile) {
-                (Some(endpoint), Some(gf_path)) => {
-                    let dsl = load_goosefile(gf_path)?;
-                    let client = build_http_client(&flags, endpoint)?;
-                    let decls = client.validate_workspace(&dsl)?;
+            let remote_conn = if flags.endpoint.is_some()
+                || flags.connection.is_some()
+                || flags.client_config.is_some()
+            {
+                resolve_flock_connection(&FlockConnectionRequest {
+                    explicit_endpoint: flags.endpoint.as_deref(),
+                    explicit_connection: flags.connection.as_deref(),
+                    goosefile_compute: None,
+                    explicit_client_config: flags.client_config.as_deref(),
+                    explicit_token_env: flags.token_env.as_deref(),
+                    explicit_timeout_ms: flags.timeout_ms,
+                    allow_default_connection: false,
+                })?
+            } else {
+                None
+            };
+
+            let workspace_validation = match (remote_conn.as_ref(), loaded_goosefile.as_ref()) {
+                (Some(conn), Some(gf)) => {
+                    let client = build_http_client_from_resolved(conn)?;
+                    let decls = client.validate_workspace(&gf.raw_text)?;
                     Some(json!({ "valid": true, "declarations": decls, "remote_validated": true }))
                 }
-                (None, Some(gf_path)) => {
-                    let dsl = load_goosefile(gf_path)?;
-                    Some(json!({ "loaded_bytes": dsl.len(), "remote_validated": false }))
+                (None, Some(gf)) => {
+                    Some(json!({ "loaded_bytes": gf.raw_text.len(), "remote_validated": false }))
                 }
                 _ => None,
             };
@@ -596,23 +743,21 @@ pub fn run_flock_cli(subcmd: &str, extra: &[String]) -> FlockResult<Value> {
             }))
         }
         "plan" => {
-            let catalog = load_combined_catalog_state(&flags, &models)?;
+            let catalog = load_combined_catalog_state(&flags, &models, loaded_goosefile.as_ref())?;
             let bases = resolve_base_tables(&flags.base_tables, &models, &catalog);
             let base_refs: Vec<&str> = bases.iter().map(String::as_str).collect();
             let plan = build_cascade_plan(&base_refs, &models, &catalog)?;
             to_value(plan).or_raise(|| FlockError::new("serializing cascade plan JSON"))
         }
         "up" => {
+            ensure_writable_goosefile_catalog(loaded_goosefile.as_ref(), flags.dry_run)?;
             let _guard = if flags.dry_run {
                 None
             } else {
                 lock_state(&flags)?
             };
-            let warehouse_store = flags
-                .warehouse_config
-                .as_deref()
-                .map(load_warehouse_store)
-                .transpose()?;
+            let warehouse_store =
+                load_warehouse_store_from_flags(&flags, loaded_goosefile.as_ref())?;
             let mut catalog =
                 load_combined_catalog_state_with_store(&flags, &models, warehouse_store.as_ref())?;
             let bases = resolve_base_tables(&flags.base_tables, &models, &catalog);
@@ -627,14 +772,24 @@ pub fn run_flock_cli(subcmd: &str, extra: &[String]) -> FlockResult<Value> {
                 }));
             }
 
-            let endpoint = flags.endpoint.as_deref().ok_or_raise(|| {
-                FlockError::new("`gooseflow flock up` requires --endpoint URL (or pass --dry-run)")
+            let conn = resolve_flock_connection(&FlockConnectionRequest {
+                explicit_endpoint: flags.endpoint.as_deref(),
+                explicit_connection: flags.connection.as_deref(),
+                goosefile_compute: goosefile_compute.as_deref(),
+                explicit_client_config: flags.client_config.as_deref(),
+                explicit_token_env: flags.token_env.as_deref(),
+                explicit_timeout_ms: flags.timeout_ms,
+                allow_default_connection: true,
+            })?
+            .ok_or_raise(|| {
+                FlockError::new(
+                    "`gooseflow flock up` requires --endpoint URL, --connection NAME (via client.toml), or a Goosefile catalog `compute` connection (or pass --dry-run)",
+                )
             })?;
-            let workspace_dsl = match &flags.goosefile {
-                Some(path) => Some(load_goosefile(path)?),
-                None => None,
-            };
-            let client = build_http_client(&flags, endpoint)?;
+            let workspace_dsl = loaded_goosefile
+                .as_ref()
+                .and_then(LoadedGoosefile::remote_workspace_dsl);
+            let client = build_http_client_from_resolved(&conn)?;
             let orchestrator = CascadeOrchestrator {
                 executor: client,
                 tenant_map: TenantPriorityMap::default(),
@@ -696,11 +851,9 @@ pub fn run_flock_cli(subcmd: &str, extra: &[String]) -> FlockResult<Value> {
             }))
         }
         "control" => {
-            let warehouse_store = flags
-                .warehouse_config
-                .as_deref()
-                .map(load_warehouse_store)
-                .transpose()?;
+            ensure_writable_goosefile_catalog(loaded_goosefile.as_ref(), flags.dry_run)?;
+            let warehouse_store =
+                load_warehouse_store_from_flags(&flags, loaded_goosefile.as_ref())?;
             let mut catalog =
                 load_combined_catalog_state_with_store(&flags, &models, warehouse_store.as_ref())?;
             let bases = resolve_base_tables(&flags.base_tables, &models, &catalog);
@@ -738,16 +891,24 @@ pub fn run_flock_cli(subcmd: &str, extra: &[String]) -> FlockResult<Value> {
                 }));
             }
 
-            let endpoint = flags.endpoint.as_deref().ok_or_raise(|| {
+            let conn = resolve_flock_connection(&FlockConnectionRequest {
+                explicit_endpoint: flags.endpoint.as_deref(),
+                explicit_connection: flags.connection.as_deref(),
+                goosefile_compute: goosefile_compute.as_deref(),
+                explicit_client_config: flags.client_config.as_deref(),
+                explicit_token_env: flags.token_env.as_deref(),
+                explicit_timeout_ms: flags.timeout_ms,
+                allow_default_connection: true,
+            })?
+            .ok_or_raise(|| {
                 FlockError::new(
-                    "`gooseflow flock control` requires --endpoint URL (or pass --dry-run)",
+                    "`gooseflow flock control` requires --endpoint URL, --connection NAME (via client.toml), or a Goosefile catalog `compute` connection (or pass --dry-run)",
                 )
             })?;
-            let workspace_dsl = match &flags.goosefile {
-                Some(path) => Some(load_goosefile(path)?),
-                None => None,
-            };
-            let client = build_http_client(&flags, endpoint)?;
+            let workspace_dsl = loaded_goosefile
+                .as_ref()
+                .and_then(LoadedGoosefile::remote_workspace_dsl);
+            let client = build_http_client_from_resolved(&conn)?;
             let mut controller = FlockController::new(CascadeOrchestrator {
                 executor: client,
                 tenant_map: TenantPriorityMap::default(),

@@ -242,7 +242,7 @@ crates/
 
 ### Shared Iceberg Catalog Integration
 
-GooseFlow integrates `GeeseLabs/goose-iceberg` (`goose-iceberg-catalog`, `goose-iceberg-spec`, `goose-iceberg-storage`) directly for serverless S3-CAS (`iceberg-s3`) catalog introspection and atomic `If-Match` lineage/watermark commits, sharing the exact same on-S3 pointer layout as Postberg and GooseDB with zero external REST or Glue catalog servers.
+GooseFlow integrates `GeeseLabs/goose-iceberg` (`goose-iceberg-catalog`, `goose-iceberg-spec`, `goose-iceberg-storage`) directly for serverless S3-CAS (`iceberg-s3`) catalog introspection and atomic `If-Match` lineage/watermark commits, sharing the exact same on-S3 pointer layout as Postberg and GooseDB with zero external REST or Glue catalog servers. Warehouse catalogs and credentials are loaded from GooseDB's `Goosefile.toml` (`[auth.*]`, `[catalogs.*]`, `[defaults].use`), and Flock server endpoints/credentials are resolved from `client.toml` (`[connections.<name>]`), retiring the legacy `warehouse.json` format (retained behind a deprecation warning on `--warehouse`).
 
 ---
 

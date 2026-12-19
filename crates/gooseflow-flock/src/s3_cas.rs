@@ -92,6 +92,31 @@ pub struct S3CasCatalogConfig {
     pub session_token_env: Option<String>,
 }
 
+/// Resolved static S3 credentials (for example, materialized from a
+/// `Goosefile.toml` `[auth.<name>]` block via `env`, `file`, or `literal`).
+#[derive(Clone, Default, PartialEq, Eq)]
+pub struct S3CasStaticCredentials {
+    /// AWS access key ID.
+    pub access_key_id: Option<String>,
+    /// AWS secret access key.
+    pub secret_access_key: Option<String>,
+    /// Optional AWS session token.
+    pub session_token: Option<String>,
+}
+
+impl fmt::Debug for S3CasStaticCredentials {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("S3CasStaticCredentials")
+            .field("access_key_id", &self.access_key_id.as_ref().map(|_| "***"))
+            .field(
+                "secret_access_key",
+                &self.secret_access_key.as_ref().map(|_| "***"),
+            )
+            .field("session_token", &self.session_token.as_ref().map(|_| "***"))
+            .finish()
+    }
+}
+
 /// Serverless S3-CAS Iceberg warehouse client for snapshot introspection and
 /// atomic lineage / watermark commits.
 #[derive(Clone)]
@@ -216,6 +241,17 @@ impl S3CasWarehouse {
         cfg: &S3CasCatalogConfig,
         configured_tables: &BTreeMap<String, String>,
     ) -> Result<Self> {
+        Self::open_with_credentials(cfg, configured_tables, None)
+    }
+
+    /// Opens a serverless S3-CAS Iceberg warehouse from configuration, optional
+    /// explicit SQL-name -> `TableIdent` overrides, and optional pre-resolved
+    /// static credentials (such as credentials materialized from `Goosefile.toml`).
+    pub fn open_with_credentials(
+        cfg: &S3CasCatalogConfig,
+        configured_tables: &BTreeMap<String, String>,
+        static_creds: Option<&S3CasStaticCredentials>,
+    ) -> Result<Self> {
         let warehouse = cfg.warehouse.trim().trim_end_matches('/');
         ensure!(
             warehouse.starts_with("s3://"),
@@ -261,15 +297,23 @@ impl S3CasWarehouse {
             .or_else(|| endpoint.as_ref().map(|_| "us-east-1".to_owned()))
             .ok_or_raise(|| {
                 FlockError::new(
-                    "iceberg-s3 catalog requires `region` in warehouse config or `AWS_REGION` in environment",
+                    "iceberg-s3 catalog requires `region` in Goosefile/warehouse config or `AWS_REGION` in environment",
                 )
             })?;
 
-        let access_key = read_env_credential(cfg.access_key_env.as_deref(), "AWS_ACCESS_KEY_ID")?;
-        let secret_key =
-            read_env_credential(cfg.secret_key_env.as_deref(), "AWS_SECRET_ACCESS_KEY")?;
-        let session_token =
-            read_env_credential(cfg.session_token_env.as_deref(), "AWS_SESSION_TOKEN")?;
+        let (access_key, secret_key, session_token) = if let Some(creds) = static_creds {
+            (
+                creds.access_key_id.clone(),
+                creds.secret_access_key.clone(),
+                creds.session_token.clone(),
+            )
+        } else {
+            (
+                read_env_credential(cfg.access_key_env.as_deref(), "AWS_ACCESS_KEY_ID")?,
+                read_env_credential(cfg.secret_key_env.as_deref(), "AWS_SECRET_ACCESS_KEY")?,
+                read_env_credential(cfg.session_token_env.as_deref(), "AWS_SESSION_TOKEN")?,
+            )
+        };
 
         let mut builder = S3Builder::default().region(&region);
         if let Some(ep) = &endpoint {

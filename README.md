@@ -45,14 +45,14 @@ cargo install --path crates/gooseflow-cli
 
 ## Flock Client CLI
 
-GooseFlow is a lightweight **Flock Client** that parses declarative `CREATE FLOW TABLE` SQL models, plans cascading Flow Table waves with diamond-consistent root cuts and `DOWNSTREAM` freshness/priority inheritance, rewrites incremental signed Z-set deltas, and dispatches execution to `goose serve` (`/api/v1/jobs`). It supports both **local Iceberg warehouses** and **serverless S3-CAS (`iceberg-s3`) catalogs** powered by `GeeseLabs/goose-iceberg` (zero external REST or Glue catalog server required).
+GooseFlow is a lightweight **Flock Client** that parses declarative `CREATE FLOW TABLE` SQL models, plans cascading Flow Table waves with diamond-consistent root cuts and `DOWNSTREAM` freshness/priority inheritance, rewrites incremental signed Z-set deltas, and dispatches execution to `goose serve` (`/api/v1/jobs`). It shares GooseDB's **`Goosefile.toml`** (`[auth.*]`, `[catalogs.*]`, `[defaults].use`) for both **local Iceberg warehouses** and **serverless S3-CAS (`iceberg-s3`) catalogs** powered by `GeeseLabs/goose-iceberg`, and reads Flock server connections from **`client.toml`** (`$XDG_CONFIG_HOME/goose/client.toml` or `--client-config`).
 
 ```text
-gooseflow flock validate examples/models.sql --goosefile examples/Goosefile
-gooseflow flock plan examples/models.sql --warehouse examples/warehouse.json
-gooseflow flock up examples/models.sql --warehouse examples/warehouse.json --endpoint http://127.0.0.1:8080 --catalog-state state.json
-gooseflow flock control examples/models.sql --warehouse examples/warehouse.json --endpoint http://127.0.0.1:8080 --catalog-state state.json --once
-gooseflow flock status examples/models.sql --catalog-state state.json
+gooseflow flock validate examples/iceberg-s3/models.sql --goosefile examples/iceberg-s3/Goosefile.toml
+gooseflow flock plan examples/iceberg-s3/models.sql --goosefile examples/iceberg-s3/Goosefile.toml
+gooseflow flock up examples/iceberg-s3/models.sql --goosefile examples/iceberg-s3/Goosefile.toml --client-config examples/iceberg-s3/client.toml --connection local --catalog-state state.json
+gooseflow flock control examples/iceberg-s3/models.sql --goosefile examples/iceberg-s3/Goosefile.toml --client-config examples/iceberg-s3/client.toml --connection local --catalog-state state.json --once
+gooseflow flock status examples/iceberg-s3/models.sql --goosefile examples/iceberg-s3/Goosefile.toml --catalog-state state.json
 gooseflow flock pause examples/models.sql clean_orders --reason maintenance --catalog-state state.json
 gooseflow flock recompute examples/models.sql clean_orders --cascade --catalog-state state.json
 gooseflow flock resume examples/models.sql clean_orders --catalog-state state.json

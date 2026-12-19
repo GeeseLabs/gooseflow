@@ -45,13 +45,31 @@ use crate::s3_cas::LINEAGE_SNAPSHOT_ID_PROP;
 use crate::s3_cas::S3CasCatalogConfig;
 use crate::s3_cas::S3CasStaticCredentials;
 use crate::s3_cas::S3CasWarehouse;
+use crate::sql_ast::TableRewrite;
+use crate::sql_ast::parse_select_query;
+use crate::sql_ast::rewrite_query_spans;
 use crate::sql_model::FlowTableModel;
-use crate::sql_model::parse_models_sql;
+use crate::sql_model::ModelDecl;
+use crate::sql_model::SourceReference;
+use crate::sql_model::ViewModel;
+use crate::sql_model::parse_model_decls;
+use crate::sql_model::resolve_transitive_sources;
+use crate::sql_model::topological_order_models;
 
 /// Loads `CREATE FLOW TABLE` models from either a single `.sql` file or a
 /// directory containing `*.sql` files (sorted deterministically by filename).
 /// Rejects empty model sets and duplicate flow table definitions across files.
 pub fn load_models_from_path(path: &Path) -> Result<Vec<FlowTableModel>> {
+    let (tables, views) = load_model_decls_from_path(path)?;
+    ensure!(
+        views.is_empty(),
+        FlockError::new("CREATE VIEW requires load_model_decls_from_path")
+    );
+    Ok(tables)
+}
+
+/// Load one namespace across all files. Only tables participate in cascade scheduling.
+pub fn load_model_decls_from_path(path: &Path) -> Result<(Vec<FlowTableModel>, Vec<ViewModel>)> {
     let meta = std::fs::metadata(path)
         .or_raise(|| FlockError::new(format!("inspecting models path {}", path.display())))?;
     let mut files: Vec<PathBuf> = Vec::new();
@@ -88,33 +106,89 @@ pub fn load_models_from_path(path: &Path) -> Result<Vec<FlowTableModel>> {
         )));
     }
 
-    let mut models = Vec::new();
-    let mut seen_lower = BTreeSet::new();
+    let mut decls = Vec::new();
     for file in files {
         let sql = std::fs::read_to_string(&file)
             .or_raise(|| FlockError::new(format!("reading SQL model file {}", file.display())))?;
-        let parsed = parse_models_sql(&sql)
-            .or_raise(|| FlockError::new(format!("parsing SQL model file {}", file.display())))?;
-        for model in parsed {
+        decls.extend(
+            parse_model_decls(&sql).or_raise(|| {
+                FlockError::new(format!("parsing SQL model file {}", file.display()))
+            })?,
+        );
+    }
+    let order = topological_order_models(&decls)?;
+    let bases = resolve_transitive_sources(&decls)?;
+    let mut views = Vec::new();
+    let mut rewrites = BTreeMap::new();
+    let tables: BTreeSet<_> = decls
+        .iter()
+        .filter_map(|d| match d {
+            ModelDecl::FlowTable(t) => Some(t.name.to_ascii_lowercase()),
+            _ => None,
+        })
+        .collect();
+    for d in order {
+        if let ModelDecl::View(v) = d {
             ensure!(
-                seen_lower.insert(model.name.to_ascii_lowercase()),
+                !v.sources
+                    .iter()
+                    .any(|s| tables.contains(&s.table.to_ascii_lowercase())),
                 FlockError::new(format!(
-                    "duplicate flow table `{}` defined in {}",
-                    model.name,
-                    file.display()
+                    "view {} cannot depend on a flow table before its refresh",
+                    v.name
                 ))
             );
-            models.push(model);
+            let sql = rewrite_query_spans(
+                &v.query_sql,
+                &parse_select_query(&v.query_sql)?,
+                &rewrites,
+                None,
+            );
+            rewrites.insert(
+                v.name.clone(),
+                TableRewrite {
+                    replacement: format!("({sql})"),
+                    preserve_alias: true,
+                },
+            );
+            views.push(v.clone());
         }
     }
-    ensure!(
-        !models.is_empty(),
-        FlockError::new(format!(
-            "no CREATE FLOW TABLE statements found in {}",
-            path.display()
-        ))
-    );
-    Ok(models)
+    let mut models = Vec::new();
+    for d in decls {
+        let ModelDecl::FlowTable(mut t) = d else {
+            continue;
+        };
+        if t.sources
+            .iter()
+            .any(|s| views.iter().any(|v| v.name.eq_ignore_ascii_case(&s.table)))
+        {
+            // Inline before hashing and snapshot pinning. An arbitrary view may
+            // aggregate or filter, so the outer query's delta proof no longer applies.
+            t.query_sql = rewrite_query_spans(
+                &t.query_sql,
+                &parse_select_query(&t.query_sql)?,
+                &rewrites,
+                None,
+            );
+            let mut sources = Vec::new();
+            for s in t.sources {
+                if let Some(v) = views.iter().find(|v| v.name.eq_ignore_ascii_case(&s.table)) {
+                    sources.extend(bases[&v.name].iter().map(|name| SourceReference {
+                        table: name.clone(),
+                        alias: None,
+                    }));
+                } else {
+                    sources.push(s);
+                }
+            }
+            t.sources = sources;
+            t.capability.incremental_supported = false;
+            t.capability.fallback_reason = Some("view expansion requires a full refresh".into());
+        }
+        models.push(t);
+    }
+    Ok((models, views))
 }
 
 /// Loads a `Goosefile` workspace DSL file for reuse by Flock (`/api/v1/jobs`).

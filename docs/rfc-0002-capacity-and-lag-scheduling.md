@@ -137,3 +137,13 @@ Those control-plane policies can be built cleanly on top of the Phase 2a telemet
 Catalog entries default to `paused=false`, `pause_reason=null`, `force_full_recompute=false` and `last_run=null`. The latest attempt records `started_ms`, `wall_ms` through the end of auditing, `mode`, `degraded_reason`, `quality_gate` and `error`. A failed attempt may have diagnostics without a published snapshot.
 
 Operator commands accept a model path followed by one flow table name and a shared `--catalog-state FILE`. Pause accepts `--reason TEXT`. Resume clears only that table's pause. Recompute with `--cascade` marks the transitive downstream closure. Requests bypass cooldown and unchanged watermarks but respect pauses and missing inputs. Only successful publication clears a request. Writers lock a sibling `.lock` file through each tick and release it before sleeping. Interventions between ticks are reloaded before the next plan. Warehouse metadata updates preserve operator state.
+
+### Tick wake tiers
+
+Live ticks check views before running waves, including ticks with no due work.
+The report lists each published view and its outcome in dependency order.
+`L0Idle` covers unchanged metadata and no compute. `L1MetadataOnly` covers
+view writes or compaction watermark advances without compute. Both tiers
+avoid Flock HTTP. The first compute request resolves the connection and the
+loop reuses it. Incremental waves give `L2Incremental`, and any full wave
+raises the tick to `L3FullRecompute`. Dry runs perform no publication.

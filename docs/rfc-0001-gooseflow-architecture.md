@@ -274,3 +274,17 @@ Before the top-level `AS`, models may declare any number of `CHECK (name: predic
 When a checked table needs a refresh, the planner selects full materialization. A signed delta alone cannot establish a predicate on the resulting rows. The executor binds that exact job's retained result as `gf_candidate` through Flock's `inputs` map. Each audit returns one row per false or null predicate. A missing result, input size limit, failed query or absent terminal row count is an audit error. The report carries the table, assertion, level, violation count (null on error) and reason.
 
 Any blocking failure suppresses the commit callback. The last good snapshot, watermarks and root cut remain unchanged. Descendants requiring that publication skip execution even if a previous snapshot exists. Independent branches can still commit. A warning is observable and permits publication. After fixing data, run the next tick. Use `recompute` to recheck unchanged input, for example after editing a predicate.
+
+### Metadata-only views
+
+The loader orders views across the model directory. Views can read base tables
+and other views. A view cannot depend on a flow table because publication
+precedes wave execution. The controller binds the SELECT against empty
+in-memory relations populated with Iceberg schemas. It publishes Goose SQL
+and its schema to the S3-CAS catalog with owner `gooseflow`. An unchanged
+definition keeps its version and ETag. Replacement requires the loaded ETag.
+
+Flow tables inline view bodies before query hashing and snapshot pinning.
+They use full recomputation when due because the outer SELECT alone cannot
+prove a delta rewrite for a nested view. Explicit incremental mode rejects
+these models. View declarations generate no compute waves of their own.

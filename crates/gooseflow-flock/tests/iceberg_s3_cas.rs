@@ -405,6 +405,7 @@ fn hermetic_s3_cas_lineage_compaction_recovery_and_overwrite_invalidation() -> R
 struct MockS3State {
     objects: BTreeMap<String, (String, Vec<u8>)>,
     next_etag: u64,
+    put_requests: u64,
 }
 
 struct MockS3Server {
@@ -723,6 +724,7 @@ fn handle_mock_s3_conn(
             }
         }
         "PUT" => {
+            state.lock().unwrap().put_requests += 1;
             let mut guard = state.lock().unwrap();
             if headers
                 .get("if-none-match")
@@ -1253,5 +1255,147 @@ read_only = false
             .get("lake.public.orders"),
         Some(&compacted_orders_snap)
     );
+    Ok(())
+}
+
+#[test]
+fn view_tick_binds_metadata_in_order_and_fences_writes() -> Result<()> {
+    use gooseflow_flock::*;
+    let s3 = MockS3Server::start();
+    let warehouse = "s3://lake/warehouse";
+    let io = Arc::new(
+        OpendalObjectIO::s3(
+            warehouse,
+            S3Builder::default()
+                .region("us-east-1")
+                .endpoint(&s3.endpoint())
+                .disable_config_load()
+                .disable_ec2_metadata()
+                .access_key_id("test-ak")
+                .secret_access_key("test-sk"),
+        )
+        .unwrap(),
+    );
+    let catalog = S3CasCatalog::new(warehouse, io.clone()).unwrap();
+    let ns = Namespace::single("public").unwrap();
+    catalog.create_namespace(&ns, BTreeMap::new()).unwrap();
+
+    let ident = TableIdent::new(ns.clone(), "clean_orders").unwrap();
+    let loc = catalog.default_table_location(&ident).unwrap();
+    let initial = TableMetadata::new(
+        3,
+        "11111111-2222-4333-8444-555555555555",
+        &loc,
+        1_700_000_000_000,
+        &[
+            Field::new(1, "id", "long", true),
+            Field::new(2, "amt", "long", true),
+        ],
+    )
+    .unwrap();
+    let created = catalog.create_table(&ident, &initial).unwrap();
+    let snap1_meta = append_dummy_snapshot(io.as_ref(), &created.metadata, 100, "append", 10_000);
+    let _committed1 = catalog
+        .commit_table(&ident, &created.etag, &snap1_meta)
+        .unwrap();
+
+    let s3_wh = S3CasWarehouse::from_catalog(catalog, ns, Some("lake".to_owned()), BTreeMap::new());
+
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("a.sql"),"CREATE FLOW TABLE report FRESHNESS='1 minute' AS SELECT id FROM second_view; CREATE VIEW second_view AS SELECT id FROM first_view;").unwrap();
+    std::fs::write(
+        dir.path().join("b.sql"),
+        "CREATE VIEW first_view AS SELECT id FROM clean_orders;",
+    )
+    .unwrap();
+    let (tables, views) = load_model_decls_from_path(dir.path())?;
+    assert_eq!(tables[0].source_names(), ["clean_orders"]);
+    assert_eq!(views[0].name, "first_view");
+    let wh = Arc::new(s3_wh);
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let ctrl = FlockController::new(CascadeOrchestrator {
+        executor: HttpFlockClient::new(FlockClientConfig::new(format!(
+            "http://{}",
+            listener.local_addr().unwrap()
+        )))?,
+        tenant_map: TenantPriorityMap::default(),
+        workspace_dsl: None,
+    })
+    .with_views(views.clone())
+    .with_warehouse_store(WarehouseStore::S3Cas(wh.clone()));
+    let tick = |i| {
+        ctrl.run_tick(
+            i,
+            &[],
+            &[],
+            &mut BTreeMap::new(),
+            1_700_000_000_000 + i as i64,
+            &Default::default(),
+        )
+    };
+    let first = tick(1)?;
+    assert_eq!(first.wake_tier, WakeTier::L1MetadataOnly);
+    assert_eq!(
+        first.published_views,
+        vec![
+            ("first_view".into(), ViewPublishOutcome::Created),
+            ("second_view".into(), ViewPublishOutcome::Created)
+        ]
+    );
+    let puts = || s3.state.lock().unwrap().put_requests;
+    let before = puts();
+    let idle = tick(2)?;
+    assert_eq!(idle.wake_tier, WakeTier::L0Idle);
+    assert!(
+        idle.published_views
+            .iter()
+            .all(|(_, o)| *o == ViewPublishOutcome::Unchanged)
+    );
+    assert_eq!(puts(), before);
+    assert_eq!(
+        listener.accept().unwrap_err().kind(),
+        std::io::ErrorKind::WouldBlock
+    );
+    let changed = parse_view("CREATE VIEW first_view AS SELECT id FROM clean_orders WHERE id > 3")?;
+    assert_eq!(
+        wh.publish_views(std::slice::from_ref(&changed), 1_700_000_000_003)?[0].1,
+        ViewPublishOutcome::Replaced { version_id: 2 }
+    );
+    let meta = wh
+        .catalog()
+        .load_view(&wh.resolve_ident("first_view")?)
+        .unwrap()
+        .metadata;
+    assert_eq!(meta.versions.len(), 2);
+    assert_eq!(
+        meta.sql_for_dialect("goose"),
+        Some(changed.query_sql.as_str())
+    );
+    assert_eq!(meta.properties["goose.managed_by"], "gooseflow");
+    let mut req = goose_iceberg_catalog::CreateViewRequest::new(
+        meta.current_schema().unwrap().clone(),
+        vec![goose_iceberg_spec::ViewRepresentation::goose_sql(
+            "SELECT id FROM clean_orders",
+        )],
+        vec!["public".into()],
+        1_700_000_000_004,
+    );
+    req.properties
+        .insert("goose.managed_by".into(), "postberg".into());
+    wh.catalog()
+        .create_view(&wh.resolve_ident("foreign_view")?, req)
+        .unwrap();
+    let before = puts();
+    let other = parse_view("CREATE VIEW foreign_view AS SELECT id FROM clean_orders")?;
+    let err = wh
+        .publish_views(&[other], 1_700_000_000_005)
+        .unwrap_err()
+        .to_string();
+    assert!(
+        err.contains("postberg") && err.contains("foreign_view"),
+        "{err}"
+    );
+    assert_eq!(puts(), before);
     Ok(())
 }

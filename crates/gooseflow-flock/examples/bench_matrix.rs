@@ -200,7 +200,7 @@ fn run_m5() -> Result<M5Summary> {
         rss_delta_mib: (rss_after - rss_before).max(0.0),
     };
     eprintln!(
-        "[M5] 100 DTs x 1000 ticks: plan_tick p50={:.2}ms p95={:.2}ms p99={:.2}ms max={:.2}ms | status p50={:.2}ms p99={:.2}ms | state.json={}B->{}B->{}B | rss_delta={:.1}MiB",
+        "[M5] 100 DTs x 1000 ticks: plan_tick p50={:.2}ms p95={:.2}ms p99={:.2}ms max={:.2}ms | status p50={:.2}ms p99={:.2}ms | catalog_bytes={}B->{}B->{}B | rss_delta={:.1}MiB",
         summary.plan_tick_p50_ms,
         summary.plan_tick_p95_ms,
         summary.plan_tick_p99_ms,

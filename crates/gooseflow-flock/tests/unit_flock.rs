@@ -13,7 +13,6 @@
 // limitations under the License.
 
 mod loader_tests {
-    use std::collections::BTreeMap;
 
     use gooseflow_flock::*;
     use serde_json::json;
@@ -104,32 +103,6 @@ mod loader_tests {
             st.snapshot_history[2].transition,
             UpstreamTransition::CompactionOnly
         );
-    }
-
-    #[test]
-    fn catalog_state_roundtrips_atomically_and_rejects_invalid_entries() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("nested").join("state.json");
-        assert!(load_catalog_state_file(&path).unwrap().is_empty());
-        let mut state = BTreeMap::new();
-        state.insert(
-            "orders".into(),
-            TableCatalogState {
-                current_snapshot_id: Some(7),
-                ..Default::default()
-            },
-        );
-        save_catalog_state_file_atomic(&path, &state).unwrap();
-        let loaded = load_catalog_state_file(&path).unwrap();
-        assert_eq!(loaded, state);
-
-        // Unknown field rejected
-        std::fs::write(&path, r#"{"orders":{"pausd":true}}"#).unwrap();
-        assert!(load_catalog_state_file(&path).is_err());
-
-        // Negative snapshot ID rejected
-        std::fs::write(&path, r#"{"orders":{"current_snapshot_id":-5}}"#).unwrap();
-        assert!(load_catalog_state_file(&path).is_err());
     }
 
     #[test]
@@ -425,8 +398,7 @@ mod controller_tests {
             workspace_dsl: None,
         });
 
-        let dir = tempfile::tempdir().expect("create temporary directory for mid-cascade test");
-        let state_path = dir.path().join("state.json");
+        let mut persisted = BTreeMap::new();
         let mut catalog = BTreeMap::from([(
             "orders".to_owned(),
             TableCatalogState {
@@ -445,13 +417,13 @@ mod controller_tests {
         // Tick 1 fails on wave 2 (`daily_totals`) after wave 1 (`clean_orders`) committed.
         let err = ctrl
             .run_tick_with_commit_hook(1, &["orders"], &models, &mut catalog, 50_000, &opts, |st| {
-                gooseflow_flock::loader::save_catalog_state_file_atomic(&state_path, st)
+                persisted = st.clone();
+                Ok(())
             })
             .unwrap_err();
         assert!(err.to_string().contains("simulated downstream"));
 
         // Failed attempts persist only diagnostics, never a publication or watermark.
-        let persisted = gooseflow_flock::loader::load_catalog_state_file(&state_path)?;
         assert_eq!(
             persisted["clean_orders"].upstream_watermarks.get("orders"),
             Some(&10)
@@ -462,7 +434,7 @@ mod controller_tests {
         assert!(failed.upstream_watermarks.is_empty() && failed.root_cut.is_empty());
         assert!(failed.last_run.as_ref().unwrap().error.is_some());
 
-        // Retry from persisted disk state: wave 1 is NoOp, ONLY wave 2 executes!
+        // Retry from the committed cut: wave 1 is NoOp, ONLY wave 2 executes!
         let retry_ctrl = FlockController::new(CascadeOrchestrator {
             executor: InMemoryFlockExecutor::default(),
             tenant_map: TenantPriorityMap::default(),
@@ -1512,4 +1484,41 @@ fn legacy_job_defaults_to_gooseflow() {
         Some("gooseflow")
     );
     assert_eq!(req.write_origin, FlockJobRequest::default().write_origin);
+}
+
+#[test]
+fn active_schema_drives_hash_and_recompute_is_snapshot_scoped() -> gooseflow_flock::Result<()> {
+    use gooseflow_flock::cascade::effective_query_hash;
+    use gooseflow_flock::catalog_state_from_iceberg_metadata;
+    use gooseflow_flock::parse_models_sql;
+    use serde_json::json;
+    let mut meta = json!({"current-schema-id":1,"current-snapshot-id":21,"properties":{"gooseflow.recompute_after_snapshot":"21","gooseflow.lineage_snapshot_id":"21","gooseflow.query_hash":"before"},"schemas":[{"schema-id":1,"fields":[{"id":1,"name":"id","type":"int"}]}]});
+    let hash = |m: &serde_json::Value, projection: &str| {
+        let model = parse_models_sql(&format!(
+            "CREATE FLOW TABLE dt FRESHNESS='1s' AS SELECT {projection} FROM orders;"
+        ))?;
+        effective_query_hash(
+            &model[0],
+            &std::collections::BTreeMap::from([(
+                "orders".into(),
+                catalog_state_from_iceberg_metadata(m),
+            )]),
+        )
+    };
+    assert!(catalog_state_from_iceberg_metadata(&meta).force_full_recompute);
+    let star = hash(&meta, "*")?;
+    let id = hash(&meta, "id")?;
+    meta["schemas"][0]["fields"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"id":2,"name":"amt","type":"double"}));
+    assert_ne!(hash(&meta, "*")?, star);
+    assert_eq!(hash(&meta, "id")?, id);
+    assert!(catalog_state_from_iceberg_metadata(&meta).has_float_columns);
+    meta["schemas"][0]["fields"][0]["type"] = json!("long");
+    assert_ne!(hash(&meta, "id")?, id);
+    meta["current-snapshot-id"] = json!(22);
+    let next = catalog_state_from_iceberg_metadata(&meta);
+    assert!(!next.force_full_recompute && next.query_hash.is_none());
+    Ok(())
 }

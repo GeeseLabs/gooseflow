@@ -40,6 +40,7 @@ disallowed_methods = "deny"
 disallowed_types = "deny"
 
 [workspace.dependencies]
+anyhow = "1"
 exn = "0.4.0-rc.1"
 goose-iceberg-catalog = { git = "https://github.com/GeeseLabs/goose-iceberg.git", rev = "27d1da7348f35a8bae694a3795b699ad1208000f", default-features = false }
 goose-iceberg-spec = { git = "https://github.com/GeeseLabs/goose-iceberg.git", rev = "27d1da7348f35a8bae694a3795b699ad1208000f" }
@@ -49,6 +50,7 @@ gooseflow-plan = { path = "crates/gooseflow-plan", version = "0.1.0" }
 jiff = { version = "1", default-features = false, features = ["std"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["float_roundtrip"] }
+sha2 = "0.11"
 tempfile = "3"
 toml = "1"
 

@@ -3500,3 +3500,48 @@ pub fn build_algebraic_pure_append_aggregate_publish_sql(
         merge_selects.join(",\n  "),
     ))
 }
+
+pub(crate) fn referenced_fields<'a>(
+    sql: &str,
+    source: &SourceReference,
+    fields: &'a [(i64, String, String)],
+) -> Result<Vec<&'a (i64, String, String)>> {
+    let tokens = lex_sql(sql)?;
+    let mut names = std::collections::BTreeSet::new();
+    let alias = source
+        .alias
+        .as_deref()
+        .unwrap_or_else(|| source.table.rsplit('.').next().unwrap_or_default());
+    for (i, t) in tokens.iter().enumerate() {
+        let prior = i.checked_sub(1).map(|p| &tokens[p]);
+        let dotted = prior.is_some_and(|p| p.is_sym("."));
+        if dotted
+            && i >= 2
+            && tokens[i - 2]
+                .as_ident_text()
+                .is_some_and(|n| !n.eq_ignore_ascii_case(alias))
+        {
+            continue;
+        }
+        if t.is_sym("*")
+            && (dotted
+                || prior.is_some_and(|p| {
+                    p.is_kw("SELECT") || p.is_kw("DISTINCT") || p.is_kw("ALL") || p.is_sym(",")
+                }))
+        {
+            return Ok(fields.iter().collect());
+        }
+        if let Some(n) = t.as_ident_text()
+            && !tokens
+                .get(i + 1)
+                .is_some_and(|p| p.is_sym(".") || p.is_sym("("))
+            && !prior.is_some_and(|p| p.is_kw("AS") || p.is_kw("FROM") || p.is_kw("JOIN"))
+        {
+            names.insert(n.to_ascii_lowercase());
+        }
+    }
+    Ok(fields
+        .iter()
+        .filter(|(_, name, _)| names.contains(&name.to_ascii_lowercase()))
+        .collect())
+}

@@ -13,7 +13,7 @@
 // limitations under the License.
 
 //! File/directory loaders for `models/*.sql`, `Goosefile` workspace DSL,
-//! catalog-state persistence, and Apache Iceberg metadata snapshot introspection
+//! warehouse routing, and Apache Iceberg metadata snapshot introspection
 //! and atomic lineage commit.
 
 use std::collections::BTreeMap;
@@ -30,7 +30,6 @@ use serde_json::Value;
 
 static TMP_FILE_COUNTER: AtomicU64 = AtomicU64::new(0);
 
-use crate::cascade::IcebergLineageSummary;
 use crate::cascade::SnapshotSummaryEntry;
 use crate::cascade::TableCatalogState;
 use crate::cascade::UpstreamTransition;
@@ -249,58 +248,10 @@ pub fn validate_catalog_state(state: &BTreeMap<String, TableCatalogState>) -> Re
     Ok(())
 }
 
-/// Loads a JSON map of `table_name -> TableCatalogState` from disk.
-/// Returns an empty map if the file does not exist yet.
-/// Rejects unknown JSON fields, negative snapshot IDs, and out-of-range percentages.
-pub fn load_catalog_state_file(path: &Path) -> Result<BTreeMap<String, TableCatalogState>> {
-    if !path.exists() {
-        return Ok(BTreeMap::new());
-    }
-    let raw = std::fs::read(path)
-        .or_raise(|| FlockError::new(format!("reading catalog state {}", path.display())))?;
-    let state: BTreeMap<String, TableCatalogState> = serde_json::from_slice(&raw)
-        .or_raise(|| FlockError::new(format!("parsing catalog state JSON {}", path.display())))?;
-    validate_catalog_state(&state)?;
-    Ok(state)
-}
-
 fn sync_directory(dir: &Path) {
     if let Ok(handle) = std::fs::File::open(dir) {
         let _ = handle.sync_all();
     }
-}
-
-/// Atomically and durably writes a JSON map of `table_name -> TableCatalogState`
-/// via `O_CREAT | O_EXCL` uniquely named temp file + `sync_all()` + atomic rename
-/// + parent-directory fsync so concurrent or interrupted runs never tear state.
-pub fn save_catalog_state_file_atomic(
-    path: &Path,
-    state: &BTreeMap<String, TableCatalogState>,
-) -> Result<()> {
-    validate_catalog_state(state)?;
-    if let Some(parent) = path.parent()
-        && !parent.as_os_str().is_empty()
-    {
-        std::fs::create_dir_all(parent).or_raise(|| {
-            FlockError::new(format!("creating parent directory {}", parent.display()))
-        })?;
-    }
-    let bytes = serde_json::to_vec_pretty(state)
-        .or_raise(|| FlockError::new("serializing catalog state JSON"))?;
-    let seq = TMP_FILE_COUNTER.fetch_add(1, Ordering::Relaxed);
-    let tmp = path.with_extension(format!("json.tmp.{}.{seq}", std::process::id()));
-    write_and_sync_new_file(&tmp, &bytes)?;
-    std::fs::rename(&tmp, path).or_raise(|| {
-        let _ = std::fs::remove_file(&tmp);
-        FlockError::new(format!(
-            "atomically replacing catalog state {}",
-            path.display()
-        ))
-    })?;
-    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
-        sync_directory(parent);
-    }
-    Ok(())
 }
 
 fn classify_snapshot_summary(
@@ -370,8 +321,37 @@ pub fn catalog_state_from_iceberg_metadata(metadata: &Value) -> TableCatalogStat
         .get("current-snapshot-id")
         .and_then(Value::as_i64)
         .filter(|&id| id > 0);
+    let props = &metadata["properties"];
+    let mut state = TableCatalogState {
+        paused: props["gooseflow.paused"] == "true",
+        pause_reason: props["gooseflow.pause_reason"].as_str().map(str::to_owned),
+        force_full_recompute: props["gooseflow.recompute_after_snapshot"]
+            .as_str()
+            .and_then(|s| s.parse::<i64>().ok())
+            == Some(current_snapshot_id.unwrap_or(0)),
+        schema_id: metadata["current-schema-id"].as_i64(),
+        ..Default::default()
+    };
+    if let Some(fields) = metadata["schemas"]
+        .as_array()
+        .and_then(|a| {
+            a.iter()
+                .find(|s| s["schema-id"].as_i64() == state.schema_id)
+        })
+        .and_then(|s| s["fields"].as_array())
+    {
+        for f in fields {
+            if let Some(n) = f["name"].as_str() {
+                state.active_fields.push((
+                    f["id"].as_i64().unwrap_or_default(),
+                    n.to_owned(),
+                    f["type"].to_string(),
+                ));
+            }
+        }
+    }
     let Some(cur_id) = current_snapshot_id else {
-        return TableCatalogState::default();
+        return state;
     };
 
     let mut by_id: BTreeMap<i64, &Value> = BTreeMap::new();
@@ -425,7 +405,7 @@ pub fn catalog_state_from_iceberg_metadata(metadata: &Value) -> TableCatalogStat
         snapshot_history: chain_rev,
         has_float_columns,
         schema_columns,
-        ..Default::default()
+        ..state
     };
 
     if let Some(summary) = snapshot
@@ -521,21 +501,6 @@ pub fn catalog_state_from_iceberg_metadata(metadata: &Value) -> TableCatalogStat
         && state.last_transition == UpstreamTransition::CompactionOnly
     {
         for entry in state.snapshot_history.iter().rev().skip(1) {
-            if let Some((prop_snap_id, prop_wm, prop_rc, prop_qh, _)) = &prop_lineage
-                && *prop_snap_id == entry.snapshot_id
-                && (prop_qh.is_some() || !prop_wm.is_empty())
-            {
-                if state.upstream_watermarks.is_empty() {
-                    state.upstream_watermarks = prop_wm.clone();
-                }
-                if state.root_cut.is_empty() {
-                    state.root_cut = prop_rc.clone();
-                }
-                if state.query_hash.is_none() {
-                    state.query_hash = prop_qh.clone();
-                }
-                break;
-            }
             let Some(ancestor_summary) = by_id
                 .get(&entry.snapshot_id)
                 .and_then(|s| s.get("summary"))
@@ -678,12 +643,14 @@ enum WarehouseCatalogKind {
 pub enum WarehouseStore {
     Local(WarehouseLayout),
     S3Cas(Arc<S3CasWarehouse>),
+    Registry(Arc<CatalogRegistry>),
 }
 
 impl WarehouseStore {
     /// Explicitly configured table names from `warehouse.json` (`sources` and `tables`).
     pub fn configured_table_names(&self) -> Vec<String> {
         match self {
+            Self::Registry(_) => Vec::new(),
             Self::Local(layout) => layout.configured_paths.keys().cloned().collect(),
             Self::S3Cas(s3) => s3.configured_table_names(),
         }
@@ -692,6 +659,7 @@ impl WarehouseStore {
     /// Returns whether `table` was explicitly declared in `warehouse.json`.
     pub fn is_explicitly_configured(&self, table: &str) -> bool {
         match self {
+            Self::Registry(_) => false,
             Self::Local(layout) => layout.configured_paths.contains_key(table),
             Self::S3Cas(s3) => s3.is_explicitly_configured(table),
         }
@@ -701,6 +669,7 @@ impl WarehouseStore {
     pub fn local_table_dir(&self, table: &str) -> Option<PathBuf> {
         match self {
             Self::Local(layout) => layout.table_dir(table),
+            Self::Registry(_) => None,
             Self::S3Cas(_) => None,
         }
     }
@@ -712,6 +681,7 @@ impl WarehouseStore {
                 Some(dir) => load_local_iceberg_metadata(&dir),
                 None => Ok(None),
             },
+            Self::Registry(r) => r.route(table, false)?.load_table_metadata(table),
             Self::S3Cas(s3) => s3.load_table_metadata(table),
         }
     }
@@ -723,27 +693,8 @@ impl WarehouseStore {
                 Some(dir) if dir.exists() => iceberg_schema_column_names(&dir),
                 _ => Ok(Vec::new()),
             },
+            Self::Registry(r) => r.route(table, false)?.schema_column_names(table),
             Self::S3Cas(s3) => s3.schema_column_names(table),
-        }
-    }
-
-    /// Atomically commits GooseFlow lineage metadata for `expected_snapshot_id`.
-    pub fn commit_lineage_summary(
-        &self,
-        table: &str,
-        expected_snapshot_id: i64,
-        lineage: &IcebergLineageSummary,
-    ) -> Result<()> {
-        match self {
-            Self::Local(layout) => {
-                let dir = layout.table_dir(table).ok_or_raise(|| {
-                    FlockError::new(format!(
-                        "cannot commit GooseFlow Iceberg lineage: no local table directory for `{table}`"
-                    ))
-                })?;
-                commit_iceberg_lineage_summary(&dir, expected_snapshot_id, lineage)
-            }
-            Self::S3Cas(s3) => s3.commit_lineage_summary(table, expected_snapshot_id, lineage),
         }
     }
 
@@ -769,6 +720,13 @@ impl WarehouseStore {
                 }
                 Ok(())
             }
+            Self::Registry(r) => r.route(table, true)?.advance_watermark_metadata(
+                table,
+                expected_snapshot_id,
+                upstream_watermarks,
+                root_cut,
+                query_hash,
+            ),
             Self::S3Cas(s3) => s3.advance_watermark_metadata(
                 table,
                 expected_snapshot_id,
@@ -1665,7 +1623,7 @@ fn select_goosefile_warehouse_catalog(
             }
             if matches!(cat, GoosefileCatalogSpec::IcebergRest { .. }) {
                 bail!(FlockError::new(format!(
-                    "Goosefile catalog `{alias}` uses `iceberg_rest`, which cannot be opened directly as a local or S3-CAS warehouse; pass `--catalog-state` for snapshot tracking"
+                    "Goosefile catalog `{alias}` uses `iceberg_rest`, which cannot be opened directly as a local or S3-CAS warehouse"
                 )));
             }
         }
@@ -1710,14 +1668,17 @@ pub fn resolve_goosefile_s3_config_with_env(
     let Some((alias, cat, default_ns)) = select_goosefile_warehouse_catalog(spec)? else {
         return Ok(None);
     };
-    let GoosefileCatalogSpec::IcebergS3 {
-        uri,
-        auth,
-        namespace,
-        ..
-    } = cat
-    else {
-        return Ok(None);
+    let (uri, auth, namespace) = match cat {
+        GoosefileCatalogSpec::IcebergS3 {
+            uri,
+            auth,
+            namespace,
+            ..
+        } => (uri, auth, namespace.clone()),
+        GoosefileCatalogSpec::Iceberg { uri, auth, .. } if uri.starts_with("s3://") => {
+            (uri, auth, None)
+        }
+        _ => return Ok(None),
     };
 
     let ns = namespace
@@ -1871,6 +1832,11 @@ pub fn warehouse_from_spec(path: &Path, spec: &GoosefileSpec) -> Result<Option<W
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or_else(|| Path::new("."));
 
+    if spec.catalogs.values().any(is_iceberg) {
+        return Ok(Some(WarehouseStore::Registry(Arc::new(
+            CatalogRegistry::open(spec, base_dir)?,
+        ))));
+    }
     let Some((alias, cat, _default_ns)) = select_goosefile_warehouse_catalog(spec)? else {
         let configured_paths = local_iceberg_tables_from_goosefile(spec, base_dir);
         if configured_paths.is_empty() {
@@ -1932,7 +1898,7 @@ pub fn load_warehouse_store_from_goosefile(path: &Path) -> Result<WarehouseStore
         .any(|c| matches!(c, GoosefileCatalogSpec::IcebergRest { .. }))
     {
         bail!(FlockError::new(format!(
-            "Goosefile {} only declares `iceberg_rest` catalogs; pass `--catalog-state` for snapshot tracking",
+            "Goosefile {} only declares `iceberg_rest` catalogs",
             path.display()
         )));
     }
@@ -2400,7 +2366,7 @@ pub fn load_warehouse_store(cfg_path: &Path) -> Result<WarehouseStore> {
     match manifest.catalog {
         WarehouseCatalogKind::RestS3 => {
             bail!(FlockError::new(format!(
-                "warehouse {} uses `rest_s3` catalog; pass live catalog snapshots via `--catalog-state` or configure a `Goosefile` for Flock-side catalog resolution",
+                "warehouse {} uses `rest_s3` catalog; configure a `Goosefile` for Flock-side catalog resolution",
                 cfg_path.display()
             )));
         }
@@ -2452,7 +2418,7 @@ pub fn load_warehouse_store(cfg_path: &Path) -> Result<WarehouseStore> {
 pub fn load_warehouse_layout(cfg_path: &Path) -> Result<WarehouseLayout> {
     match load_warehouse_store(cfg_path)? {
         WarehouseStore::Local(layout) => Ok(layout),
-        WarehouseStore::S3Cas(_) => bail!(FlockError::new(format!(
+        WarehouseStore::Registry(_) | WarehouseStore::S3Cas(_) => bail!(FlockError::new(format!(
             "warehouse {} uses `iceberg-s3` catalog; use `load_warehouse_store` instead of local-only `load_warehouse_layout`",
             cfg_path.display()
         ))),
@@ -2587,99 +2553,6 @@ pub fn iceberg_schema_column_names(table_dir: &Path) -> Result<Vec<String>> {
         return Ok(Vec::new());
     };
     Ok(iceberg_schema_column_names_from_metadata(&meta))
-}
-
-/// Atomically records GooseFlow lineage summary properties (`gooseflow.upstream_watermarks`,
-/// `gooseflow.root_cut`, `gooseflow.query_hash`, `gooseflow.refresh_mode`, etc.) into a
-/// local Apache Iceberg table's committed snapshot metadata (`v<N+1>.metadata.json` +
-/// `version-hint.text`) using an exclusive per-table lock, fsynced temp files,
-/// non-overwriting atomic `hard_link` CAS, and version-hint verification.
-pub fn commit_iceberg_lineage_summary(
-    table_dir: &Path,
-    expected_snapshot_id: i64,
-    lineage: &IcebergLineageSummary,
-) -> Result<()> {
-    let _lock = acquire_table_metadata_lock(table_dir)?;
-    let Some((cur_ver, mut meta)) = load_local_iceberg_metadata_versioned(table_dir)? else {
-        bail!(FlockError::new(format!(
-            "cannot record Iceberg lineage summary: no Iceberg metadata at {}",
-            table_dir.display()
-        )));
-    };
-    let actual_snap_id = meta
-        .get("current-snapshot-id")
-        .and_then(Value::as_i64)
-        .filter(|&id| id > 0)
-        .ok_or_raise(|| {
-            FlockError::new(format!(
-                "Iceberg table at {} has no committed current-snapshot-id",
-                table_dir.display()
-            ))
-        })?;
-    ensure!(
-        actual_snap_id == expected_snapshot_id,
-        FlockError::new(format!(
-            "Iceberg snapshot mismatch at {}: expected {expected_snapshot_id}, found {actual_snap_id}",
-            table_dir.display()
-        ))
-    );
-
-    let now_ms = crate::current_utc_ms();
-    let prev_ts = meta
-        .get("last-updated-ms")
-        .and_then(Value::as_i64)
-        .unwrap_or(now_ms);
-    let location = meta
-        .get("location")
-        .and_then(Value::as_str)
-        .unwrap_or("")
-        .to_owned();
-    let prev_meta_uri = if location.is_empty() {
-        format!("metadata/v{cur_ver}.metadata.json")
-    } else {
-        format!(
-            "{}/metadata/v{cur_ver}.metadata.json",
-            location.trim_end_matches('/')
-        )
-    };
-
-    let snapshots = meta
-        .get_mut("snapshots")
-        .and_then(Value::as_array_mut)
-        .ok_or_raise(|| FlockError::new("Iceberg metadata missing `snapshots` array"))?;
-    let target_snap = snapshots
-        .iter_mut()
-        .find(|s| s.get("snapshot-id").and_then(Value::as_i64) == Some(expected_snapshot_id))
-        .ok_or_raise(|| {
-            FlockError::new(format!(
-                "Iceberg metadata missing snapshot {expected_snapshot_id}"
-            ))
-        })?;
-    let summary_obj = target_snap
-        .as_object_mut()
-        .ok_or_raise(|| FlockError::new("Iceberg snapshot entry is not a JSON object"))?
-        .entry("summary")
-        .or_insert_with(|| Value::Object(serde_json::Map::new()))
-        .as_object_mut()
-        .ok_or_raise(|| FlockError::new("Iceberg snapshot summary is not a JSON object"))?;
-    for (k, v) in &lineage.properties {
-        summary_obj.insert(k.clone(), Value::String(v.clone()));
-    }
-
-    if let Some(root_obj) = meta.as_object_mut() {
-        root_obj.insert("last-updated-ms".to_owned(), Value::from(now_ms));
-        let meta_log = root_obj
-            .entry("metadata-log")
-            .or_insert_with(|| Value::Array(Vec::new()));
-        if let Some(arr) = meta_log.as_array_mut() {
-            arr.push(serde_json::json!({
-                "timestamp-ms": prev_ts,
-                "metadata-file": prev_meta_uri,
-            }));
-        }
-    }
-
-    publish_next_local_metadata_version(table_dir, cur_ver, cur_ver + 1, &meta)
 }
 
 /// Atomically updates a local Iceberg table's current snapshot watermarks
@@ -2904,4 +2777,151 @@ pub fn load_warehouse_catalog_state(
         }
     }
     Ok(out)
+}
+
+fn is_iceberg(c: &GoosefileCatalogSpec) -> bool {
+    matches!(
+        c,
+        GoosefileCatalogSpec::Iceberg { .. } | GoosefileCatalogSpec::IcebergS3 { .. }
+    )
+}
+
+impl GoosefileSpec {
+    pub fn qualify(&self, name: &str, write: bool) -> Result<String> {
+        if !self.catalogs.values().any(is_iceberg) {
+            return Ok(name.to_owned());
+        }
+        let parts: Vec<_> = name.split('.').collect();
+        let (alias, ns, table) = match parts.as_slice() {
+            [alias, ns, t] => (*alias, ns.to_string(), *t),
+            [t] | [_, t] => {
+                let (alias, c, mut ns) = select_goosefile_warehouse_catalog(self)?
+                    .ok_or_raise(|| FlockError::new("missing default catalog"))?;
+                if let GoosefileCatalogSpec::IcebergS3 {
+                    namespace: Some(n), ..
+                } = c
+                {
+                    ns = n.clone()
+                }
+                if parts.len() == 2 {
+                    ns = parts[0].to_owned()
+                }
+                (alias, ns, *t)
+            }
+            _ => bail!(FlockError::new(format!("invalid table name {name}"))),
+        };
+        let (alias, c) = self
+            .catalogs
+            .iter()
+            .find(|(a, c)| a.eq_ignore_ascii_case(alias) && is_iceberg(c))
+            .ok_or_raise(|| FlockError::new(format!("unknown Iceberg catalog {alias}")))?;
+        ensure!(
+            !write
+                || !c
+                    .read_only()
+                    .or(self.defaults.read_only)
+                    .unwrap_or_else(default_read_only),
+            FlockError::new(format!("catalog {alias} is read_only for {name}"))
+        );
+        Ok(format!("{alias}.{ns}.{table}"))
+    }
+    pub fn bind(
+        &self,
+        name: &mut String,
+        sql: &mut String,
+        sources: &mut [SourceReference],
+        write: bool,
+    ) -> Result<()> {
+        *name = self.qualify(name, write)?;
+        let mut rewrites = BTreeMap::new();
+        for src in sources {
+            let fqn = self.qualify(&src.table, false)?;
+            if fqn != src.table {
+                rewrites.insert(
+                    src.table.clone(),
+                    TableRewrite {
+                        replacement: crate::sql_ast::quote_sql_relation(&fqn),
+                        preserve_alias: false,
+                    },
+                );
+                src.table = fqn;
+            }
+        }
+        if !rewrites.is_empty() {
+            *sql = rewrite_query_spans(sql, &parse_select_query(sql)?, &rewrites, None)
+        }
+        Ok(())
+    }
+}
+
+#[derive(Debug)]
+pub struct CatalogRegistry {
+    catalogs: BTreeMap<String, (S3CasWarehouse, bool)>,
+    default_alias: Option<String>,
+}
+impl CatalogRegistry {
+    pub fn open(spec: &GoosefileSpec, base: &Path) -> Result<Self> {
+        let mut catalogs = BTreeMap::new();
+        for (alias, c) in &spec.catalogs {
+            if !is_iceberg(c) {
+                continue;
+            }
+            let mut single = spec.clone();
+            single.catalogs.retain(|a, _| a == alias);
+            if single
+                .defaults
+                .database
+                .as_ref()
+                .is_some_and(|s| s.split('.').next() != Some(alias))
+            {
+                single.defaults.database = None
+            }
+            let ns = select_goosefile_warehouse_catalog(&single)?
+                .ok_or_raise(|| FlockError::new("missing warehouse"))?
+                .2;
+            let wh = match c {
+                GoosefileCatalogSpec::Iceberg { uri, .. } if !is_remote_uri(uri) => {
+                    S3CasWarehouse::local(&resolve_local_uri(uri, base), alias, &ns)?
+                }
+                _ => {
+                    let (cfg, auth) = resolve_goosefile_s3_config(&single, base)?
+                        .ok_or_raise(|| FlockError::new("invalid S3 catalog"))?;
+                    S3CasWarehouse::open_with_credentials(&cfg, &BTreeMap::new(), auth.as_ref())?
+                }
+            };
+            catalogs.insert(
+                alias.clone(),
+                (
+                    wh,
+                    c.read_only()
+                        .or(spec.defaults.read_only)
+                        .unwrap_or_else(default_read_only),
+                ),
+            );
+        }
+        Ok(Self {
+            catalogs,
+            default_alias: select_goosefile_warehouse_catalog(spec)
+                .ok()
+                .flatten()
+                .map(|(a, _, _)| a.to_owned()),
+        })
+    }
+    pub fn route(&self, name: &str, write: bool) -> Result<&S3CasWarehouse> {
+        let alias = if name.matches('.').count() == 2 {
+            name.split('.').next()
+        } else {
+            self.default_alias.as_deref()
+        }
+        .ok_or_raise(|| FlockError::new("qualify the table with its catalog"))?;
+        let (wh, ro) = self
+            .catalogs
+            .get(alias)
+            .ok_or_raise(|| FlockError::new(format!("unknown catalog {alias}")))?;
+        ensure!(
+            !(write && *ro),
+            FlockError::new(format!("{alias} is read_only"))
+        );
+        Ok(wh)
+    }
 }

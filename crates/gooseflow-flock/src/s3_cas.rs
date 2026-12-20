@@ -41,7 +41,6 @@ use serde::Deserialize;
 use serde::Serialize;
 use serde_json::Value;
 
-use crate::cascade::IcebergLineageSummary;
 use crate::cascade::format_root_cut;
 use crate::error::FlockError;
 use crate::error::OptionExt;
@@ -432,6 +431,7 @@ impl S3CasWarehouse {
     pub fn check_sink_path_within_warehouse(&self, sink_path: &str) -> Result<()> {
         let wh = self.warehouse().trim_end_matches('/');
         let normalized = sink_path.trim().trim_end_matches('/');
+        let normalized = normalized.strip_prefix("file://").unwrap_or(normalized);
         let within = normalized == wh
             || normalized
                 .strip_prefix(wh)
@@ -472,25 +472,6 @@ impl S3CasWarehouse {
         };
         Ok(iceberg_schema_column_names_from_metadata(&meta))
     }
-
-    /// Atomically commits GooseFlow lineage properties (`gooseflow.*`) into the
-    /// table's Iceberg metadata properties via S3-CAS (`If-Match: <etag>`),
-    /// anchored to `expected_snapshot_id` via `gooseflow.lineage_snapshot_id`
-    /// without mutating immutable published snapshots.
-    pub fn commit_lineage_summary(
-        &self,
-        table: &str,
-        expected_snapshot_id: i64,
-        lineage: &IcebergLineageSummary,
-    ) -> Result<()> {
-        let mut updates = lineage.properties.clone();
-        updates.insert(
-            LINEAGE_SNAPSHOT_ID_PROP.to_owned(),
-            expected_snapshot_id.to_string(),
-        );
-        self.commit_table_properties(table, expected_snapshot_id, &updates)
-    }
-
     /// Atomically updates GooseFlow watermarks on a pure compaction-only NOOP
     /// advance via S3-CAS (`If-Match: <etag>`), failing closed if the current
     /// snapshot ID no longer matches `expected_snapshot_id`.
@@ -516,7 +497,7 @@ impl S3CasWarehouse {
         if !query_hash.is_empty() {
             updates.insert("gooseflow.query_hash".to_owned(), query_hash.to_owned());
         }
-        self.commit_table_properties(table, expected_snapshot_id, &updates)
+        self.commit_table_properties(table, expected_snapshot_id, &updates, &[])
     }
 
     fn commit_table_properties(
@@ -524,6 +505,7 @@ impl S3CasWarehouse {
         table: &str,
         expected_snapshot_id: i64,
         updates: &BTreeMap<String, String>,
+        removals: &[&str],
     ) -> Result<()> {
         let ident = self.resolve_ident(table)?;
         let loaded = self.catalog.load_table(&ident).map_err(|e| {
@@ -536,11 +518,7 @@ impl S3CasWarehouse {
             .get("current-snapshot-id")
             .and_then(Value::as_i64)
             .filter(|&id| id > 0)
-            .ok_or_raise(|| {
-                FlockError::new(format!(
-                    "iceberg-s3 table `{table}` ({ident}) has no committed current-snapshot-id"
-                ))
-            })?;
+            .unwrap_or(0);
         ensure!(
             actual_snap_id == expected_snapshot_id,
             FlockError::new(format!(
@@ -579,6 +557,9 @@ impl S3CasWarehouse {
                     MANAGED_BY_PROPERTY.into(),
                     Value::from(MANAGED_BY_GOOSEFLOW),
                 );
+            }
+            for k in removals {
+                props.remove(*k);
             }
             for (k, v) in updates {
                 // A caller-supplied lineage map cannot change catalog ownership.
@@ -718,4 +699,59 @@ fn publish(
             Ok((view.name.clone(), outcome))
         })
         .collect()
+}
+
+pub type CasWarehouse = S3CasWarehouse;
+impl S3CasWarehouse {
+    pub fn local(root: &std::path::Path, alias: &str, ns: &str) -> Result<Self> {
+        let root =
+            std::path::absolute(root).or_raise(|| FlockError::new("absolute warehouse path"))?;
+        let root = if root.exists() {
+            root.canonicalize()
+                .or_raise(|| FlockError::new("resolving local warehouse"))?
+        } else {
+            root
+        };
+        let cat = S3CasCatalog::new(
+            root.display().to_string(),
+            Arc::new(crate::local_cas::LocalStore(root)),
+        )
+        .map_err(|e| FlockError::new(e.to_string()))?;
+        Ok(Self::from_catalog(
+            cat,
+            parse_namespace_str(ns)?,
+            Some(alias.to_owned()),
+            BTreeMap::new(),
+        ))
+    }
+    pub fn control(&self, table: &str, op: &str, reason: Option<&str>) -> Result<()> {
+        let metadata = self
+            .load_table_metadata(table)?
+            .ok_or_raise(|| FlockError::new(format!("missing table {table}")))?;
+        let snap = metadata["current-snapshot-id"]
+            .as_i64()
+            .unwrap_or_default()
+            .max(0);
+        let mut updates = BTreeMap::new();
+        let mut remove = vec![];
+        match op {
+            "pause" => {
+                updates.insert("gooseflow.paused".into(), "true".into());
+                if let Some(r) = reason {
+                    updates.insert("gooseflow.pause_reason".into(), r.into());
+                } else {
+                    remove.push("gooseflow.pause_reason");
+                }
+            }
+            "resume" => remove.extend(["gooseflow.paused", "gooseflow.pause_reason"]),
+            "recompute" => {
+                updates.insert(
+                    "gooseflow.recompute_after_snapshot".into(),
+                    snap.to_string(),
+                );
+            }
+            _ => bail!(FlockError::new("unknown operation")),
+        }
+        self.commit_table_properties(table, snap, &updates, &remove)
+    }
 }

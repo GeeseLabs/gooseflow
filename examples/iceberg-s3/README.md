@@ -71,19 +71,16 @@ gooseflow plan examples/iceberg-s3/models.sql \
 # Materialize all Flow Tables and commit atomic S3-CAS lineage properties
 gooseflow up examples/iceberg-s3/models.sql \
   --workspace examples/iceberg-s3/Goosefile.toml \
-  --connection local \
-  --catalog-state /tmp/gooseflow-s3-state.json
+  --connection local
 
 # Inspect freshness, snapshots, and quality-gate audit results
 gooseflow status examples/iceberg-s3/models.sql \
-  --workspace examples/iceberg-s3/Goosefile.toml \
-  --catalog-state /tmp/gooseflow-s3-state.json
+  --workspace examples/iceberg-s3/Goosefile.toml
 
 # Run freshness-driven continuous reconciliation
 gooseflow up examples/iceberg-s3/models.sql --watch \
   --workspace examples/iceberg-s3/Goosefile.toml \
   --connection local \
-  --catalog-state /tmp/gooseflow-s3-state.json \
   --once --force
 ```
 

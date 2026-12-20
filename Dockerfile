@@ -25,7 +25,6 @@ WORKDIR /src
 
 COPY Cargo.toml Cargo.lock ./
 COPY crates ./crates
-COPY support ./support
 
 RUN cargo build --locked --release -p gooseflow-cli && \
     strip /src/target/release/gooseflow

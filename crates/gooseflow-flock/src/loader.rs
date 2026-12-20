@@ -2298,9 +2298,9 @@ pub fn resolve_flock_connection_with_env(
     let loaded_cfg = if let Some(pair) = explicit_cfg {
         Some(pair)
     } else if requested_name.is_some() || req.allow_default_connection {
-        let goose_dir = env_lookup("GOOSE_CONFIG");
-        let xdg = env_lookup("XDG_CONFIG_HOME");
-        let home = env_lookup("HOME");
+        let goose_dir = env("GOOSE_CONFIG");
+        let xdg = env("XDG_CONFIG_HOME");
+        let home = env("HOME");
         let path = resolve_client_config_path_with_env(
             None,
             goose_dir.as_deref(),

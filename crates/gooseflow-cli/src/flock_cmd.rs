@@ -214,15 +214,21 @@ fn parse_flock_flags(args: &[String]) -> FlockResult<FlockFlags> {
     }
     flags.goosefile = flags
         .goosefile
-        .or_else(|| std::env::var_os("GOOSE_WORKSPACE").map(PathBuf::from))
+        .or_else(|| {
+            std::env::var_os("GOOSE_WORKSPACE")
+                .filter(|v| !v.is_empty())
+                .map(PathBuf::from)
+        })
         .or_else(|| {
             Path::new("Goosefile.toml")
                 .is_file()
                 .then(|| PathBuf::from("Goosefile.toml"))
         });
-    flags.profile = flags
-        .profile
-        .or_else(|| std::env::var("GOOSE_PROFILE").ok());
+    flags.profile = flags.profile.or_else(|| {
+        std::env::var("GOOSE_PROFILE")
+            .ok()
+            .filter(|v| !v.trim().is_empty())
+    });
     Ok(flags)
 }
 
@@ -894,7 +900,11 @@ impl Server {
             FlockError::new("local execution requires a Goosefile.toml workspace or --endpoint")
         })?;
         let mut cmd = Command::new(std::env::var_os("GOOSE_BIN").unwrap_or_else(|| "goose".into()));
-        cmd.args(["serve", "--dev-token", "-w"]).arg(path);
+        cmd.env_remove("GOOSE_TOKEN")
+            .env_remove("GOOSE_TOKEN_FILE")
+            .env_remove("GOOSE_INSECURE_NO_AUTH")
+            .args(["serve", "--dev-token", "-w"])
+            .arg(path);
         if let Some(profile) = &flags.profile {
             cmd.arg("--profile").arg(profile);
         }

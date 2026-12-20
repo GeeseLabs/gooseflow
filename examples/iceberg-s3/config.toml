@@ -15,8 +15,8 @@
 [connection.local]
 timeout_ms = 30000
 # Optional bearer auth:
-token_env = "GOOSE_TOKEN"
 endpoint = "http://127.0.0.1:8080"
+token_env = "GOOSE_TOKEN"
 
 [client]
 connection = "local"

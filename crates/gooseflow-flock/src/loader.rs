@@ -780,9 +780,6 @@ impl WarehouseStore {
     }
 }
 
-/// Deprecation warning emitted when legacy `--warehouse` (`warehouse.json`) is used.
-pub const LEGACY_WAREHOUSE_DEPRECATION_WARNING: &str = "warning: `--warehouse` (`warehouse.json`) is deprecated and will be removed in a future release; configure `[catalogs.*]` in `Goosefile.toml` and pass `--goosefile` instead";
-
 /// Resolved local Iceberg warehouse table directory layout parsed from `Goosefile.toml`
 /// or legacy `warehouse.json`.
 #[derive(Clone, Debug, Default)]
@@ -1198,6 +1195,7 @@ pub enum GoosefileCatalogSpec {
         #[serde(default)]
         namespace: Option<String>,
         #[serde(default)]
+        #[serde(alias = "connection")]
         compute: Option<String>,
         #[serde(default)]
         read_only: Option<bool>,
@@ -1215,6 +1213,7 @@ pub enum GoosefileCatalogSpec {
         #[serde(default)]
         auth: Option<String>,
         #[serde(default)]
+        #[serde(alias = "connection")]
         compute: Option<String>,
         #[serde(default)]
         read_only: Option<bool>,
@@ -1232,6 +1231,7 @@ pub enum GoosefileCatalogSpec {
         #[serde(default)]
         auth: Option<String>,
         #[serde(default)]
+        #[serde(alias = "connection")]
         compute: Option<String>,
         #[serde(default)]
         read_only: Option<bool>,
@@ -1253,6 +1253,7 @@ pub enum GoosefileCatalogSpec {
         #[serde(default)]
         auth: Option<String>,
         #[serde(default)]
+        #[serde(alias = "connection")]
         compute: Option<String>,
         #[serde(default)]
         read_only: Option<bool>,
@@ -1266,6 +1267,7 @@ pub enum GoosefileCatalogSpec {
     Remote {
         #[serde(default)]
         description: Option<String>,
+        #[serde(alias = "connection")]
         compute: String,
     },
     Sample {
@@ -1286,6 +1288,7 @@ pub enum GoosefileCatalogSpec {
         #[serde(default)]
         auth: Option<String>,
         #[serde(default)]
+        #[serde(alias = "connection")]
         compute: Option<String>,
         #[serde(default)]
         read_only: Option<bool>,
@@ -1477,6 +1480,10 @@ fn toml_config_error(context: &str, text: &str, err: &toml::de::Error) -> FlockE
 
 /// Parses a `Goosefile.toml` (or JSON Goosefile) workspace document.
 pub fn parse_goosefile_spec(text: &str) -> Result<GoosefileSpec> {
+    parse_workspace(text, None)
+}
+
+pub fn parse_workspace(text: &str, profile: Option<&str>) -> Result<GoosefileSpec> {
     let trimmed = text.trim_start_matches('\u{feff}').trim();
     ensure!(!trimmed.is_empty(), FlockError::new("Goosefile is empty"));
     let mut doc: Value = if trimmed.starts_with('{') {
@@ -1498,6 +1505,33 @@ pub fn parse_goosefile_spec(text: &str) -> Result<GoosefileSpec> {
         bail!(FlockError::new(
             "unsupported Goosefile version; expected version = 1"
         ));
+    }
+    fn merge(base: &mut Value, overlay: Value) {
+        if let (Value::Object(target), Value::Object(settings)) = (&mut *base, &overlay) {
+            for (key, value) in settings {
+                merge(target.entry(key).or_insert(Value::Null), value.clone());
+            }
+        } else {
+            *base = overlay;
+        }
+    }
+    let profiles = doc.as_object_mut().and_then(|v| v.remove("profiles"));
+    if let Some(name) = profile {
+        let overlay = profiles
+            .and_then(|mut profiles| profiles.get_mut(name).map(Value::take))
+            .ok_or_raise(|| FlockError::new(format!("unknown profile {name}")))?;
+        merge(&mut doc, overlay);
+    }
+    if let Some(catalogs) = doc.get_mut("catalogs").and_then(Value::as_object_mut) {
+        for cat in catalogs.values_mut() {
+            if cat["type"] == "iceberg"
+                && cat["uri"]
+                    .as_str()
+                    .is_some_and(|uri| uri.starts_with("s3://"))
+            {
+                cat["type"] = Value::from("iceberg-s3");
+            }
+        }
     }
     infer_local_directory_catalogs(&mut doc);
     let spec: GoosefileSpec = serde_json::from_value(doc).map_err(|err| {
@@ -1599,6 +1633,10 @@ fn parse_url_style(raw: Option<&str>, auth_name: &str) -> Result<Option<bool>> {
             "invalid `url_style` (`{style}`) in Goosefile `[auth.{auth_name}]`; expected `path` or `vhost`"
         )));
     }
+}
+
+pub fn view_scope(spec: &GoosefileSpec) -> Result<Option<(String, String)>> {
+    Ok(select_goosefile_warehouse_catalog(spec)?.map(|(alias, _, ns)| (alias.to_owned(), ns)))
 }
 
 fn select_goosefile_warehouse_catalog(
@@ -1824,13 +1862,17 @@ fn local_iceberg_tables_from_goosefile(
 /// (for example, a `[defaults]`-only Goosefile).
 pub fn try_load_warehouse_store_from_goosefile(path: &Path) -> Result<Option<WarehouseStore>> {
     let spec = load_goosefile_spec(path)?;
+    warehouse_from_spec(path, &spec)
+}
+
+pub fn warehouse_from_spec(path: &Path, spec: &GoosefileSpec) -> Result<Option<WarehouseStore>> {
     let base_dir = path
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or_else(|| Path::new("."));
 
-    let Some((alias, cat, _default_ns)) = select_goosefile_warehouse_catalog(&spec)? else {
-        let configured_paths = local_iceberg_tables_from_goosefile(&spec, base_dir);
+    let Some((alias, cat, _default_ns)) = select_goosefile_warehouse_catalog(spec)? else {
+        let configured_paths = local_iceberg_tables_from_goosefile(spec, base_dir);
         if configured_paths.is_empty() {
             return Ok(None);
         }
@@ -1847,7 +1889,7 @@ pub fn try_load_warehouse_store_from_goosefile(path: &Path) -> Result<Option<War
 
     match cat {
         GoosefileCatalogSpec::IcebergS3 { .. } => {
-            let (cfg, static_creds) = resolve_goosefile_s3_config(&spec, base_dir)?
+            let (cfg, static_creds) = resolve_goosefile_s3_config(spec, base_dir)?
                 .ok_or_raise(|| FlockError::new("expected iceberg-s3 catalog config"))?;
             let s3 = S3CasWarehouse::open_with_credentials(
                 &cfg,
@@ -1864,7 +1906,7 @@ pub fn try_load_warehouse_store_from_goosefile(path: &Path) -> Result<Option<War
                 ))
             );
             let root = resolve_local_uri(uri, base_dir);
-            let configured_paths = local_iceberg_tables_from_goosefile(&spec, base_dir);
+            let configured_paths = local_iceberg_tables_from_goosefile(spec, base_dir);
             Ok(Some(WarehouseStore::Local(WarehouseLayout {
                 configured_paths,
                 warehouse_root: Some(root),
@@ -1900,7 +1942,7 @@ pub fn load_warehouse_store_from_goosefile(path: &Path) -> Result<WarehouseStore
     )));
 }
 
-/// `[defaults]` or `[client]` section of a `client.toml` file.
+/// `[defaults]` or `[client]` section of a `config.toml` file.
 #[derive(Clone, Debug, Default, PartialEq, Eq, serde::Deserialize)]
 #[serde(default)]
 pub struct ClientConfigDefaults {
@@ -1921,7 +1963,7 @@ pub struct ClientConnectionSpec {
     /// Optional environment variable name containing the bearer token.
     #[serde(default)]
     pub token_env: Option<String>,
-    /// Optional file path containing the bearer token (resolved relative to `client.toml`).
+    /// Optional file path containing the bearer token (resolved relative to `config.toml`).
     #[serde(default)]
     pub token_file: Option<PathBuf>,
     /// Optional request timeout in milliseconds.
@@ -1941,7 +1983,7 @@ impl fmt::Debug for ClientConnectionSpec {
     }
 }
 
-/// Parsed GooseDB/GooseFlow `client.toml` configuration.
+/// Parsed GooseDB/GooseFlow `config.toml` configuration.
 #[derive(Clone, Debug, Default, PartialEq, Eq, serde::Deserialize)]
 #[serde(default)]
 pub struct ClientConfigSpec {
@@ -1999,7 +2041,7 @@ impl fmt::Debug for ResolvedFlockConnection {
 }
 
 /// Inputs for resolving a Flock connection from CLI flags, `Goosefile.toml`,
-/// and `client.toml`.
+/// and `config.toml`.
 #[derive(Clone, Debug, Default)]
 pub struct FlockConnectionRequest<'a> {
     pub explicit_endpoint: Option<&'a str>,
@@ -2011,11 +2053,11 @@ pub struct FlockConnectionRequest<'a> {
     pub allow_default_connection: bool,
 }
 
-/// Parses a `client.toml` document and validates connection invariants.
+/// Parses a `config.toml` document and validates connection invariants.
 pub fn parse_client_config(text: &str) -> Result<ClientConfigSpec> {
     let trimmed = text.trim_start_matches('\u{feff}');
     let spec: ClientConfigSpec = toml::from_str(trimmed)
-        .map_err(|err| toml_config_error("parsing client.toml configuration", trimmed, &err))?;
+        .map_err(|err| toml_config_error("parsing config.toml configuration", trimmed, &err))?;
     for name in spec.connections.keys() {
         ensure!(
             !spec.connection.contains_key(name),
@@ -2028,7 +2070,7 @@ pub fn parse_client_config(text: &str) -> Result<ClientConfigSpec> {
         ensure!(
             !conn.url.trim().is_empty(),
             FlockError::new(format!(
-                "connection `{name}` in client.toml has an empty `url`"
+                "connection `{name}` in config.toml has an empty `url`"
             ))
         );
         let auth_count = usize::from(conn.bearer_token.is_some())
@@ -2037,14 +2079,14 @@ pub fn parse_client_config(text: &str) -> Result<ClientConfigSpec> {
         ensure!(
             auth_count <= 1,
             FlockError::new(format!(
-                "connection `{name}` in client.toml specifies multiple credential sources; set at most one of `bearer_token`, `token_env`, or `token_file`"
+                "connection `{name}` in config.toml specifies multiple credential sources; set at most one of `bearer_token`, `token_env`, or `token_file`"
             ))
         );
         if let Some(ms) = conn.timeout_ms {
             ensure!(
                 ms > 0,
                 FlockError::new(format!(
-                    "connection `{name}` in client.toml has invalid `timeout_ms = 0`; must be > 0"
+                    "connection `{name}` in config.toml has invalid `timeout_ms = 0`; must be > 0"
                 ))
             );
         }
@@ -2052,7 +2094,7 @@ pub fn parse_client_config(text: &str) -> Result<ClientConfigSpec> {
     Ok(spec)
 }
 
-/// Reads and parses a `client.toml` configuration file from disk.
+/// Reads and parses a `config.toml` configuration file from disk.
 pub fn load_client_config(path: &Path) -> Result<ClientConfigSpec> {
     let raw = std::fs::read_to_string(path)
         .or_raise(|| FlockError::new(format!("reading client config {}", path.display())))?;
@@ -2060,9 +2102,9 @@ pub fn load_client_config(path: &Path) -> Result<ClientConfigSpec> {
         .or_raise(|| FlockError::new(format!("loading client config {}", path.display())))
 }
 
-/// Resolves the `client.toml` path using explicit path or environment variables:
-/// `--client-config` > `$GOOSE_CONFIG_DIR/client.toml` >
-/// `$XDG_CONFIG_HOME/goose/client.toml` > `$HOME/.config/goose/client.toml`.
+/// Resolves the `config.toml` path using explicit path or environment variables:
+/// `$GOOSE_CONFIG` >
+/// `$XDG_CONFIG_HOME/goose/config.toml` > `$HOME/.config/goose/config.toml`.
 pub fn resolve_client_config_path_with_env(
     explicit: Option<&Path>,
     goose_config_dir: Option<&str>,
@@ -2073,22 +2115,22 @@ pub fn resolve_client_config_path_with_env(
         return Some(path.to_path_buf());
     }
     if let Some(dir) = goose_config_dir.map(str::trim).filter(|s| !s.is_empty()) {
-        return Some(PathBuf::from(dir).join("client.toml"));
+        return Some(PathBuf::from(dir));
     }
     if let Some(xdg) = xdg_config_home.map(str::trim).filter(|s| !s.is_empty()) {
-        return Some(PathBuf::from(xdg).join("goose").join("client.toml"));
+        return Some(PathBuf::from(xdg).join("goose").join("config.toml"));
     }
     home.map(str::trim).filter(|s| !s.is_empty()).map(|h| {
         PathBuf::from(h)
             .join(".config")
             .join("goose")
-            .join("client.toml")
+            .join("config.toml")
     })
 }
 
-/// Returns the default `client.toml` path for the current process environment.
+/// Returns the default `config.toml` path for the current process environment.
 pub fn default_client_config_path() -> Option<PathBuf> {
-    let goose_dir = std::env::var("GOOSE_CONFIG_DIR").ok();
+    let goose_dir = std::env::var("GOOSE_CONFIG").ok();
     let xdg = std::env::var("XDG_CONFIG_HOME").ok();
     let home = std::env::var("HOME").ok();
     resolve_client_config_path_with_env(None, goose_dir.as_deref(), xdg.as_deref(), home.as_deref())
@@ -2176,14 +2218,14 @@ fn resolve_connection_entry(
 }
 
 /// Resolves a Flock HTTP connection using explicit flags, `Goosefile.toml`
-/// `[catalogs.<alias>].compute`, and `client.toml` defaults, with an injected
+/// `[catalogs.<alias>].compute`, and `config.toml` defaults, with an injected
 /// environment lookup for hermetic tests.
 ///
 /// Precedence:
 /// 1. Explicit `--endpoint` (highest; `--token-env` and `--timeout-ms` apply)
 /// 2. Explicit `--connection <name>`
 /// 3. Goosefile `[catalogs.<alias>].compute`
-/// 4. `client.toml` `[defaults].connection` / `[client].connection` (when
+/// 4. `config.toml` `[defaults].connection` / `[client].connection` (when
 ///    `allow_default_connection` is true)
 pub fn resolve_flock_connection_with_env(
     req: &FlockConnectionRequest<'_>,
@@ -2193,22 +2235,51 @@ pub fn resolve_flock_connection_with_env(
         ensure!(ms > 0, FlockError::new("--timeout-ms must be > 0"));
     }
 
-    // Validate explicit --client-config eagerly so missing/malformed files fail clearly.
+    // Validate explicit config path eagerly so missing/malformed files fail clearly.
     let explicit_cfg = match req.explicit_client_config {
         Some(path) => Some((path.to_path_buf(), load_client_config(path)?)),
         None => None,
     };
 
-    if let Some(endpoint) = req.explicit_endpoint {
+    let env = |key: &str| env_lookup(key).filter(|v| !v.trim().is_empty());
+    let endpoint_env = env("GOOSE_ENDPOINT");
+    let connection_env = env("GOOSE_CONNECTION");
+    let token_for = |endpoint: &str, named: bool| -> Result<Option<String>> {
+        if let Some(key) = req.explicit_token_env {
+            return read_non_empty_env_token(key, env_lookup).map(Some);
+        }
+        if !endpoint_env.as_ref().map_or(!named, |e| {
+            e.trim_end_matches('/') == endpoint.trim_end_matches('/')
+        }) {
+            return Ok(None);
+        }
+        if let Some(token) = env("GOOSE_TOKEN") {
+            return Ok(Some(token));
+        }
+        if let Some(file) = env("GOOSE_TOKEN_FILE") {
+            let token = std::fs::read_to_string(file)
+                .or_raise(|| FlockError::new("reading GOOSE_TOKEN_FILE"))?;
+            ensure!(
+                !token.trim().is_empty(),
+                FlockError::new("empty GOOSE_TOKEN_FILE")
+            );
+            return Ok(Some(token.trim().to_owned()));
+        }
+        Ok(None)
+    };
+    if let Some(endpoint) = req.explicit_endpoint.or_else(|| {
+        if req.explicit_connection.is_none() {
+            endpoint_env.as_deref()
+        } else {
+            None
+        }
+    }) {
         let trimmed = endpoint.trim();
         ensure!(
             !trimmed.is_empty(),
             FlockError::new("--endpoint URL cannot be empty")
         );
-        let bearer_token = req
-            .explicit_token_env
-            .map(|var| read_non_empty_env_token(var, env_lookup))
-            .transpose()?;
+        let bearer_token = token_for(trimmed, false)?;
         return Ok(Some(ResolvedFlockConnection {
             endpoint: trimmed.to_owned(),
             bearer_token,
@@ -2219,6 +2290,7 @@ pub fn resolve_flock_connection_with_env(
 
     let requested_name = req
         .explicit_connection
+        .or(connection_env.as_deref())
         .or(req.goosefile_compute)
         .map(str::trim)
         .filter(|s| !s.is_empty());
@@ -2226,7 +2298,7 @@ pub fn resolve_flock_connection_with_env(
     let loaded_cfg = if let Some(pair) = explicit_cfg {
         Some(pair)
     } else if requested_name.is_some() || req.allow_default_connection {
-        let goose_dir = env_lookup("GOOSE_CONFIG_DIR");
+        let goose_dir = env_lookup("GOOSE_CONFIG");
         let xdg = env_lookup("XDG_CONFIG_HOME");
         let home = env_lookup("HOME");
         let path = resolve_client_config_path_with_env(
@@ -2236,18 +2308,20 @@ pub fn resolve_flock_connection_with_env(
             home.as_deref(),
         );
         match path {
-            Some(p) if p.exists() => Some((p.clone(), load_client_config(&p)?)),
+            Some(p) if p.exists() || goose_dir.is_some() => {
+                Some((p.clone(), load_client_config(&p)?))
+            }
             Some(p) if requested_name.is_some() => {
                 let name = requested_name.unwrap_or_default();
                 bail!(FlockError::new(format!(
-                    "connection `{name}` requested, but client config {} does not exist (pass `--client-config <path>` or `--endpoint <url>`)",
+                    "connection `{name}` requested, but client config {} does not exist (pass `GOOSE_CONFIG` or `--endpoint <url>`)",
                     p.display()
                 )));
             }
             None if requested_name.is_some() => {
                 let name = requested_name.unwrap_or_default();
                 bail!(FlockError::new(format!(
-                    "connection `{name}` requested, but no `client.toml` path could be resolved from `GOOSE_CONFIG_DIR`, `XDG_CONFIG_HOME`, or `HOME` (pass `--client-config <path>` or `--endpoint <url>`)"
+                    "connection `{name}` requested, but no `config.toml` path could be resolved from `GOOSE_CONFIG`, `XDG_CONFIG_HOME`, or `HOME` (pass `GOOSE_CONFIG` or `--endpoint <url>`)"
                 )));
             }
             _ => None,
@@ -2288,6 +2362,14 @@ pub fn resolve_flock_connection_with_env(
         }
     })?;
 
+    if let Some(token) = token_for(&conn.url, true)? {
+        return Ok(Some(ResolvedFlockConnection {
+            endpoint: conn.url.clone(),
+            bearer_token: Some(token),
+            timeout_ms: req.explicit_timeout_ms.or(conn.timeout_ms),
+            connection_name: Some(name),
+        }));
+    }
     resolve_connection_entry(
         &name,
         conn,

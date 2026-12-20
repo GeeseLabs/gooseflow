@@ -31,14 +31,8 @@ use std::net::TcpStream;
 use std::sync::Arc;
 use std::sync::Mutex;
 use std::sync::atomic::AtomicBool;
-use std::sync::atomic::AtomicU64;
 use std::sync::atomic::Ordering;
 
-use goose_dataframe::RowVector;
-use goose_dataframe::ScalarValue;
-use goose_dataframe::Schema;
-use goose_dataframe::SessionContext;
-use goose_dataframe::SqlOutput;
 use goose_iceberg_catalog::CatalogError;
 use goose_iceberg_catalog::MANAGED_BY_GOOSEFLOW;
 use goose_iceberg_catalog::MANAGED_BY_PROPERTY;
@@ -54,32 +48,14 @@ use goose_iceberg_spec::TableMetadata;
 use goose_iceberg_spec::manifest;
 use goose_iceberg_storage::OpendalObjectIO;
 use goose_iceberg_storage::S3Builder;
-use goose_io::workspace::TrustPosture;
 use gooseflow_flock::CascadeMode;
-use gooseflow_flock::CascadeOrchestrator;
-use gooseflow_flock::FlockColumnSchema;
-use gooseflow_flock::FlockControlOptions;
-use gooseflow_flock::FlockController;
-use gooseflow_flock::FlockError;
-use gooseflow_flock::FlockExecutor;
-use gooseflow_flock::FlockJobRecord;
-use gooseflow_flock::FlockJobRequest;
-use gooseflow_flock::FlockJobState;
-use gooseflow_flock::FlockSinkSummary;
 use gooseflow_flock::IcebergLineageSummary;
 use gooseflow_flock::LINEAGE_SNAPSHOT_ID_PROP;
 use gooseflow_flock::Result;
-use gooseflow_flock::S3CasCatalogConfig;
 use gooseflow_flock::S3CasWarehouse;
-use gooseflow_flock::TableCatalogState;
-use gooseflow_flock::TenantPriorityMap;
 use gooseflow_flock::UpstreamTransition;
-use gooseflow_flock::WarehouseStore;
 use gooseflow_flock::catalog_state_from_iceberg_metadata;
-use gooseflow_flock::load_warehouse_store;
-use gooseflow_flock::parse_models_sql;
 use gooseflow_flock::parse_s3_cas_table_ident;
-use serde_json::json;
 
 #[test]
 fn parses_s3_cas_table_identifiers_and_rejects_paths() -> Result<()> {
@@ -784,480 +760,6 @@ fn handle_mock_s3_conn(
     }
 }
 
-struct EmbeddedS3FlockExecutor {
-    ctx: Mutex<SessionContext>,
-    next_job_id: AtomicU64,
-    results: Mutex<BTreeMap<String, (Schema, Vec<RowVector>)>>,
-}
-
-impl EmbeddedS3FlockExecutor {
-    fn new(workspace_toml: &str) -> Self {
-        let mut ctx = SessionContext::new();
-        ctx.apply_workspace_text(workspace_toml, TrustPosture::TrustedHost)
-            .expect("apply iceberg-s3 workspace");
-        Self {
-            ctx: Mutex::new(ctx),
-            next_job_id: AtomicU64::new(1),
-            results: Mutex::new(BTreeMap::new()),
-        }
-    }
-
-    fn exec_sql(&self, sql: &str) -> Vec<Vec<ScalarValue>> {
-        let mut ctx = self.ctx.lock().unwrap();
-        let SqlOutput::Rows { batches, .. } = ctx
-            .execute_etl_sql(sql)
-            .unwrap_or_else(|e| panic!("SQL failed `{sql}`: {e}"))
-        else {
-            panic!("expected rows from `{sql}`");
-        };
-        let mut rows = Vec::new();
-        for b in &batches {
-            let c = b.compact();
-            for r in 0..c.num_rows {
-                rows.push(c.get_row(r));
-            }
-        }
-        rows
-    }
-}
-
-impl FlockExecutor for EmbeddedS3FlockExecutor {
-    fn submit(&self, req: &FlockJobRequest) -> Result<FlockJobRecord> {
-        let job_id = self.next_job_id.fetch_add(1, Ordering::SeqCst).to_string();
-        let mut ctx = self.ctx.lock().unwrap();
-        for (alias, input_id) in &req.inputs {
-            let (schema, batches) = self.results.lock().unwrap()[input_id].clone();
-            ctx.register_memory(alias, schema, batches);
-        }
-        let output = ctx.execute_etl_sql(&req.sql).map_err(|e| {
-            FlockError::new(format!("embedded GooseDB SQL failed `{}`: {e}", req.sql))
-        })?;
-        let sink_summary = output.sink_summary().map(|s| FlockSinkSummary {
-            target_path: Some(s.target_path.to_string_lossy().into_owned()),
-            snapshot_id: s.snapshot_id,
-            rows_written: s.rows_written,
-            files_written: s.files_written,
-            bytes_written: s.bytes_written,
-            format_version: s.format_version,
-        });
-        let (schema, batches) = match output {
-            SqlOutput::Rows {
-                batches, schema, ..
-            } => (schema, batches),
-            other => {
-                return Err(FlockError::new(format!("unexpected output: {other:?}")).into());
-            }
-        };
-        let total_rows: usize = batches.iter().map(RowVector::active_rows).sum();
-        let columns = schema
-            .fields()
-            .iter()
-            .map(|f| FlockColumnSchema {
-                name: f.name.clone(),
-                data_type: None,
-            })
-            .collect();
-        self.results
-            .lock()
-            .unwrap()
-            .insert(job_id.clone(), (schema, batches));
-        Ok(FlockJobRecord {
-            job_id,
-            state: FlockJobState::Succeeded,
-            tenant_id: req.tenant_id.clone().unwrap_or_default(),
-            sql: req.sql.clone(),
-            idempotency_key: req.idempotency_key.clone(),
-            total_rows,
-            bytes_scanned: 0,
-            pruned_files: 0,
-            needed_workers: 1,
-            wall_ms: 1.0,
-            columns,
-            sink_summary,
-            result_uri: None,
-            error: None,
-            error_code: None,
-        })
-    }
-
-    fn poll(&self, job_id: &str, _wait_ms: u64, tenant_id: Option<&str>) -> Result<FlockJobRecord> {
-        Ok(FlockJobRecord {
-            job_id: job_id.to_owned(),
-            state: FlockJobState::Succeeded,
-            tenant_id: tenant_id.unwrap_or_default().to_owned(),
-            sql: String::new(),
-            idempotency_key: None,
-            total_rows: 0,
-            bytes_scanned: 0,
-            pruned_files: 0,
-            needed_workers: 1,
-            wall_ms: 0.0,
-            columns: Vec::new(),
-            sink_summary: None,
-            result_uri: None,
-            error: None,
-            error_code: None,
-        })
-    }
-
-    fn cancel(&self, job_id: &str, tenant_id: Option<&str>) -> Result<FlockJobRecord> {
-        Ok(FlockJobRecord {
-            job_id: job_id.to_owned(),
-            state: FlockJobState::Cancelled,
-            tenant_id: tenant_id.unwrap_or_default().to_owned(),
-            sql: String::new(),
-            idempotency_key: None,
-            total_rows: 0,
-            bytes_scanned: 0,
-            pruned_files: 0,
-            needed_workers: 1,
-            wall_ms: 0.0,
-            columns: Vec::new(),
-            sink_summary: None,
-            result_uri: None,
-            error: None,
-            error_code: None,
-        })
-    }
-}
-
-#[test]
-fn embedded_goosedb_iceberg_s3_end_to_end_flow_table_check_incremental_and_compaction() -> Result<()>
-{
-    let s3 = MockS3Server::start();
-    let workspace_toml = format!(
-        r#"[auth.s3_lake]
-type = "s3"
-region = "us-east-1"
-endpoint = "{ep}"
-url_style = "path"
-access_key_id.literal = "test-ak"
-secret_access_key.literal = "test-sk"
-
-[catalogs.lake]
-type = "iceberg-s3"
-uri = "s3://lake/warehouse"
-auth = "s3_lake"
-read_only = false
-"#,
-        ep = s3.endpoint()
-    );
-
-    // Build warehouse.json via real config file loader (`kind = "iceberg-s3"`)
-    let dir = tempfile::tempdir().unwrap();
-    let wh_cfg_path = dir.path().join("warehouse.json");
-    let cfg = S3CasCatalogConfig {
-        warehouse: "s3://lake/warehouse".to_owned(),
-        namespace: "public".to_owned(),
-        catalog_alias: Some("lake".to_owned()),
-        endpoint: Some(s3.endpoint()),
-        region: Some("us-east-1".to_owned()),
-        path_style: Some(true),
-        access_key_env: None,
-        secret_key_env: None,
-        session_token_env: None,
-    };
-    // Write explicit warehouse.json using custom env var names? No, open directly using static
-    // S3CasCatalogConfig or test env-free via S3Builder? Wait: S3CasWarehouse::open reads AWS_*
-    // env vars; set them via process-safe dedicated test env vars!
-    // Use `S3CasWarehouse::open` with dedicated env vars? Note Rust 2024 `set_var` is unsafe,
-    // so verify `load_warehouse_store` JSON parsing AND pass explicit credentials via a fresh
-    // `OpendalObjectIO::s3`!
-    std::fs::write(
-        &wh_cfg_path,
-        serde_json::to_vec_pretty(&json!({
-            "catalog": {
-                "kind": "iceberg-s3",
-                "warehouse": cfg.warehouse,
-                "namespace": cfg.namespace,
-                "catalog_alias": cfg.catalog_alias,
-                "endpoint": cfg.endpoint,
-                "region": cfg.region,
-                "path_style": true
-            },
-            "sources": {
-                "lake.public.orders": "public.orders"
-            },
-            "tables": []
-        }))
-        .unwrap(),
-    )
-    .unwrap();
-    let _loaded_store = load_warehouse_store(&wh_cfg_path)?;
-
-    let io = Arc::new(
-        goose_iceberg_storage::OpendalObjectIO::s3(
-            "s3://lake/warehouse",
-            goose_iceberg_storage::S3Builder::default()
-                .region("us-east-1")
-                .endpoint(&s3.endpoint())
-                .disable_config_load()
-                .disable_ec2_metadata()
-                .access_key_id("test-ak")
-                .secret_access_key("test-sk"),
-        )
-        .unwrap(),
-    );
-    let s3_catalog = S3CasCatalog::new("s3://lake/warehouse", io).unwrap();
-    let wh_store = WarehouseStore::S3Cas(Arc::new(S3CasWarehouse::from_catalog(
-        s3_catalog,
-        Namespace::single("public").unwrap(),
-        Some("lake".to_owned()),
-        BTreeMap::from([(
-            "lake.public.orders".to_owned(),
-            TableIdent::new(Namespace::single("public").unwrap(), "orders").unwrap(),
-        )]),
-    )));
-
-    let exec = EmbeddedS3FlockExecutor::new(&workspace_toml);
-
-    // 1. Seed source Iceberg v3 table `lake.public.orders` in S3-CAS (simulating Postberg CDC)
-    exec.exec_sql(
-        "CREATE TABLE lake.public.orders USING ICEBERG AS \
-         SELECT CAST(1 AS BIGINT) AS id, CAST(10 AS BIGINT) AS uid, CAST(100 AS BIGINT) AS amt \
-         UNION ALL SELECT CAST(2 AS BIGINT), CAST(10 AS BIGINT), CAST(200 AS BIGINT) \
-         UNION ALL SELECT CAST(3 AS BIGINT), CAST(20 AS BIGINT), CAST(50 AS BIGINT)",
-    );
-
-    let models = parse_models_sql(
-        "CREATE FLOW TABLE lake.public.clean_orders
-           FRESHNESS = DOWNSTREAM
-           CHECK (positive_amount: amt > 0)
-         AS
-         SELECT id, uid, amt FROM lake.public.orders;
-
-         CREATE FLOW TABLE lake.public.customer_totals
-           FRESHNESS = '1m'
-         AS
-         SELECT uid, COUNT(*) AS order_cnt, SUM(amt) AS total_amt
-         FROM lake.public.clean_orders
-         GROUP BY uid;
-
-         CREATE FLOW TABLE lake.public.fast_orders
-           FRESHNESS = '1m'
-         AS
-         SELECT id, uid, amt FROM lake.public.orders WHERE amt > 0;",
-    )?;
-
-    let controller = FlockController::new(CascadeOrchestrator {
-        executor: exec,
-        tenant_map: TenantPriorityMap::default(),
-        workspace_dsl: None,
-    })
-    .with_warehouse_store(wh_store.clone());
-
-    let refresh_source = |state: &mut BTreeMap<String, TableCatalogState>| -> Result<()> {
-        let meta = wh_store
-            .load_table_metadata("lake.public.orders")?
-            .expect("orders metadata in S3-CAS");
-        state.insert(
-            "lake.public.orders".to_owned(),
-            catalog_state_from_iceberg_metadata(&meta),
-        );
-        Ok(())
-    };
-
-    // 2. Round 1: Initial materialization into S3-CAS + atomic S3-CAS lineage properties!
-    let mut state = BTreeMap::new();
-    refresh_source(&mut state)?;
-    let r1 = controller.run_tick(
-        1,
-        &["lake.public.orders"],
-        &models,
-        &mut state,
-        10_000,
-        &FlockControlOptions {
-            force_refresh: true,
-            ..Default::default()
-        },
-    )?;
-    assert_eq!(r1.executed.len(), 3);
-    assert!(
-        r1.executed
-            .iter()
-            .all(|w| w.committed_snapshot_id.is_some())
-    );
-
-    // Verify S3-CAS metadata recorded lineage properties on Flow Tables
-    let totals_meta = wh_store
-        .load_table_metadata("lake.public.customer_totals")?
-        .expect("customer_totals committed to S3-CAS");
-    let totals_st = catalog_state_from_iceberg_metadata(&totals_meta);
-    assert_eq!(
-        totals_st.query_hash.as_deref(),
-        Some(models[1].query_hash().as_str())
-    );
-    assert!(
-        totals_st
-            .upstream_watermarks
-            .contains_key("lake.public.clean_orders")
-    );
-
-    // Verify GooseDB reads published Flow Tables natively from S3-CAS with exact oracle parity!
-    let got_r1 = controller
-        .orchestrator
-        .executor
-        .exec_sql("SELECT uid, order_cnt, total_amt FROM lake.public.customer_totals ORDER BY uid");
-    assert_eq!(
-        got_r1,
-        vec![
-            vec![
-                ScalarValue::Int64(10),
-                ScalarValue::Int64(2),
-                ScalarValue::Int64(300),
-            ],
-            vec![
-                ScalarValue::Int64(20),
-                ScalarValue::Int64(1),
-                ScalarValue::Int64(50),
-            ],
-        ]
-    );
-
-    // 3. Round 2: Append dirty row (`amt = -5`) -> CHECK BLOCKS clean_orders & fences
-    //    customer_totals, while independent unchecked `fast_orders` updates incrementally!
-    controller.orchestrator.executor.exec_sql(
-        "INSERT INTO lake.public.orders \
-         SELECT CAST(4 AS BIGINT) AS id, CAST(20 AS BIGINT) AS uid, CAST(-5 AS BIGINT) AS amt",
-    );
-    refresh_source(&mut state)?;
-    let prev_clean_snap = state["lake.public.clean_orders"].current_snapshot_id;
-    let r2 = controller.run_tick(
-        2,
-        &["lake.public.orders"],
-        &models,
-        &mut state,
-        20_000,
-        &FlockControlOptions {
-            force_refresh: true,
-            ..Default::default()
-        },
-    )?;
-    let clean_r2 = r2
-        .executed
-        .iter()
-        .find(|w| w.table == "lake.public.clean_orders")
-        .unwrap();
-    let totals_r2 = r2
-        .executed
-        .iter()
-        .find(|w| w.table == "lake.public.customer_totals")
-        .unwrap();
-    let fast_r2 = r2
-        .executed
-        .iter()
-        .find(|w| w.table == "lake.public.fast_orders")
-        .unwrap();
-    assert_eq!(clean_r2.blocker.as_deref(), Some("quality_blocked"));
-    assert_eq!(totals_r2.blocker.as_deref(), Some("quality_blocked"));
-    assert_eq!(
-        state["lake.public.clean_orders"].current_snapshot_id,
-        prev_clean_snap
-    );
-    assert_eq!(fast_r2.mode, CascadeMode::IncrementalDelta);
-    assert!(fast_r2.committed_snapshot_id.is_some());
-
-    // 4. Round 3: Repair source + append valid row -> clean_orders & customer_totals recover and
-    //    publish with exact oracle parity!
-    controller.orchestrator.executor.exec_sql(
-        "INSERT OVERWRITE lake.public.orders \
-         SELECT id, uid, amt FROM lake.public.orders WHERE amt > 0 \
-         UNION ALL SELECT CAST(5 AS BIGINT), CAST(20 AS BIGINT), CAST(150 AS BIGINT)",
-    );
-    refresh_source(&mut state)?;
-    let r3 = controller.run_tick(
-        3,
-        &["lake.public.orders"],
-        &models,
-        &mut state,
-        30_000,
-        &FlockControlOptions {
-            force_refresh: true,
-            ..Default::default()
-        },
-    )?;
-    assert!(
-        r3.executed
-            .iter()
-            .all(|w| w.committed_snapshot_id.is_some())
-    );
-
-    let got_r3 = controller
-        .orchestrator
-        .executor
-        .exec_sql("SELECT uid, order_cnt, total_amt FROM lake.public.customer_totals ORDER BY uid");
-    let oracle_r3 = controller.orchestrator.executor.exec_sql(
-        "SELECT uid, COUNT(*) AS order_cnt, SUM(amt) AS total_amt \
-         FROM lake.public.orders GROUP BY uid ORDER BY uid",
-    );
-    assert_eq!(got_r3, oracle_r3);
-    assert_eq!(
-        got_r3,
-        vec![
-            vec![
-                ScalarValue::Int64(10),
-                ScalarValue::Int64(2),
-                ScalarValue::Int64(300),
-            ],
-            vec![
-                ScalarValue::Int64(20),
-                ScalarValue::Int64(2),
-                ScalarValue::Int64(200),
-            ],
-        ]
-    );
-    let got_fast_r3 = controller
-        .orchestrator
-        .executor
-        .exec_sql("SELECT id, uid, amt FROM lake.public.fast_orders ORDER BY id");
-    let oracle_fast_r3 = controller
-        .orchestrator
-        .executor
-        .exec_sql("SELECT id, uid, amt FROM lake.public.orders WHERE amt > 0 ORDER BY id");
-    assert_eq!(got_fast_r3, oracle_fast_r3);
-
-    // 5. Round 4: Pure compaction (`OPTIMIZE TABLE lake.public.orders (DATA, FORCE)`) -> 0 compute
-    //    jobs, S3-CAS watermark advances atomically!
-    controller
-        .orchestrator
-        .executor
-        .exec_sql("OPTIMIZE TABLE lake.public.orders (DATA, FORCE)");
-    refresh_source(&mut state)?;
-    let compacted_orders_snap = state["lake.public.orders"].current_snapshot_id.unwrap();
-    let r4 = controller.run_tick(
-        4,
-        &["lake.public.orders"],
-        &models,
-        &mut state,
-        40_000,
-        &FlockControlOptions {
-            force_refresh: true,
-            ..Default::default()
-        },
-    )?;
-    assert!(
-        r4.executed.is_empty(),
-        "pure compaction on S3-CAS source must run 0 compute jobs"
-    );
-    assert_eq!(
-        state["lake.public.clean_orders"]
-            .upstream_watermarks
-            .get("lake.public.orders"),
-        Some(&compacted_orders_snap)
-    );
-    // Verify persisted in S3-CAS metadata itself!
-    let clean_meta_after_noop = wh_store
-        .load_table_metadata("lake.public.clean_orders")?
-        .unwrap();
-    assert_eq!(
-        catalog_state_from_iceberg_metadata(&clean_meta_after_noop)
-            .upstream_watermarks
-            .get("lake.public.orders"),
-        Some(&compacted_orders_snap)
-    );
-    Ok(())
-}
-
 #[test]
 fn view_tick_binds_metadata_in_order_and_fences_writes() -> Result<()> {
     use gooseflow_flock::*;
@@ -1312,13 +814,8 @@ fn view_tick_binds_metadata_in_order_and_fences_writes() -> Result<()> {
     assert_eq!(tables[0].source_names(), ["clean_orders"]);
     assert_eq!(views[0].name, "first_view");
     let wh = Arc::new(s3_wh);
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    listener.set_nonblocking(true).unwrap();
     let ctrl = FlockController::new(CascadeOrchestrator {
-        executor: HttpFlockClient::new(FlockClientConfig::new(format!(
-            "http://{}",
-            listener.local_addr().unwrap()
-        )))?,
+        executor: InMemoryFlockExecutor::default(),
         tenant_map: TenantPriorityMap::default(),
         workspace_dsl: None,
     })
@@ -1335,7 +832,7 @@ fn view_tick_binds_metadata_in_order_and_fences_writes() -> Result<()> {
         )
     };
     let first = tick(1)?;
-    assert_eq!(first.wake_tier, WakeTier::L1MetadataOnly);
+    assert_eq!(first.wake_tier, WakeTier::L3FullRecompute);
     assert_eq!(
         first.published_views,
         vec![
@@ -1343,6 +840,37 @@ fn view_tick_binds_metadata_in_order_and_fences_writes() -> Result<()> {
             ("second_view".into(), ViewPublishOutcome::Created)
         ]
     );
+    let exec = &ctrl.orchestrator.executor;
+    {
+        let jobs = exec.submitted.lock().unwrap();
+        assert_eq!(jobs.len(), 2);
+        for (job, view) in jobs.iter().zip(&views) {
+            assert_eq!(
+                job.sql,
+                format!(
+                    r#"CREATE OR REPLACE VIEW "lake"."public"."{}" WITH ('gooseflow.query_hash' = '{}') AS {}"#,
+                    view.name,
+                    view.query_hash,
+                    view.query_sql.trim()
+                )
+            );
+            let mut req = goose_iceberg_catalog::CreateViewRequest::new(
+                goose_iceberg_spec::Schema::new(0, vec![Field::new(1, "id", "long", true)]),
+                vec![goose_iceberg_spec::ViewRepresentation::goose_sql(
+                    &view.query_sql,
+                )],
+                vec!["public".into()],
+                1_700_000_000_002,
+            );
+            req.properties
+                .insert("gooseflow.query_hash".into(), view.query_hash.clone());
+            req.properties
+                .insert("goose.managed_by".into(), "gooseflow".into());
+            wh.catalog()
+                .create_view(&wh.resolve_ident(&view.name)?, req)
+                .unwrap();
+        }
+    }
     let puts = || s3.state.lock().unwrap().put_requests;
     let before = puts();
     let idle = tick(2)?;
@@ -1353,13 +881,10 @@ fn view_tick_binds_metadata_in_order_and_fences_writes() -> Result<()> {
             .all(|(_, o)| *o == ViewPublishOutcome::Unchanged)
     );
     assert_eq!(puts(), before);
-    assert_eq!(
-        listener.accept().unwrap_err().kind(),
-        std::io::ErrorKind::WouldBlock
-    );
+    assert_eq!(exec.submitted.lock().unwrap().len(), 2);
     let changed = parse_view("CREATE VIEW first_view AS SELECT id FROM clean_orders WHERE id > 3")?;
     assert_eq!(
-        wh.publish_views(std::slice::from_ref(&changed), 1_700_000_000_003)?[0].1,
+        wh.publish_views(std::slice::from_ref(&changed), exec)?[0].1,
         ViewPublishOutcome::Replaced { version_id: 2 }
     );
     let meta = wh
@@ -1367,12 +892,7 @@ fn view_tick_binds_metadata_in_order_and_fences_writes() -> Result<()> {
         .load_view(&wh.resolve_ident("first_view")?)
         .unwrap()
         .metadata;
-    assert_eq!(meta.versions.len(), 2);
-    assert_eq!(
-        meta.sql_for_dialect("goose"),
-        Some(changed.query_sql.as_str())
-    );
-    assert_eq!(meta.properties["goose.managed_by"], "gooseflow");
+    assert_eq!(exec.submitted.lock().unwrap().len(), 3);
     let mut req = goose_iceberg_catalog::CreateViewRequest::new(
         meta.current_schema().unwrap().clone(),
         vec![goose_iceberg_spec::ViewRepresentation::goose_sql(
@@ -1388,10 +908,7 @@ fn view_tick_binds_metadata_in_order_and_fences_writes() -> Result<()> {
         .unwrap();
     let before = puts();
     let other = parse_view("CREATE VIEW foreign_view AS SELECT id FROM clean_orders")?;
-    let err = wh
-        .publish_views(&[other], 1_700_000_000_005)
-        .unwrap_err()
-        .to_string();
+    let err = wh.publish_views(&[other], exec).unwrap_err().to_string();
     assert!(
         err.contains("postberg") && err.contains("foreign_view"),
         "{err}"

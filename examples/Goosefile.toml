@@ -12,18 +12,10 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-[package]
-edition = "2024"
-license-file = "../../LICENSE"
-name = "const-random"
-publish = false
-version = "0.1.20"
+[defaults]
+use = "lake"
 
-[lib]
-proc-macro = true
-
-[dependencies]
-getrandom = "0.4"
-
-[lints]
-workspace = true
+[catalogs.lake]
+read_only = false
+type = "iceberg"
+uri = "./warehouse"

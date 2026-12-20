@@ -107,7 +107,8 @@ fn spawn_live_goose_serve(goose_bin: &Path, warehouse_dir: &Path) -> LiveGooseSe
             "serve",
             "--http",
             &addr,
-            "--insecure-no-auth",
+            "--token",
+            "local-test-token",
             "--no-config",
             "--allow-local-paths",
         ])
@@ -139,7 +140,10 @@ fn run_sql_on_server(client: &HttpFlockClient, sql: &str) -> usize {
         .submit_and_wait(&FlockJobRequest {
             sql: sql.to_owned(),
             wait_ms: Some(5_000),
-            timeout_ms: Some(60_000),
+            limits: gooseflow_flock::JobLimits {
+                timeout_ms: Some(60_000),
+                ..Default::default()
+            },
             ..Default::default()
         })
         .unwrap_or_else(|e| panic!("SQL failed `{sql}`: {e}"));
@@ -188,12 +192,11 @@ fn live_goose_serve_multihop_checked_compaction_and_overwrite() -> Result<()> {
     let dir = tempfile::tempdir().unwrap();
     let wh_dir = dir.path().join("warehouse");
     let srv = spawn_live_goose_serve(&goose_bin, &wh_dir);
-    let client = HttpFlockClient::new(FlockClientConfig::new(srv.endpoint.clone()))?;
-
-    // 1. Validate real examples/Goosefile against live `/api/v1/workspaces/validate`!
-    let goosefile_dsl = std::fs::read_to_string(workspace_root().join("examples/Goosefile"))
-        .expect("read examples/Goosefile");
-    let _declarations = client.validate_workspace(&goosefile_dsl)?;
+    let client = HttpFlockClient::new({
+        let mut cfg = FlockClientConfig::new(srv.endpoint.clone());
+        cfg.bearer_token = Some("local-test-token".into());
+        cfg
+    })?;
 
     // 2. Seed base Iceberg table `orders`
     run_sql_on_server(
@@ -215,7 +218,11 @@ fn live_goose_serve_multihop_checked_compaction_and_overwrite() -> Result<()> {
         warehouse_root: Some(wh_dir.clone()),
     };
     let controller = FlockController::new(CascadeOrchestrator {
-        executor: HttpFlockClient::new(FlockClientConfig::new(srv.endpoint.clone()))?,
+        executor: HttpFlockClient::new({
+            let mut cfg = FlockClientConfig::new(srv.endpoint.clone());
+            cfg.bearer_token = Some("local-test-token".into());
+            cfg
+        })?,
         tenant_map: TenantPriorityMap::default(),
         workspace_dsl: None,
     })
@@ -395,12 +402,16 @@ fn live_goose_serve_examples_cli_end_to_end() -> Result<()> {
     let ex_dir = dir.path().join("examples");
     let wh_dir = ex_dir.join("warehouse");
     std::fs::create_dir_all(&wh_dir).unwrap();
-    for file in ["models.sql", "warehouse.json", "Goosefile", "scenario.json"] {
+    for file in ["models.sql", "Goosefile.toml", "scenario.json"] {
         std::fs::copy(root.join("examples").join(file), ex_dir.join(file)).unwrap();
     }
 
     let srv = spawn_live_goose_serve(&goose_bin, &wh_dir);
-    let client = HttpFlockClient::new(FlockClientConfig::new(srv.endpoint.clone()))?;
+    let client = HttpFlockClient::new({
+        let mut cfg = FlockClientConfig::new(srv.endpoint.clone());
+        cfg.bearer_token = Some("local-test-token".into());
+        cfg
+    })?;
     run_sql_on_server(
         &client,
         "CREATE TABLE orders USING ICEBERG AS \
@@ -411,6 +422,7 @@ fn live_goose_serve_examples_cli_end_to_end() -> Result<()> {
     let state_path = dir.path().join("state.json");
     let run_gf = |args: &[&str]| -> serde_json::Value {
         let out = Command::new(&gf_bin)
+            .env("GOOSE_TOKEN", "local-test-token")
             .args(args)
             .output()
             .expect("invoke gooseflow CLI");
@@ -425,15 +437,13 @@ fn live_goose_serve_examples_cli_end_to_end() -> Result<()> {
     };
 
     let models = ex_dir.join("models.sql");
-    let wh_cfg = ex_dir.join("warehouse.json");
-    let goosefile = ex_dir.join("Goosefile");
+    let goosefile = ex_dir.join("Goosefile.toml");
     let scenario = ex_dir.join("scenario.json");
 
     let val = run_gf(&[
-        "flock",
         "validate",
         models.to_str().unwrap(),
-        "--goosefile",
+        "--workspace",
         goosefile.to_str().unwrap(),
         "--endpoint",
         &srv.endpoint,
@@ -441,11 +451,10 @@ fn live_goose_serve_examples_cli_end_to_end() -> Result<()> {
     assert_eq!(val["valid"].as_bool(), Some(true));
 
     let up = run_gf(&[
-        "flock",
         "up",
         models.to_str().unwrap(),
-        "--warehouse",
-        wh_cfg.to_str().unwrap(),
+        "--workspace",
+        goosefile.to_str().unwrap(),
         "--catalog-state",
         state_path.to_str().unwrap(),
         "--endpoint",
@@ -459,15 +468,15 @@ fn live_goose_serve_examples_cli_end_to_end() -> Result<()> {
         "INSERT INTO orders SELECT CAST(3 AS BIGINT) AS id, CAST(20 AS BIGINT) AS uid, CAST(250 AS BIGINT) AS amt",
     );
     let ctrl = run_gf(&[
-        "flock",
-        "control",
+        "up",
         models.to_str().unwrap(),
-        "--warehouse",
-        wh_cfg.to_str().unwrap(),
+        "--workspace",
+        goosefile.to_str().unwrap(),
         "--catalog-state",
         state_path.to_str().unwrap(),
         "--endpoint",
         &srv.endpoint,
+        "--watch",
         "--once",
         "--force",
     ]);
@@ -491,16 +500,14 @@ fn live_goose_serve_examples_cli_end_to_end() -> Result<()> {
 
     // Operator interventions & offline simulation
     let _ = run_gf(&[
-        "flock",
         "status",
         models.to_str().unwrap(),
-        "--warehouse",
-        wh_cfg.to_str().unwrap(),
+        "--workspace",
+        goosefile.to_str().unwrap(),
         "--catalog-state",
         state_path.to_str().unwrap(),
     ]);
     let _ = run_gf(&[
-        "flock",
         "pause",
         models.to_str().unwrap(),
         "clean_orders",
@@ -510,7 +517,6 @@ fn live_goose_serve_examples_cli_end_to_end() -> Result<()> {
         state_path.to_str().unwrap(),
     ]);
     let _ = run_gf(&[
-        "flock",
         "recompute",
         models.to_str().unwrap(),
         "clean_orders",
@@ -519,7 +525,6 @@ fn live_goose_serve_examples_cli_end_to_end() -> Result<()> {
         state_path.to_str().unwrap(),
     ]);
     let _ = run_gf(&[
-        "flock",
         "resume",
         models.to_str().unwrap(),
         "clean_orders",

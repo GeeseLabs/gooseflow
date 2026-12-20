@@ -45,21 +45,25 @@ cargo install --path crates/gooseflow-cli
 
 ## Flock Client CLI
 
-GooseFlow is a lightweight **Flock Client** that parses declarative `CREATE FLOW TABLE` SQL models, plans cascading Flow Table waves with diamond-consistent root cuts and `DOWNSTREAM` freshness/priority inheritance, rewrites incremental signed Z-set deltas, and dispatches execution to `goose serve` (`/api/v1/jobs`). It shares GooseDB's **`Goosefile.toml`** (`[auth.*]`, `[catalogs.*]`, `[defaults].use`) for both **local Iceberg warehouses** and **serverless S3-CAS (`iceberg-s3`) catalogs** powered by `GeeseLabs/goose-iceberg`, and reads Flock server connections from **`client.toml`** (`$XDG_CONFIG_HOME/goose/client.toml` or `--client-config`).
+GooseFlow is a lightweight **Flock Client** that parses declarative `CREATE FLOW TABLE` SQL models, plans cascading Flow Table waves with diamond-consistent root cuts and `DOWNSTREAM` freshness/priority inheritance, rewrites incremental signed Z-set deltas, and dispatches execution to `goose serve` (`/api/v1/jobs`). It shares GooseDB's **`Goosefile.toml`** (`[auth.*]`, `[catalogs.*]`, `[defaults].use`) for both **local Iceberg warehouses** and **serverless S3-CAS (`iceberg-s3`) catalogs** powered by `GeeseLabs/goose-iceberg`, and reads Flock server connections from **`config.toml`** (`$XDG_CONFIG_HOME/goose/config.toml` or `GOOSE_CONFIG`).
 
 ```text
-gooseflow flock validate examples/iceberg-s3/models.sql --goosefile examples/iceberg-s3/Goosefile.toml
-gooseflow flock plan examples/iceberg-s3/models.sql --goosefile examples/iceberg-s3/Goosefile.toml
-gooseflow flock up examples/iceberg-s3/models.sql --goosefile examples/iceberg-s3/Goosefile.toml --client-config examples/iceberg-s3/client.toml --connection local --catalog-state state.json
-gooseflow flock control examples/iceberg-s3/models.sql --goosefile examples/iceberg-s3/Goosefile.toml --client-config examples/iceberg-s3/client.toml --connection local --catalog-state state.json --once
-gooseflow flock status examples/iceberg-s3/models.sql --goosefile examples/iceberg-s3/Goosefile.toml --catalog-state state.json
-gooseflow flock pause examples/models.sql clean_orders --reason maintenance --catalog-state state.json
-gooseflow flock recompute examples/models.sql clean_orders --cascade --catalog-state state.json
-gooseflow flock resume examples/models.sql clean_orders --catalog-state state.json
+gooseflow validate examples/iceberg-s3/models.sql --workspace examples/iceberg-s3/Goosefile.toml
+gooseflow plan examples/iceberg-s3/models.sql --workspace examples/iceberg-s3/Goosefile.toml
+gooseflow up examples/iceberg-s3/models.sql --workspace examples/iceberg-s3/Goosefile.toml --connection local --catalog-state state.json
+gooseflow up examples/iceberg-s3/models.sql --watch --workspace examples/iceberg-s3/Goosefile.toml --connection local --catalog-state state.json --once
+gooseflow status examples/iceberg-s3/models.sql --workspace examples/iceberg-s3/Goosefile.toml --catalog-state state.json
+gooseflow pause examples/models.sql clean_orders --reason maintenance --catalog-state state.json
+gooseflow recompute examples/models.sql clean_orders --cascade --catalog-state state.json
+gooseflow resume examples/models.sql clean_orders --catalog-state state.json
 gooseflow simulate examples/scenario.json
 ```
 
-All commands emit structured JSON to stdout and diagnostics to stderr. Run `gooseflow --help`, `gooseflow --version`, or `gooseflow flock <subcommand> --help` for full flag details. See [examples/README.md](examples/README.md) for a local `goose serve` walkthrough, or [examples/iceberg-s3/README.md](examples/iceberg-s3/README.md) for the serverless `PostgreSQL 16 -> Postberg (iceberg-s3) -> GooseFlow -> GooseDB` end-to-end guide.
+Choose a workspace with `-w` or `GOOSE_WORKSPACE` and an overlay with `--profile` or `GOOSE_PROFILE`. Set `GOOSE_CONFIG=examples/iceberg-s3/config.toml` for the named connection above. Mount the workspace on the server. Jobs never upload it. Use `--tenant` only with a gateway that requires a tenant header.
+
+Without a configured endpoint or named connection, `up` starts `goose serve` on loopback when a job is due. Set `GOOSE_BIN` to override the executable. Idle ticks and offline validation need no server.
+
+All commands emit structured JSON to stdout and diagnostics to stderr. Run `gooseflow --help`, `gooseflow --version`, or `gooseflow <subcommand> --help` for full flag details. See [examples/README.md](examples/README.md) for a local `goose serve` walkthrough, or [examples/iceberg-s3/README.md](examples/iceberg-s3/README.md) for the serverless `PostgreSQL 16 -> Postberg (iceberg-s3) -> GooseFlow -> GooseDB` end-to-end guide.
 
 ### Declarative Flow Tables & Pre-Publication Quality Checks
 

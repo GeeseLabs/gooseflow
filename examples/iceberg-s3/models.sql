@@ -1,5 +1,5 @@
 -- Serverless S3-CAS (`iceberg-s3`) Flow Table DAG consuming a Postberg CDC table.
--- Pairs with examples/iceberg-s3/Goosefile.toml and examples/iceberg-s3/client.toml.
+-- Pairs with examples/iceberg-s3/Goosefile.toml and examples/iceberg-s3/config.toml.
 
 CREATE FLOW TABLE lake.public.clean_orders
   FRESHNESS = DOWNSTREAM

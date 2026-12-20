@@ -479,7 +479,6 @@ pub fn parse_dynamic_table(statement: &str) -> Result<FlowTableModel> {
 }
 
 /// Parse a single `CREATE [OR REPLACE] FLOW TABLE ... AS <SELECT>` statement
-/// (also accepts legacy `DYNAMIC TABLE` / `TARGET_LAG` aliases).
 pub fn parse_flow_table(statement: &str) -> Result<FlowTableModel> {
     let cleaned = strip_sql_comments(statement);
     let s = cleaned.trim().trim_end_matches(';').trim();
@@ -497,7 +496,7 @@ pub fn parse_flow_table(statement: &str) -> Result<FlowTableModel> {
         pos += 1;
         expect_kw(&tokens, &mut pos, "REPLACE")?;
     }
-    if peek_kw(&tokens, pos, "FLOW") || peek_kw(&tokens, pos, "DYNAMIC") {
+    if peek_kw(&tokens, pos, "FLOW") {
         pos += 1;
     } else {
         bail!(FlockError::new(format!(
@@ -571,7 +570,7 @@ pub fn parse_flow_table(statement: &str) -> Result<FlowTableModel> {
                     on_failure,
                 });
             }
-            "FRESHNESS" | "TARGET_LAG" => {
+            "FRESHNESS" => {
                 pos += 1;
                 expect_token(&tokens, &mut pos, "=")?;
                 let raw = tokens
@@ -849,7 +848,7 @@ fn classify_statement_kind(stmt: &str) -> Result<StatementKind> {
     let kind = words.get(idx).copied().unwrap_or("<eof>");
     if kind.eq_ignore_ascii_case("VIEW") {
         Ok(StatementKind::View)
-    } else if kind.eq_ignore_ascii_case("FLOW") || kind.eq_ignore_ascii_case("DYNAMIC") {
+    } else if kind.eq_ignore_ascii_case("FLOW") {
         Ok(StatementKind::FlowTable)
     } else if kind.eq_ignore_ascii_case("TEMP") || kind.eq_ignore_ascii_case("TEMPORARY") {
         bail!(FlockError::new(format!(

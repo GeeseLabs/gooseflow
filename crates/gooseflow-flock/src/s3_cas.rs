@@ -615,12 +615,6 @@ impl S3CasWarehouse {
     }
 }
 
-/// A locally bound schema and the controller's tick clock.
-pub struct ViewPublishSpec {
-    pub schema: goose_iceberg_spec::Schema,
-    pub timestamp_ms: i64,
-}
-
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ViewPublishOutcome {
     Created,
@@ -629,136 +623,99 @@ pub enum ViewPublishOutcome {
 }
 
 impl S3CasWarehouse {
-    pub fn publish_view(
-        &self,
-        view: &crate::ViewModel,
-        spec: ViewPublishSpec,
-    ) -> Result<ViewPublishOutcome> {
-        use goose_iceberg_catalog::CatalogError;
-        use goose_iceberg_catalog::CreateViewRequest;
-        use goose_iceberg_catalog::ReplaceViewRequest;
-        use goose_iceberg_spec::DEFAULT_SQL_DIALECT;
-        use goose_iceberg_spec::ViewRepresentation;
-        let ident = self.resolve_ident(&view.name)?;
-        let namespace = ident.namespace.levels().to_vec();
-        let sql = view.query_sql.trim();
-        let reps = vec![ViewRepresentation::goose_sql(sql)];
-        let owner = (
-            MANAGED_BY_PROPERTY.to_owned(),
-            MANAGED_BY_GOOSEFLOW.to_owned(),
-        );
-        let loaded = match self.catalog.load_view(&ident) {
-            Ok(v) => v,
-            Err(e)
-                if matches!(
-                    e.downcast_ref::<CatalogError>(),
-                    Some(CatalogError::NotFound(_))
-                ) =>
-            {
-                let mut req =
-                    CreateViewRequest::new(spec.schema, reps, namespace, spec.timestamp_ms);
-                req.default_catalog = self.catalog_alias.clone();
-                req.properties.insert(owner.0, owner.1);
-                self.catalog
-                    .create_view(&ident, req)
-                    .map_err(|e| FlockError::new(format!("creating view {ident}: {e:#}")))?;
-                return Ok(ViewPublishOutcome::Created);
-            }
-            Err(e) => bail!(FlockError::new(format!("loading view {ident}: {e:#}"))),
-        };
-        let meta = loaded.metadata;
-        let prior = meta
-            .properties
-            .get(MANAGED_BY_PROPERTY)
-            .map(String::as_str)
-            .unwrap_or_default();
-        ensure!(
-            prior.trim().is_empty() || prior == MANAGED_BY_GOOSEFLOW,
-            FlockError::new(format!("view {ident} managed by {prior}"))
-        );
-        let current = meta
-            .current_version()
-            .map_err(|e| FlockError::new(format!("view {ident}: {e}")))?;
-        if prior == MANAGED_BY_GOOSEFLOW
-            && meta.sql_for_dialect(DEFAULT_SQL_DIALECT).map(str::trim) == Some(sql)
-            && current.default_catalog == self.catalog_alias
-            && current.default_namespace == namespace
-            && meta
-                .current_schema()
-                .is_ok_and(|s| s.same_structure(&spec.schema))
-        {
-            return Ok(ViewPublishOutcome::Unchanged);
-        }
-        let mut req = ReplaceViewRequest::new(spec.schema, reps, namespace, spec.timestamp_ms);
-        req.expected_etag = Some(
-            loaded
-                .etag
-                .ok_or_raise(|| FlockError::new(format!("missing ETag for {ident}")))?,
-        );
-        req.default_catalog = self.catalog_alias.clone();
-        let mut props = meta.properties;
-        props.insert(owner.0, owner.1);
-        req.properties = Some(props);
-        let replaced = self
-            .catalog
-            .replace_view(&ident, req)
-            .map_err(|e| FlockError::new(format!("replacing view {ident}: {e:#}")))?;
-        Ok(ViewPublishOutcome::Replaced {
-            version_id: replaced.metadata.current_version_id,
-        })
-    }
-
-    /// Register schema-only sources. Binding never opens a data file or submits a job.
     pub fn publish_views(
         &self,
         views: &[crate::ViewModel],
-        timestamp_ms: i64,
+        executor: &impl crate::FlockExecutor,
     ) -> Result<Vec<(String, ViewPublishOutcome)>> {
-        use goose_iceberg_spec::Field;
-        use goose_iceberg_spec::Schema;
-        use goose_io::iceberg::metadata::iceberg_schema_to_ir;
-        use goose_io::iceberg::metadata::ir_type_to_iceberg;
-        let mut ctx = goose_dataframe::SessionContext::new();
-        let mut known = std::collections::BTreeSet::new();
-        let mut out = Vec::new();
-        for view in views {
-            for table in view.source_names() {
-                if known.insert(table.to_ascii_lowercase()) {
-                    let loaded = self
-                        .catalog
-                        .load_table(&self.resolve_ident(&table)?)
-                        .map_err(|e| {
-                            FlockError::new(format!("loading schema of {table}: {e:#}"))
-                        })?;
-                    let ice = serde_json::from_value(loaded.metadata.schema().clone())
-                        .or_raise(|| FlockError::new(format!("reading schema of {table}")))?;
-                    let (schema, _) = iceberg_schema_to_ir(&ice)
-                        .or_raise(|| FlockError::new(format!("binding source {table}")))?;
-                    ctx.register_memory(table, schema, vec![]);
-                }
-            }
-            let schema = ctx
-                .query_logical_plan(&view.query_sql)
-                .or_raise(|| FlockError::new(format!("binding view {}", view.name)))?
-                .schema();
-            let mut fields = Vec::new();
-            for (i, col) in schema.fields.iter().enumerate() {
-                let ty = ir_type_to_iceberg(&col.data_type).or_raise(|| {
-                    FlockError::new(format!("view {} column {}", view.name, col.name))
-                })?;
-                fields.push(Field::new((i + 1) as i32, &col.name, ty, !col.nullable));
-            }
-            let result = self.publish_view(
-                view,
-                ViewPublishSpec {
-                    schema: Schema::new(0, fields),
-                    timestamp_ms,
-                },
-            )?;
-            known.insert(view.name.to_ascii_lowercase());
-            ctx.register_memory(&view.name, schema, vec![]);
-            out.push((view.name.clone(), result));
-        }
-        Ok(out)
+        publish(
+            self.catalog.as_ref(),
+            self.catalog_alias.as_deref(),
+            |name| self.resolve_ident(name),
+            views,
+            executor,
+        )
     }
+}
+
+pub(crate) fn publish_local(
+    root: &std::path::Path,
+    scope: Option<&(String, String)>,
+    views: &[crate::ViewModel],
+    executor: &impl crate::FlockExecutor,
+) -> Result<Vec<(String, ViewPublishOutcome)>> {
+    let catalog = goose_iceberg_catalog::LocalCatalog::new(root)
+        .map_err(|e| FlockError::new(format!("opening local view catalog: {e}")))?;
+    let alias = scope.map(|(alias, _)| alias.as_str());
+    let ns = parse_namespace_str(scope.map_or("main", |(_, ns)| ns.as_str()))?;
+    publish(
+        &catalog,
+        alias,
+        |name| parse_s3_cas_table_ident(name, &ns, alias),
+        views,
+        executor,
+    )
+}
+
+fn publish(
+    catalog: &dyn goose_iceberg_catalog::ViewCatalog,
+    alias: Option<&str>,
+    resolve: impl Fn(&str) -> Result<TableIdent>,
+    views: &[crate::ViewModel],
+    executor: &impl crate::FlockExecutor,
+) -> Result<Vec<(String, ViewPublishOutcome)>> {
+    use goose_iceberg_catalog::CatalogError;
+    views
+        .iter()
+        .map(|view| {
+            let ident = resolve(&view.name)?;
+            let outcome = match catalog.load_view(&ident) {
+                Ok(v) => {
+                    let props = &v.metadata.properties;
+                    if let Some(owner) = props.get(MANAGED_BY_PROPERTY) {
+                        ensure!(
+                            owner.trim().is_empty() || owner == MANAGED_BY_GOOSEFLOW,
+                            FlockError::new(format!("view {ident} managed by {owner}"))
+                        );
+                    }
+                    if props.get("gooseflow.query_hash") == Some(&view.query_hash) {
+                        return Ok((view.name.clone(), ViewPublishOutcome::Unchanged));
+                    }
+                    ViewPublishOutcome::Replaced {
+                        version_id: v.metadata.current_version_id + 1,
+                    }
+                }
+                Err(e)
+                    if matches!(
+                        e.downcast_ref::<CatalogError>(),
+                        Some(CatalogError::NotFound(_))
+                    ) =>
+                {
+                    ViewPublishOutcome::Created
+                }
+                Err(e) => bail!(FlockError::new(format!("loading view {ident}: {e:#}"))),
+            };
+            let name = alias
+                .into_iter()
+                .chain(ident.namespace.levels().iter().map(String::as_str))
+                .chain(std::iter::once(ident.name.as_str()))
+                .map(|part| format!(r#""{}""#, part.replace('"', r#""""#)))
+                .collect::<Vec<_>>()
+                .join(".");
+            let sql = format!(
+                "CREATE OR REPLACE VIEW {name} WITH ('gooseflow.query_hash' = '{}') AS {}",
+                view.query_hash.replace(char::from(39), "''"),
+                view.query_sql.trim()
+            );
+            let job = executor.submit_and_wait(&crate::FlockJobRequest {
+                sql,
+                ..Default::default()
+            })?;
+            ensure!(
+                job.state == crate::FlockJobState::Succeeded,
+                FlockError::new(format!("publishing view {ident} failed: {:?}", job.error))
+            );
+            Ok((view.name.clone(), outcome))
+        })
+        .collect()
 }

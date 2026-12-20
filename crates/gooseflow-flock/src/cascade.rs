@@ -1945,11 +1945,11 @@ impl<E: FlockExecutor> CascadeOrchestrator<E> {
             sql: publish_sql,
             tenant_id: Some(tenant_id),
             idempotency_key: Some(format!("{base_idempotency_key}:publish")),
-            workspace: self.workspace_dsl.clone(),
             wait_ms: Some(5_000),
-            timeout_ms: Some(300_000),
-            memory_limit: None,
-            max_scan_bytes: None,
+            limits: crate::JobLimits {
+                timeout_ms: Some(300_000),
+                ..Default::default()
+            },
             result_mode: None,
             inputs: BTreeMap::from([("gf_candidate".to_owned(), candidate.job_id.clone())]),
         };
@@ -2167,11 +2167,11 @@ impl<E: FlockExecutor> CascadeOrchestrator<E> {
                         sql: direct_sql,
                         tenant_id: Some(tenant_id),
                         idempotency_key: Some(format!("{idempotency_key}:publish")),
-                        workspace: self.workspace_dsl.clone(),
                         wait_ms: Some(5_000),
-                        timeout_ms: Some(300_000),
-                        memory_limit: None,
-                        max_scan_bytes: None,
+                        limits: crate::JobLimits {
+                            timeout_ms: Some(300_000),
+                            ..Default::default()
+                        },
                         result_mode: None,
                         inputs: BTreeMap::new(),
                     };
@@ -2266,11 +2266,11 @@ impl<E: FlockExecutor> CascadeOrchestrator<E> {
                 sql: resolved_sql,
                 tenant_id: Some(tenant_id),
                 idempotency_key: Some(idempotency_key.clone()),
-                workspace: self.workspace_dsl.clone(),
                 wait_ms: Some(5_000),
-                timeout_ms: Some(300_000),
-                memory_limit: None,
-                max_scan_bytes: None,
+                limits: crate::JobLimits {
+                    timeout_ms: Some(300_000),
+                    ..Default::default()
+                },
                 result_mode: None,
                 inputs: BTreeMap::new(),
             };

@@ -85,25 +85,34 @@ impl FlockClientConfig {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct FlockJobRequest {
-    /// Manager identity for writes submitted to Flock.
-    #[serde(default = "gooseflow_origin", skip_serializing_if = "Option::is_none")]
-    pub write_origin: Option<String>,
-    pub sql: String,
-    /// Sent via `X-Tenant-Id` HTTP header (never inside JSON body).
-    #[serde(skip)]
-    pub tenant_id: Option<String>,
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct JobLimits {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub memory_limit: Option<u64>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub idempotency_key: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub timeout_ms: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub max_scan_bytes: Option<u64>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ManagedOrigin {
+    pub managed: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FlockJobRequest {
+    /// Manager identity for writes submitted to Flock.
+    #[serde(default = "gooseflow_origin", skip_serializing_if = "Option::is_none")]
+    pub write_origin: Option<ManagedOrigin>,
+    pub sql: String,
+    /// Scheduler hint only. Gateway tenancy is configured separately.
+    #[serde(skip)]
+    pub tenant_id: Option<String>,
+    #[serde(default)]
+    pub limits: JobLimits,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub workspace: Option<String>,
+    pub idempotency_key: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub wait_ms: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -113,8 +122,10 @@ pub struct FlockJobRequest {
     pub inputs: BTreeMap<String, String>,
 }
 
-pub(crate) fn gooseflow_origin() -> Option<String> {
-    Some(goose_iceberg_catalog::MANAGED_BY_GOOSEFLOW.to_owned())
+pub(crate) fn gooseflow_origin() -> Option<ManagedOrigin> {
+    Some(ManagedOrigin {
+        managed: goose_iceberg_catalog::MANAGED_BY_GOOSEFLOW.to_owned(),
+    })
 }
 
 impl Default for FlockJobRequest {
@@ -123,11 +134,8 @@ impl Default for FlockJobRequest {
             write_origin: gooseflow_origin(),
             sql: String::new(),
             tenant_id: None,
-            memory_limit: None,
+            limits: JobLimits::default(),
             idempotency_key: None,
-            timeout_ms: None,
-            max_scan_bytes: None,
-            workspace: None,
             wait_ms: None,
             result_mode: None,
             inputs: BTreeMap::new(),
@@ -264,6 +272,8 @@ pub trait FlockExecutor {
 pub struct HttpFlockClient {
     config: FlockClientConfig,
     authority: String,
+    tenant: Option<String>,
+    coordinators: Mutex<BTreeMap<String, String>>,
 }
 
 impl HttpFlockClient {
@@ -281,33 +291,42 @@ impl HttpFlockClient {
                 config.endpoint
             ))
         );
-        Ok(Self { config, authority })
+        Ok(Self {
+            config,
+            authority,
+            tenant: None,
+            coordinators: Mutex::default(),
+        })
     }
 
-    pub fn validate_workspace(&self, workspace_dsl: &str) -> Result<usize> {
-        let body = serde_json::to_vec(workspace_dsl)
-            .or_raise(|| FlockError::new("serializing Goosefile workspace DSL"))?;
-        let (status, resp) =
-            self.request("POST", "/api/v1/workspaces/validate", None, Some(&body))?;
-        ensure!(
-            status == 200,
-            FlockError::new(format!(
-                "Flock validate-workspace failed ({status}): {}",
-                String::from_utf8_lossy(&resp)
-            ))
-        );
-        let v: serde_json::Value = serde_json::from_slice(&resp)
-            .or_raise(|| FlockError::new("parsing validate-workspace response JSON"))?;
-        Ok(v["declarations"].as_u64().unwrap_or(0) as usize)
+    pub fn with_tenant(mut self, tenant: Option<String>) -> Self {
+        self.tenant = tenant;
+        self
+    }
+
+    fn routes(&self) -> std::sync::MutexGuard<'_, BTreeMap<String, String>> {
+        self.coordinators
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
     fn request(
         &self,
         method: &str,
         path: &str,
-        tenant_id: Option<&str>,
+        job: Option<&str>,
         body: Option<&[u8]>,
-    ) -> Result<(u16, Vec<u8>)> {
+    ) -> Result<(u16, Vec<u8>, Option<String>)> {
+        ensure!(
+            !path.contains(['\r', '\n'])
+                && !self.authority.contains(['\r', '\n'])
+                && self
+                    .tenant
+                    .iter()
+                    .chain(self.config.bearer_token.iter())
+                    .all(|v| !v.contains(['\r', '\n'])),
+            FlockError::new("invalid HTTP parameter")
+        );
         let mut stream = TcpStream::connect(&self.authority).or_raise(|| {
             FlockError::new(format!("connect to Flock endpoint {}", self.authority))
         })?;
@@ -327,8 +346,13 @@ impl HttpFlockClient {
         if body.is_some() {
             head.push_str("Content-Type: application/json\r\n");
         }
-        if let Some(tid) = tenant_id {
-            head.push_str(&format!("X-Tenant-Id: {tid}\r\n"));
+        if let Some(id) = job
+            && let Some(route) = self.routes().get(id)
+        {
+            head.push_str(&format!("X-Goose-Coordinator-Id: {route}\r\n"));
+        }
+        if let Some(tid) = &self.tenant {
+            head.push_str(&format!("X-Goose-Tenant: {tid}\r\n"));
         }
         if let Some(tok) = &self.config.bearer_token {
             head.push_str(&format!("Authorization: Bearer {tok}\r\n"));
@@ -348,6 +372,7 @@ impl HttpFlockClient {
         let mut header_end: Option<usize> = None;
         let mut content_length: Option<usize> = None;
         let mut is_chunked = false;
+        let mut coordinator = None;
         loop {
             let n = stream
                 .read(&mut buf)
@@ -370,7 +395,10 @@ impl HttpFlockClient {
                     .or_raise(|| FlockError::new("invalid UTF-8 in Flock HTTP response headers"))?;
                 for line in hdr.lines().skip(1) {
                     if let Some((k, v)) = line.split_once(':') {
-                        if k.trim().eq_ignore_ascii_case("content-length") {
+                        if k.trim().eq_ignore_ascii_case("x-goose-coordinator-id") {
+                            ensure!(!v.contains('\r'), FlockError::new("invalid coordinator"));
+                            coordinator = Some(v.trim().to_owned());
+                        } else if k.trim().eq_ignore_ascii_case("content-length") {
                             let cl = v.trim().parse::<usize>().or_raise(|| {
                                 FlockError::new(format!(
                                     "invalid Content-Length header `{}` from Flock",
@@ -434,7 +462,7 @@ impl HttpFlockClient {
         } else {
             raw[body_start..].to_vec()
         };
-        Ok((status, resp_body))
+        Ok((status, resp_body, coordinator))
     }
 }
 
@@ -498,12 +526,7 @@ impl FlockExecutor for HttpFlockClient {
     fn submit(&self, req: &FlockJobRequest) -> Result<FlockJobRecord> {
         let body =
             serde_json::to_vec(req).or_raise(|| FlockError::new("serializing FlockJobRequest"))?;
-        let (status, resp) = self.request(
-            "POST",
-            "/api/v1/jobs",
-            req.tenant_id.as_deref(),
-            Some(&body),
-        )?;
+        let (status, resp, route) = self.request("POST", "/api/v1/jobs", None, Some(&body))?;
         ensure!(
             status == 200 || status == 202,
             FlockError::new(format!(
@@ -511,12 +534,21 @@ impl FlockExecutor for HttpFlockClient {
                 String::from_utf8_lossy(&resp)
             ))
         );
-        decode_job(&resp)
+        let record = decode_job(&resp)?;
+        if let Some(route) = route
+            && !record.state.is_terminal()
+        {
+            self.routes().insert(record.job_id.clone(), route);
+        }
+        if record.state.is_terminal() {
+            self.routes().remove(&record.job_id);
+        }
+        Ok(record)
     }
 
-    fn poll(&self, job_id: &str, wait_ms: u64, tenant_id: Option<&str>) -> Result<FlockJobRecord> {
+    fn poll(&self, job_id: &str, wait_ms: u64, _tenant_id: Option<&str>) -> Result<FlockJobRecord> {
         let path = format!("/api/v1/jobs/{job_id}?wait_ms={wait_ms}");
-        let (status, resp) = self.request("GET", &path, tenant_id, None)?;
+        let (status, resp, _) = self.request("GET", &path, Some(job_id), None)?;
         ensure!(
             status == 200,
             FlockError::new(format!(
@@ -532,12 +564,15 @@ impl FlockExecutor for HttpFlockClient {
                 record.job_id
             ))
         );
+        if record.state.is_terminal() {
+            self.routes().remove(&record.job_id);
+        }
         Ok(record)
     }
 
-    fn cancel(&self, job_id: &str, tenant_id: Option<&str>) -> Result<FlockJobRecord> {
-        let path = format!("/api/v1/jobs/{job_id}/cancel");
-        let (status, resp) = self.request("POST", &path, tenant_id, None)?;
+    fn cancel(&self, job_id: &str, _tenant_id: Option<&str>) -> Result<FlockJobRecord> {
+        let path = format!("/api/v1/jobs/{job_id}");
+        let (status, resp, _) = self.request("DELETE", &path, Some(job_id), None)?;
         ensure!(
             status == 200,
             FlockError::new(format!(
@@ -545,7 +580,15 @@ impl FlockExecutor for HttpFlockClient {
                 String::from_utf8_lossy(&resp)
             ))
         );
-        serde_json::from_slice(&resp).or_raise(|| FlockError::new("parsing Flock cancel response"))
+        let record = decode_job(&resp)?;
+        ensure!(
+            record.job_id == job_id,
+            FlockError::new("cancel job_id mismatch")
+        );
+        if record.state.is_terminal() {
+            self.routes().remove(&record.job_id);
+        }
+        Ok(record)
     }
 }
 

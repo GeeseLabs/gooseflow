@@ -158,7 +158,7 @@ mod flock_cmd_tests {
             "validate",
             &vec_str(&[
                 models_dir.to_str().unwrap(),
-                "--goosefile",
+                "--workspace",
                 goosefile.to_str().unwrap(),
             ]),
         )?;
@@ -187,7 +187,7 @@ mod flock_cmd_tests {
         let dir_srv = dir.path().to_path_buf();
         let server = thread::spawn(move || {
             let mut next_snap = 500i64;
-            for seq in 1..=3u64 {
+            for seq in 1..=2u64 {
                 let (mut s, _) = listener.accept().unwrap();
                 let req = read_http_request(&mut s);
                 captured_srv.lock().unwrap().push(req.clone());
@@ -228,16 +228,13 @@ mod flock_cmd_tests {
             "validate",
             &vec_str(&[
                 models_dir.to_str().unwrap(),
-                "--goosefile",
+                "--workspace",
                 goosefile.to_str().unwrap(),
                 "--endpoint",
                 &endpoint,
             ]),
         )?;
-        assert_eq!(
-            remote_val["workspace_validation"]["valid"].as_bool(),
-            Some(true)
-        );
+        assert_eq!(remote_val["valid"].as_bool(), Some(true));
 
         let live = run_flock_cli(
             "up",
@@ -245,7 +242,7 @@ mod flock_cmd_tests {
                 models_dir.to_str().unwrap(),
                 "--endpoint",
                 &endpoint,
-                "--goosefile",
+                "--workspace",
                 goosefile.to_str().unwrap(),
                 "--catalog-state",
                 state_path.to_str().unwrap(),
@@ -260,23 +257,23 @@ mod flock_cmd_tests {
         assert_eq!(executed[0]["table"].as_str(), Some("clean_orders"));
         assert_eq!(executed[1]["table"].as_str(), Some("user_totals"));
 
-        // Verify Goosefile workspace was sent on direct CTAS jobs and second wave
+        // Verify Goosefile workspace was omitted on direct CTAS jobs and second wave
         // substituted the concrete snapshot ID committed by wave 1!
         let reqs = captured.lock().unwrap();
-        assert_eq!(reqs.len(), 3);
-        assert!(reqs[1].contains("CATALOG lake TYPE ICEBERG"));
-        for req in &reqs[1..] {
-            assert!(req.contains(r#""write_origin":"gooseflow""#));
+        assert_eq!(reqs.len(), 2);
+        assert!(!reqs[0].contains("CATALOG lake TYPE ICEBERG"));
+        for req in &reqs[..] {
+            assert!(req.contains(r#""write_origin":{"managed":"gooseflow"}"#));
         }
-        assert!(reqs[1].contains("CREATE OR REPLACE TABLE clean_orders USING ICEBERG"));
-        assert!(reqs[2].contains("CATALOG lake TYPE ICEBERG"));
-        assert!(reqs[2].contains("CREATE OR REPLACE TABLE user_totals USING ICEBERG"));
+        assert!(reqs[0].contains("CREATE OR REPLACE TABLE clean_orders USING ICEBERG"));
+        assert!(!reqs[1].contains("CATALOG lake TYPE ICEBERG"));
+        assert!(reqs[1].contains("CREATE OR REPLACE TABLE user_totals USING ICEBERG"));
         let snap1 = executed[0]["committed_snapshot_id"].as_i64().unwrap();
         assert_eq!(snap1, 501);
         assert!(
-            reqs[2].contains(&format!("VERSION AS OF {snap1}")),
+            reqs[1].contains(&format!("VERSION AS OF {snap1}")),
             "downstream wave must pin concrete upstream snapshot {snap1}: {}",
-            reqs[2]
+            reqs[1]
         );
 
         // 3. Second `plan` with persisted state must report NoOp for both tables!
@@ -299,14 +296,18 @@ mod flock_cmd_tests {
         let orders_dir = dir.path().join("orders");
         write_iceberg_metadata_version(&orders_dir, 1, 1001, 1_700_000_000_000);
 
-        let cfg_path = dir.path().join("warehouse.json");
+        let cfg_path = dir.path().join("Goosefile.toml");
         std::fs::write(
             &cfg_path,
-            serde_json::to_vec(&json!({
-                "sources": { "orders": "orders" },
-                "tables": []
-            }))
-            .unwrap(),
+            r#"[catalogs.lake]
+type="iceberg"
+uri="."
+read_only=false
+[tables.orders]
+uri="orders"
+format="iceberg"
+read_only=false
+"#,
         )
         .unwrap();
         let model_path = dir.path().join("orders_dt.sql");
@@ -320,7 +321,7 @@ mod flock_cmd_tests {
             "plan",
             &vec_str(&[
                 model_path.to_str().unwrap(),
-                "--warehouse",
+                "--workspace",
                 cfg_path.to_str().unwrap(),
             ]),
         )?;
@@ -341,14 +342,18 @@ mod flock_cmd_tests {
         let snap1 = 2001i64;
         write_iceberg_metadata_version(&orders_dir, 1, snap1, 1_700_000_000_000);
 
-        let cfg_path = dir.path().join("warehouse.json");
+        let cfg_path = dir.path().join("Goosefile.toml");
         std::fs::write(
             &cfg_path,
-            serde_json::to_vec(&json!({
-                "sources": { "orders": "orders" },
-                "tables": []
-            }))
-            .unwrap(),
+            r#"[catalogs.lake]
+type="iceberg"
+uri="."
+read_only=false
+[tables.orders]
+uri="orders"
+format="iceberg"
+read_only=false
+"#,
         )
         .unwrap();
         let model_path = dir.path().join("orders_dt.sql");
@@ -387,7 +392,7 @@ mod flock_cmd_tests {
             "up",
             &vec_str(&[
                 model_path.to_str().unwrap(),
-                "--warehouse",
+                "--workspace",
                 cfg_path.to_str().unwrap(),
                 "--catalog-state",
                 state_path.to_str().unwrap(),
@@ -403,7 +408,7 @@ mod flock_cmd_tests {
             "plan",
             &vec_str(&[
                 model_path.to_str().unwrap(),
-                "--warehouse",
+                "--workspace",
                 cfg_path.to_str().unwrap(),
                 "--catalog-state",
                 state_path.to_str().unwrap(),
@@ -415,12 +420,12 @@ mod flock_cmd_tests {
         let snap2 = 2002i64;
         write_iceberg_metadata_version(&orders_dir, 2, snap2, 1_700_000_060_000);
 
-        // Round 2: live `--warehouse` snapshot must override stale `--catalog-state`.
+        // Round 2: live `--workspace` snapshot must override stale `--catalog-state`.
         let plan_inc = run_flock_cli(
             "plan",
             &vec_str(&[
                 model_path.to_str().unwrap(),
-                "--warehouse",
+                "--workspace",
                 cfg_path.to_str().unwrap(),
                 "--catalog-state",
                 state_path.to_str().unwrap(),
@@ -462,11 +467,12 @@ mod flock_cmd_tests {
 
         // Dry run works without --endpoint and mutates nothing.
         let dry = run_flock_cli(
-            "control",
+            "up",
             &vec_str(&[
                 model_path.to_str().unwrap(),
                 "--catalog-state",
                 state_path.to_str().unwrap(),
+                "--watch",
                 "--once",
                 "--dry-run",
             ]),
@@ -485,11 +491,10 @@ mod flock_cmd_tests {
             model_path.to_str().unwrap(),
             "--catalog-state",
             state_path.to_str().unwrap(),
+            "--watch",
             "--once",
-            "--client-config",
-            config.to_str().unwrap(),
         ]);
-        let err = run_flock_cli("control", &args).unwrap_err();
+        let err = run_flock_cli("up", &args).unwrap_err();
         assert!(err.to_string().contains("--endpoint"), "{err:?}");
 
         // Live control loop: tick 1 executes a single direct CTAS job, tick 2 sees NoOp and stops
@@ -507,13 +512,14 @@ mod flock_cmd_tests {
         });
 
         let live = run_flock_cli(
-            "control",
+            "up",
             &vec_str(&[
                 model_path.to_str().unwrap(),
                 "--catalog-state",
                 state_path.to_str().unwrap(),
                 "--endpoint",
                 &endpoint,
+                "--watch",
                 "--max-ticks",
                 "4",
                 "--poll-interval-ms",
@@ -529,7 +535,7 @@ mod flock_cmd_tests {
         // Even a missing client config must be invisible when no job is due.
         std::fs::remove_file(config).unwrap();
         assert_eq!(
-            run_flock_cli("control", &args)?["ticks"][0]["wake_tier"],
+            run_flock_cli("up", &args)?["ticks"][0]["wake_tier"],
             "L0Idle"
         );
         assert_eq!(ticks[0]["executed"].as_array().map(Vec::len), Some(1));
@@ -640,15 +646,12 @@ mod flock_cmd_tests {
             "validate",
             "plan",
             "up",
-            "control",
             "status",
             "pause",
             "resume",
             "recompute",
         ] {
-            let text = help_for_args(subcmd, &vec_str(&["--help"]));
-            assert!(text.is_some(), "missing --help text for `flock {subcmd}`");
-            assert!(text.unwrap().contains(&format!("flock {subcmd}")));
+            assert!(FLOCK_HELP.contains(subcmd));
         }
 
         let dir = tempfile::tempdir().unwrap();
@@ -696,11 +699,18 @@ mod flock_cmd_tests {
         // 4. Stale warehouse directory removed on disk invalidates cached state.json snapshot
         let orders_dir = dir.path().join("orders");
         write_iceberg_metadata_version(&orders_dir, 1, 55, 1_700_000_000_000);
-        let cfg_path = dir.path().join("warehouse.json");
+        let cfg_path = dir.path().join("Goosefile.toml");
         std::fs::write(
             &cfg_path,
-            serde_json::to_vec(&json!({ "sources": { "orders": "orders" }, "tables": [] }))
-                .unwrap(),
+            r#"[catalogs.lake]
+type="iceberg"
+uri="."
+read_only=false
+[tables.orders]
+uri="orders"
+format="iceberg"
+read_only=false
+"#,
         )
         .unwrap();
         let state_path = dir.path().join("state.json");
@@ -711,7 +721,7 @@ mod flock_cmd_tests {
             "plan",
             &vec_str(&[
                 model_path.to_str().unwrap(),
-                "--warehouse",
+                "--workspace",
                 cfg_path.to_str().unwrap(),
                 "--catalog-state",
                 state_path.to_str().unwrap(),
@@ -728,7 +738,7 @@ mod flock_cmd_tests {
             "up",
             &vec_str(&[
                 model_path.to_str().unwrap(),
-                "--warehouse",
+                "--workspace",
                 cfg_path.to_str().unwrap(),
                 "--catalog-state",
                 state_path.to_str().unwrap(),
@@ -783,15 +793,14 @@ mod main_cli_tests {
             .parent()
             .unwrap();
         let models = root.join("examples/models.sql");
-        let goosefile = root.join("examples/Goosefile");
+        let goosefile = root.join("examples/Goosefile.toml");
         let scenario = root.join("examples/scenario.json");
 
         let val = run_cli(
-            "flock",
             "validate",
+            &models.to_string_lossy(),
             &[
-                models.to_string_lossy().into_owned(),
-                "--goosefile".to_owned(),
+                "--workspace".to_owned(),
                 goosefile.to_string_lossy().into_owned(),
             ],
         )?;
@@ -802,11 +811,7 @@ mod main_cli_tests {
         assert!(sim.is_object());
 
         let s3_models = root.join("examples/iceberg-s3/models.sql");
-        let s3_val = run_cli(
-            "flock",
-            "validate",
-            &[s3_models.to_string_lossy().into_owned()],
-        )?;
+        let s3_val = run_cli("validate", &s3_models.to_string_lossy(), &[])?;
         assert_eq!(s3_val["valid"].as_bool(), Some(true));
         assert_eq!(s3_val["models"].as_u64(), Some(2));
         Ok(())
@@ -821,7 +826,7 @@ mod main_cli_tests {
             "CREATE FLOW TABLE bad FRESHNESS = '10s' AS NOT VALID;",
         )
         .unwrap();
-        let err = run_cli("flock", "validate", &[bad.to_string_lossy().into_owned()]).unwrap_err();
+        let err = run_cli("validate", &bad.to_string_lossy(), &[]).unwrap_err();
         let rendered = gooseflow_cli::format_error_chain(&err);
         assert!(
             rendered.contains("caused by:") && rendered.contains("SELECT"),

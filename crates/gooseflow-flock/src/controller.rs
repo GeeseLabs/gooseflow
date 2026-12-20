@@ -127,6 +127,7 @@ pub struct FlockController<E: FlockExecutor> {
     pub orchestrator: CascadeOrchestrator<E>,
     pub warehouse: Option<WarehouseStore>,
     views: Vec<crate::ViewModel>,
+    view_scope: Option<(String, String)>,
 }
 
 impl<E: FlockExecutor> FlockController<E> {
@@ -135,10 +136,15 @@ impl<E: FlockExecutor> FlockController<E> {
             orchestrator,
             warehouse: None,
             views: vec![],
+            view_scope: None,
         }
     }
 
     /// Views in dependency-first order, as returned by the mixed model loader.
+    pub fn with_view_scope(mut self, scope: Option<(String, String)>) -> Self {
+        self.view_scope = scope;
+        self
+    }
     pub fn with_views(mut self, views: Vec<crate::ViewModel>) -> Self {
         self.views = views;
         self
@@ -328,11 +334,18 @@ impl<E: FlockExecutor> FlockController<E> {
         let published_views = if self.views.is_empty() {
             vec![]
         } else if let Some(WarehouseStore::S3Cas(wh)) = &self.warehouse {
-            wh.publish_views(&self.views, now_ms)?
+            wh.publish_views(&self.views, &self.orchestrator.executor)?
+        } else if let Some(WarehouseStore::Local(layout)) = &self.warehouse
+            && let Some(root) = &layout.warehouse_root
+        {
+            crate::s3_cas::publish_local(
+                root,
+                self.view_scope.as_ref(),
+                &self.views,
+                &self.orchestrator.executor,
+            )?
         } else {
-            return Err(
-                FlockError::new("publishing views requires an iceberg-s3 warehouse").into(),
-            );
+            return Err(FlockError::new("publishing views requires an Iceberg catalog").into());
         };
         // Advance watermarks for pure compaction-only NoOp waves without running compute.
         let mut advanced_any_compaction = false;
@@ -374,11 +387,12 @@ impl<E: FlockExecutor> FlockController<E> {
             return Ok(FlockTickReport {
                 tick,
                 now_ms,
-                wake_tier: if advanced_any_compaction
-                    || published_views
-                        .iter()
-                        .any(|(_, v)| *v != crate::ViewPublishOutcome::Unchanged)
+                wake_tier: if published_views
+                    .iter()
+                    .any(|(_, v)| *v != crate::ViewPublishOutcome::Unchanged)
                 {
+                    WakeTier::L3FullRecompute
+                } else if advanced_any_compaction {
                     WakeTier::L1MetadataOnly
                 } else {
                     WakeTier::L0Idle

@@ -183,7 +183,7 @@ connection = "staging"
             goosefile.to_str().unwrap(),
         ]),
     )?;
-    assert!(st["tables"]["lake.main.orders_dt"].is_object());
+    assert!(st["tables"]["lake.default.orders_dt"].is_object());
 
     // 2. Start loopback mock Flock server; wire it into config.toml under [connection.staging] and
     //    [connection.explicit_conn] so we verify Goosefile `compute` and `--connection` precedence
@@ -268,6 +268,11 @@ bearer_token = "tok-from-explicit"
     // Advance the upstream source snapshot so the next control tick has a due wave to submit
     // (a `control --force` tick on an unchanged source plans a NoOp wave and submits nothing).
     common::seed(&wh_dir, "orders", 1002, None);
+    gooseflow_flock::S3CasWarehouse::local(&wh_dir, "lake", "default")?.control(
+        "orders_dt",
+        "recompute",
+        None,
+    )?;
 
     // 2b. `flock control` with explicit `--connection explicit_conn` overrides Goosefile `compute`.
     let ctrl_res = execute(
@@ -299,10 +304,12 @@ bearer_token = "tok-from-explicit"
         reqs[1]
     );
     // Host-bound local Goosefile must NOT be forwarded in per-request `workspace` JSON.
-    assert!(reqs[0].contains("gf:lake.main.orders_dt:base=0:cut="));
-    assert!(reqs[0].contains("gooseflow.recompute_after_snapshot' = NULL"));
+    assert!(reqs[0].contains("gf:lake.default.orders_dt:base=0:cut="));
+    assert!(reqs[0].contains("USING ICEBERG WITH ('expected_snapshot_id' = 'null'"));
+    assert!(!reqs[0].contains("gooseflow.recompute_after_snapshot' = NULL"));
+    assert!(reqs[1].contains("gooseflow.recompute_after_snapshot' = NULL"));
     assert!(reqs[1].contains("expected_snapshot_id' = '5001"));
-    assert!(reqs[1].contains("lake.main.orders=1002"));
+    assert!(reqs[1].contains("lake.default.orders=1002"));
     for raw_req in reqs.iter() {
         let (_, body) = raw_req.split_once("\r\n\r\n").unwrap();
         let payload: Value = serde_json::from_str(body).unwrap();

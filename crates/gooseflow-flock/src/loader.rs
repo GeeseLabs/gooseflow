@@ -329,23 +329,17 @@ pub fn catalog_state_from_iceberg_metadata(metadata: &Value) -> TableCatalogStat
             .as_str()
             .and_then(|s| s.parse::<i64>().ok())
             == Some(current_snapshot_id.unwrap_or(0)),
-        schema_id: metadata["current-schema-id"].as_i64(),
+        schema_id: active_schema(metadata).and_then(|s| s["schema-id"].as_i64()),
         ..Default::default()
     };
-    if let Some(fields) = metadata["schemas"]
-        .as_array()
-        .and_then(|a| {
-            a.iter()
-                .find(|s| s["schema-id"].as_i64() == state.schema_id)
-        })
-        .and_then(|s| s["fields"].as_array())
-    {
+    if let Some(fields) = active_schema(metadata).and_then(|s| s["fields"].as_array()) {
         for f in fields {
             if let Some(n) = f["name"].as_str() {
                 state.active_fields.push((
                     f["id"].as_i64().unwrap_or_default(),
                     n.to_owned(),
                     f["type"].to_string(),
+                    f["required"].as_bool().unwrap_or(false),
                 ));
             }
         }
@@ -544,10 +538,9 @@ pub fn catalog_state_from_iceberg_metadata(metadata: &Value) -> TableCatalogStat
     state
 }
 
-fn iceberg_schema_has_float_columns(meta: &Value) -> bool {
+fn active_schema(meta: &Value) -> Option<&Value> {
     let cur_schema_id = meta.get("current-schema-id").and_then(Value::as_i64);
-    let schema = meta
-        .get("schemas")
+    meta.get("schemas")
         .and_then(Value::as_array)
         .and_then(|schemas| {
             if let Some(id) = cur_schema_id {
@@ -557,8 +550,10 @@ fn iceberg_schema_has_float_columns(meta: &Value) -> bool {
             } else {
                 schemas.last()
             }
-        });
-    schema
+        })
+}
+fn iceberg_schema_has_float_columns(meta: &Value) -> bool {
+    active_schema(meta)
         .and_then(|s| s.get("fields"))
         .and_then(Value::as_array)
         .is_some_and(|fields| {
@@ -1339,8 +1334,9 @@ fn resolve_local_uri(uri: &str, base_dir: &Path) -> PathBuf {
     let stripped = trimmed
         .strip_prefix("file://")
         .or_else(|| trimmed.strip_prefix("FILE://"))
-        .unwrap_or(trimmed);
-    let p = Path::new(stripped);
+        .map(|s| percent_encoding::percent_decode_str(s).decode_utf8_lossy())
+        .unwrap_or_else(|| trimmed.into());
+    let p = Path::new(stripped.as_ref());
     if p.is_absolute() {
         p.to_path_buf()
     } else {
@@ -1618,7 +1614,7 @@ fn select_goosefile_warehouse_catalog(
             .find(|(k, _)| k.eq_ignore_ascii_case(head))
         {
             if cat.is_warehouse_backed() {
-                let ns = rest.unwrap_or("main").to_owned();
+                let ns = rest.unwrap_or("default").to_owned();
                 return Ok(Some((alias.as_str(), cat, ns)));
             }
             if matches!(cat, GoosefileCatalogSpec::IcebergRest { .. }) {
@@ -1643,7 +1639,7 @@ fn select_goosefile_warehouse_catalog(
                 .filter(|u| {
                     !u.contains('.') && !spec.catalogs.keys().any(|k| k.eq_ignore_ascii_case(u))
                 })
-                .unwrap_or("main")
+                .unwrap_or("default")
                 .to_owned();
             Ok(Some((*alias, *cat, ns)))
         }
@@ -2522,20 +2518,7 @@ pub fn load_local_iceberg_metadata(table_dir: &Path) -> Result<Option<Value>> {
 
 /// Extracts active column names from an Iceberg table metadata JSON document.
 pub fn iceberg_schema_column_names_from_metadata(meta: &Value) -> Vec<String> {
-    let cur_schema_id = meta.get("current-schema-id").and_then(Value::as_i64);
-    let schema = meta
-        .get("schemas")
-        .and_then(Value::as_array)
-        .and_then(|schemas| {
-            if let Some(id) = cur_schema_id {
-                schemas
-                    .iter()
-                    .find(|s| s.get("schema-id").and_then(Value::as_i64) == Some(id))
-            } else {
-                schemas.last()
-            }
-        });
-    schema
+    active_schema(meta)
         .and_then(|s| s.get("fields"))
         .and_then(Value::as_array)
         .map(|fields| {
@@ -2793,7 +2776,7 @@ impl GoosefileSpec {
         }
         let parts: Vec<_> = name.split('.').collect();
         let (alias, ns, table) = match parts.as_slice() {
-            [alias, ns, t] => (*alias, ns.to_string(), *t),
+            [alias, ns @ .., t] if !ns.is_empty() => (*alias, ns.join("."), *t),
             [t] | [_, t] => {
                 let (alias, c, mut ns) = select_goosefile_warehouse_catalog(self)?
                     .ok_or_raise(|| FlockError::new("missing default catalog"))?;
@@ -2908,7 +2891,7 @@ impl CatalogRegistry {
         })
     }
     pub fn route(&self, name: &str, write: bool) -> Result<&S3CasWarehouse> {
-        let alias = if name.matches('.').count() == 2 {
+        let alias = if name.matches('.').count() >= 2 {
             name.split('.').next()
         } else {
             self.default_alias.as_deref()

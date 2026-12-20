@@ -123,7 +123,7 @@ mod flock_cmd_tests {
         assert_eq!(val["models"].as_u64(), Some(2));
         assert_eq!(
             val["topo_order"],
-            json!(["lake.main.clean_orders", "lake.main.user_totals"])
+            json!(["lake.default.clean_orders", "lake.default.user_totals"])
         );
 
         let dry = run_flock_cli(
@@ -155,7 +155,8 @@ mod flock_cmd_tests {
                     r#"{"valid":true,"declarations":1}"#.to_owned()
                 } else if req.contains("CREATE OR REPLACE TABLE") {
                     next_snap += 1;
-                    let tbl_name = if req.contains("CREATE OR REPLACE TABLE lake.main.clean_orders")
+                    let tbl_name = if req
+                        .contains("CREATE OR REPLACE TABLE lake.\\\"default\\\".clean_orders")
                     {
                         "clean_orders"
                     } else {
@@ -214,9 +215,12 @@ mod flock_cmd_tests {
         assert_eq!(executed.len(), 2);
         assert_eq!(
             executed[0]["table"].as_str(),
-            Some("lake.main.clean_orders")
+            Some("lake.default.clean_orders")
         );
-        assert_eq!(executed[1]["table"].as_str(), Some("lake.main.user_totals"));
+        assert_eq!(
+            executed[1]["table"].as_str(),
+            Some("lake.default.user_totals")
+        );
 
         // Verify Goosefile workspace was omitted on direct CTAS jobs and second wave
         // substituted the concrete snapshot ID committed by wave 1!
@@ -226,9 +230,13 @@ mod flock_cmd_tests {
         for req in &reqs[..] {
             assert!(req.contains(r#""write_origin":{"managed":"gooseflow"}"#));
         }
-        assert!(reqs[0].contains("CREATE OR REPLACE TABLE lake.main.clean_orders WITH"));
+        assert!(reqs[0].contains(
+            "CREATE OR REPLACE TABLE lake.\\\"default\\\".clean_orders USING ICEBERG WITH"
+        ));
         assert!(!reqs[1].contains("CATALOG lake TYPE ICEBERG"));
-        assert!(reqs[1].contains("CREATE OR REPLACE TABLE lake.main.user_totals WITH"));
+        assert!(reqs[1].contains(
+            "CREATE OR REPLACE TABLE lake.\\\"default\\\".user_totals USING ICEBERG WITH"
+        ));
         let snap1 = executed[0]["committed_snapshot_id"].as_i64().unwrap();
         assert_eq!(snap1, 501);
         assert!(
@@ -287,7 +295,7 @@ read_only=false
         )?;
         let waves = planned["waves"].as_array().unwrap();
         assert_eq!(waves.len(), 1);
-        assert_eq!(waves[0]["table"].as_str(), Some("lake.main.orders_dt"));
+        assert_eq!(waves[0]["table"].as_str(), Some("lake.default.orders_dt"));
         let pinned_snap = waves[0]["pinned_sources"][0]["to_snapshot_id"]
             .as_i64()
             .unwrap();
@@ -329,7 +337,9 @@ read_only=false
         let server_thread = thread::spawn(move || {
             let (mut s, _) = listener.accept().unwrap();
             let req = read_http_request(&mut s);
-            assert!(req.contains("CREATE OR REPLACE TABLE lake.main.orders_dt WITH"));
+            assert!(req.contains(
+                "CREATE OR REPLACE TABLE lake.\\\"default\\\".orders_dt USING ICEBERG WITH"
+            ));
             crate::common::seed(dt_dir_srv.parent().unwrap(), "orders_dt", 3001, Some(&req));
             let body = serde_json::to_string(&json!({
                 "job_id": 1,
@@ -447,7 +457,9 @@ read_only=false
         let server = thread::spawn(move || {
             let (mut s, _) = listener.accept().unwrap();
             let req = read_http_request(&mut s);
-            assert!(req.contains("CREATE OR REPLACE TABLE lake.main.orders_dt WITH"));
+            assert!(req.contains(
+                "CREATE OR REPLACE TABLE lake.\\\"default\\\".orders_dt USING ICEBERG WITH"
+            ));
             crate::common::seed(&root, "orders_dt", 4001, Some(&req));
             write_http_json_response(
                 &mut s,
@@ -486,7 +498,7 @@ read_only=false
         assert_eq!(ticks[1]["executed"].as_array().map(Vec::len), Some(0));
         assert_eq!(
             ticks[1]["plan"]["up_to_date"],
-            json!(["lake.main.orders_dt"])
+            json!(["lake.default.orders_dt"])
         );
         Ok(())
     }
@@ -494,14 +506,14 @@ read_only=false
     fn operations_roundtrip_catalog_properties_and_report_transitive_blockers() -> FlockResult<()> {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("Goosefile.toml");
-        std::fs::write(&path,"[defaults]\nuse='curated.main'\n[catalogs.raw]\ntype='iceberg'\nuri='raw'\nread_only=true\n[catalogs.curated]\ntype='iceberg'\nuri='curated'\nread_only=false").unwrap();
+        std::fs::write(&path,"[defaults]\nuse='curated.default'\n[catalogs.raw]\ntype='iceberg'\nuri='raw'\nread_only=true\n[catalogs.curated]\ntype='iceberg'\nuri='curated'\nread_only=false").unwrap();
         let sql = dir.path().join("tables.sql");
         std::fs::write(
             &sql,
-            "CREATE FLOW TABLE a AS SELECT id FROM raw.main.src;
+            "CREATE FLOW TABLE a AS SELECT id FROM raw.default.src;
         CREATE FLOW TABLE b AS SELECT id FROM a;
         CREATE FLOW TABLE c FRESHNESS = '10 seconds' AS SELECT id FROM b;
-        CREATE FLOW TABLE other FRESHNESS = '10 seconds' AS SELECT id FROM raw.main.src;",
+        CREATE FLOW TABLE other FRESHNESS = '10 seconds' AS SELECT id FROM raw.default.src;",
         )
         .unwrap();
         crate::common::seed(&dir.path().join("raw"), "src", 1, None);
@@ -515,27 +527,33 @@ read_only=false
             run_flock_cli(op, &params)
         };
         let initial = command("status", &[])?;
-        assert_eq!(initial["tables"]["curated.main.a"]["target_lag_ms"], 10000);
-        assert_eq!(initial["tables"]["curated.main.a"]["sla_breach"], true);
-        assert!(initial["tables"]["curated.main.a"]["blocker"].is_null());
+        assert_eq!(
+            initial["tables"]["curated.default.a"]["target_lag_ms"],
+            10000
+        );
+        assert_eq!(initial["tables"]["curated.default.a"]["sla_breach"], true);
+        assert!(initial["tables"]["curated.default.a"]["blocker"].is_null());
         command("pause", &["a", "--reason", "scheduled maintenance"])?;
         command("recompute", &["a", "--cascade"])?;
         let status = command("status", &[])?;
         let tables = &status["tables"];
         assert_eq!(
-            tables["curated.main.a"]["pause_reason"],
+            tables["curated.default.a"]["pause_reason"],
             "scheduled maintenance"
         );
-        assert_eq!(tables["curated.main.a"]["blocker"], "paused");
-        assert_eq!(tables["curated.main.c"]["blocker"], "upstream_paused");
-        assert_eq!(tables["curated.main.c"]["force_full_recompute"], true);
-        assert_eq!(tables["curated.main.other"]["force_full_recompute"], false);
+        assert_eq!(tables["curated.default.a"]["blocker"], "paused");
+        assert_eq!(tables["curated.default.c"]["blocker"], "upstream_paused");
+        assert_eq!(tables["curated.default.c"]["force_full_recompute"], true);
+        assert_eq!(
+            tables["curated.default.other"]["force_full_recompute"],
+            false
+        );
         command("resume", &["a"])?;
         let saved = command("status", &[])?;
-        assert!(saved["tables"]["curated.main.a"]["pause_reason"].is_null());
+        assert!(saved["tables"]["curated.default.a"]["pause_reason"].is_null());
         assert!(
             dir.path()
-                .join("curated/_catalog/tables/main/.a.json.lock")
+                .join("curated/_catalog/tables/default/.a.json.lock")
                 .exists()
         );
         assert!(command("pause", &["unknown"]).is_err());
@@ -582,7 +600,7 @@ read_only=false
         server.join().unwrap();
         assert_eq!(result["executed"][0]["blocker"], "quality_blocked");
         let status = run_flock_cli("status", &args)?;
-        assert!(status["tables"]["lake.main.a"]["current_snapshot_id"].is_null());
+        assert!(status["tables"]["lake.default.a"]["current_snapshot_id"].is_null());
         Ok(())
     }
 
@@ -659,7 +677,7 @@ read_only=false
 "#,
         )
         .unwrap();
-        std::fs::remove_file(dir.path().join("_catalog/tables/main/orders.json")).unwrap();
+        std::fs::remove_file(dir.path().join("_catalog/tables/default/orders.json")).unwrap();
 
         let plan = run_flock_cli(
             "plan",
@@ -801,7 +819,7 @@ fn validate_mixed_models_across_files() -> gooseflow_flock::Result<()> {
     )?;
     assert_eq!(
         plan["topological_order"],
-        serde_json::json!(["lake.main.target"])
+        serde_json::json!(["lake.default.target"])
     );
     let sql = plan["waves"][0]["sql"].as_str().unwrap();
     assert!(

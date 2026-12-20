@@ -94,9 +94,9 @@ fn append_dummy_snapshot(
     prior.with_snapshot(&snap).unwrap()
 }
 pub fn seed(root: &std::path::Path, table: &str, snap: i64, sql: Option<&str>) {
-    let wh = gooseflow_flock::S3CasWarehouse::local(root, "lake", "main").unwrap();
+    let wh = gooseflow_flock::S3CasWarehouse::local(root, "lake", "default").unwrap();
     let cat = wh.catalog();
-    let ns = Namespace::single("main").unwrap();
+    let ns = Namespace::single("default").unwrap();
     let _ = cat.create_namespace(&ns, BTreeMap::new());
     let ident = TableIdent::new(ns, table).unwrap();
     let entry = cat.load_table(&ident).unwrap_or_else(|_| {

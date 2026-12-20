@@ -1508,6 +1508,11 @@ fn active_schema_drives_hash_and_recompute_is_snapshot_scoped() -> gooseflow_flo
     assert!(catalog_state_from_iceberg_metadata(&meta).force_full_recompute);
     let star = hash(&meta, "*")?;
     let id = hash(&meta, "id")?;
+    meta.as_object_mut().unwrap().remove("current-schema-id");
+    assert_eq!(hash(&meta, "id")?, id);
+    meta["schemas"][0]["fields"][0]["required"] = json!(true);
+    assert_ne!(hash(&meta, "id")?, id);
+    meta["schemas"][0]["fields"][0]["required"] = json!(false);
     meta["schemas"][0]["fields"]
         .as_array_mut()
         .unwrap()

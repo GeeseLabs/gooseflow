@@ -677,6 +677,7 @@ dependencies = [
  "goose-iceberg-storage",
  "gooseflow-plan",
  "jiff 1.1.1",
+ "percent-encoding",
  "serde",
  "serde_json",
  "sha2",

@@ -3504,8 +3504,8 @@ pub fn build_algebraic_pure_append_aggregate_publish_sql(
 pub(crate) fn referenced_fields<'a>(
     sql: &str,
     source: &SourceReference,
-    fields: &'a [(i64, String, String)],
-) -> Result<Vec<&'a (i64, String, String)>> {
+    fields: &'a [(i64, String, String, bool)],
+) -> Result<Vec<&'a (i64, String, String, bool)>> {
     let tokens = lex_sql(sql)?;
     let mut names = std::collections::BTreeSet::new();
     let alias = source
@@ -3542,6 +3542,6 @@ pub(crate) fn referenced_fields<'a>(
     }
     Ok(fields
         .iter()
-        .filter(|(_, name, _)| names.contains(&name.to_ascii_lowercase()))
+        .filter(|(_, name, _, _)| names.contains(&name.to_ascii_lowercase()))
         .collect())
 }

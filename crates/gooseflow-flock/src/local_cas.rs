@@ -42,7 +42,13 @@ fn tag(bytes: &[u8]) -> String {
 
 impl LocalStore {
     fn resolve(&self, key: &str) -> Result<PathBuf> {
-        let path = Path::new(key.strip_prefix("file://").unwrap_or(key));
+        let decoded;
+        let path = if let Some(uri) = key.strip_prefix("file://") {
+            decoded = percent_encoding::percent_decode_str(uri).decode_utf8()?;
+            Path::new(decoded.as_ref())
+        } else {
+            Path::new(key)
+        };
         let mut current = self.0.clone();
         for part in path.strip_prefix(&self.0)?.components() {
             ensure!(matches!(part, Component::Normal(_)), "invalid object path");
@@ -91,7 +97,16 @@ impl LocalStore {
             let mut tmp = tempfile::NamedTempFile::new_in(dir)?;
             tmp.write_all(bytes)?;
             tmp.as_file().sync_all()?;
-            tmp.persist(path.as_path())?;
+            if expected.is_none() && !unconditional {
+                if let Err(e) = tmp.persist_noclobber(&path) {
+                    if e.error.kind() == std::io::ErrorKind::AlreadyExists {
+                        return Ok(ConditionalWrite::PreconditionFailed);
+                    }
+                    return Err(e.into());
+                }
+            } else {
+                tmp.persist(&path)?;
+            }
         } else if let Err(e) = fs::remove_file(&path)
             && e.kind() != std::io::ErrorKind::NotFound
         {
@@ -142,7 +157,12 @@ impl CasObjectStore for LocalStore {
         self.change(k, Some(t), None, false)
     }
     fn list_prefix(&self, prefix: &str) -> Result<Vec<String>> {
-        let mut pending = vec![self.resolve(prefix)?];
+        let path = self.resolve(prefix)?;
+        let mut pending = vec![if path == self.0 || prefix.ends_with('/') {
+            path.clone()
+        } else {
+            path.parent().unwrap_or(&self.0).to_owned()
+        }];
         let mut keys = vec![];
         while let Some(dir) = pending.pop() {
             if !dir.try_exists()? {
@@ -153,23 +173,50 @@ impl CasObjectStore for LocalStore {
                 if e.file_name().to_string_lossy().starts_with('.') {
                     continue;
                 }
+                let entry = e.path();
+                if !entry
+                    .as_os_str()
+                    .as_encoded_bytes()
+                    .starts_with(path.as_os_str().as_encoded_bytes())
+                {
+                    continue;
+                }
                 let kind = e.file_type()?;
                 if kind.is_dir() {
                     pending.push(e.path())
                 } else if kind.is_file() {
-                    keys.push(format!(
-                        "{}{}",
-                        if prefix.starts_with("file://") {
-                            "file://"
-                        } else {
-                            ""
-                        },
-                        e.path().display()
-                    ))
+                    let name = entry.to_string_lossy();
+                    keys.push(if prefix.starts_with("file://") {
+                        const ESCAPE: &percent_encoding::AsciiSet = &percent_encoding::CONTROLS
+                            .add(b' ')
+                            .add(b'%')
+                            .add(b'#')
+                            .add(b'?');
+                        let escaped = percent_encoding::utf8_percent_encode(&name, ESCAPE);
+                        format!("file://{escaped}")
+                    } else {
+                        name.into_owned()
+                    });
                 }
             }
         }
         keys.sort();
         Ok(keys)
     }
+}
+
+#[test]
+fn local_prefix_and_uri_roundtrip() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let store = LocalStore(tmp.path().canonicalize()?);
+    let uri = format!("file://{}/a%20b", store.0.display());
+    store.put(&uri, b"data")?;
+    assert_eq!(
+        store.put_if_not_exists(&uri, b"new")?,
+        ConditionalWrite::PreconditionFailed
+    );
+    assert_eq!(fs::read(store.0.join("a b"))?, b"data");
+    assert_eq!(store.list_prefix(&uri)?, vec![uri.clone()]);
+    assert_eq!(store.list_prefix(uri.trim_end_matches('b'))?, vec![uri]);
+    Ok(())
 }

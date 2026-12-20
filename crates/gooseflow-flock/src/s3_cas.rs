@@ -55,7 +55,7 @@ use crate::loader::iceberg_schema_column_names_from_metadata;
 pub const LINEAGE_SNAPSHOT_ID_PROP: &str = "gooseflow.lineage_snapshot_id";
 
 fn default_s3_namespace() -> String {
-    "main".to_owned()
+    "default".to_owned()
 }
 
 /// Configuration for a serverless S3-CAS Iceberg catalog (`kind = "iceberg-s3"`).
@@ -64,7 +64,7 @@ fn default_s3_namespace() -> String {
 pub struct S3CasCatalogConfig {
     /// S3 warehouse root URI (e.g. `s3://warehouse/postberg`).
     pub warehouse: String,
-    /// Default Iceberg namespace for unqualified table names (defaults to `"main"`).
+    /// Default Iceberg namespace for unqualified table names (defaults to `"default"`).
     #[serde(default = "default_s3_namespace")]
     pub namespace: String,
     /// Optional GooseDB catalog mount alias (e.g. `"lake"`), stripped when mapping
@@ -628,7 +628,7 @@ pub(crate) fn publish_local(
     let catalog = goose_iceberg_catalog::LocalCatalog::new(root)
         .map_err(|e| FlockError::new(format!("opening local view catalog: {e}")))?;
     let alias = scope.map(|(alias, _)| alias.as_str());
-    let ns = parse_namespace_str(scope.map_or("main", |(_, ns)| ns.as_str()))?;
+    let ns = parse_namespace_str(scope.map_or("default", |(_, ns)| ns.as_str()))?;
     publish(
         &catalog,
         alias,
@@ -706,12 +706,17 @@ impl S3CasWarehouse {
     pub fn local(root: &std::path::Path, alias: &str, ns: &str) -> Result<Self> {
         let root =
             std::path::absolute(root).or_raise(|| FlockError::new("absolute warehouse path"))?;
-        let root = if root.exists() {
-            root.canonicalize()
-                .or_raise(|| FlockError::new("resolving local warehouse"))?
-        } else {
-            root
-        };
+        let ancestor = root
+            .ancestors()
+            .find(|p| p.exists())
+            .ok_or_raise(|| FlockError::new("missing warehouse ancestor"))?;
+        let root = ancestor
+            .canonicalize()
+            .or_raise(|| FlockError::new("resolving local warehouse"))?
+            .join(
+                root.strip_prefix(ancestor)
+                    .or_raise(|| FlockError::new("invalid warehouse path"))?,
+            );
         let cat = S3CasCatalog::new(
             root.display().to_string(),
             Arc::new(crate::local_cas::LocalStore(root)),

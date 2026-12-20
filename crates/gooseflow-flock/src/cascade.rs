@@ -151,7 +151,7 @@ pub struct TableCatalogState {
     #[serde(default)]
     pub schema_id: Option<i64>,
     #[serde(default)]
-    pub active_fields: Vec<(i64, String, String)>,
+    pub active_fields: Vec<(i64, String, String, bool)>,
     /// Whether this table's active Iceberg schema contains any `float`/`double`
     /// columns. Floating-point tables degrade to `FULL` refresh so SQL `EXCEPT ALL`
     /// normalization never conflates `-0.0` vs `+0.0` or distinct NaN payloads.
@@ -982,8 +982,8 @@ pub fn build_cascade_plan(
             checks: m.checks.clone(),
             blocker: None,
             recompute_from: self_state
-                .current_snapshot_id
-                .filter(|_| self_state.force_full_recompute),
+                .force_full_recompute
+                .then_some(self_state.current_snapshot_id.unwrap_or(0)),
             pinned_sources,
             depends_on_waves,
             aligned_root_cut,
@@ -2035,19 +2035,16 @@ impl<E: FlockExecutor> CascadeOrchestrator<E> {
             let mut current;
             let wave = if !wave.depends_on_waves.is_empty()
                 && let ExecutionPublishMode::DirectIceberg {
-                    warehouse: Some(wh @ WarehouseStore::Registry(_)),
+                    warehouse: Some(wh),
                     models,
                 } = publish_mode
                 && let Some(model) = models.iter().find(|m| m.name == wave.table)
             {
                 let mut sources = BTreeMap::new();
                 for src in &wave.pinned_sources {
-                    if let Some(meta) = wh.load_table_metadata(&src.table)? {
-                        let state = crate::loader::catalog_state_from_iceberg_metadata(&meta);
-                        ensure!(
-                            state.current_snapshot_id == watermarks.get(&src.table).copied(),
-                            FlockError::new("source changed during cascade")
-                        );
+                    if let Some(mut meta) = wh.load_table_metadata(&src.table)? {
+                        let pinned = watermarks[&src.table];
+                        let state = pinned_source_state(&mut meta, pinned);
                         sources.insert(src.table.clone(), state);
                     }
                 }
@@ -2351,10 +2348,34 @@ impl<E: FlockExecutor> CascadeOrchestrator<E> {
     }
 }
 
+// A concurrent append can advance the head after VERSION AS OF was planned.
+fn pinned_source_state(meta: &mut serde_json::Value, pinned: i64) -> TableCatalogState {
+    if let Some(id) = meta["snapshots"]
+        .as_array()
+        .and_then(|snaps| snaps.iter().find(|snap| snap["snapshot-id"] == pinned))
+        .and_then(|snap| snap["schema-id"].as_i64())
+    {
+        meta["current-schema-id"] = id.into();
+    }
+    crate::loader::catalog_state_from_iceberg_metadata(meta)
+}
+
+#[test]
+fn pinned_schema_survives_concurrent_append() {
+    let mut meta = serde_json::json!({"current-schema-id":2,"current-snapshot-id":102,
+"snapshots":[{"snapshot-id":101,"schema-id":1},{"snapshot-id":102,"schema-id":2}],
+"schemas":[{"schema-id":1,"fields":[{"id":1,"name":"x","type":"int","required":true}]},{"schema-id":2,"fields":[]}]});
+    let pinned = pinned_source_state(&mut meta, 101);
+    assert_eq!(pinned.schema_id, Some(1));
+    assert_eq!(pinned.active_fields.len(), 1);
+    assert!(pinned.active_fields[0].3);
+}
+
 fn atomic_sql(wave: &CascadeWave, sql: String, lineage: &IcebergLineageSummary) -> String {
     let mut options = vec![format!(
         "'expected_snapshot_id' = '{}'",
-        wave.target_prev_snapshot_id.unwrap_or(0)
+        wave.target_prev_snapshot_id
+            .map_or_else(|| "null".to_owned(), |id| id.to_string())
     )];
     for key in [
         "upstream_watermarks",
@@ -2376,12 +2397,14 @@ fn atomic_sql(wave: &CascadeWave, sql: String, lineage: &IcebergLineageSummary) 
         return format!("{head} WITH ({}){tail}", options.join(", "));
     }
     options.push("'goose.managed_by' = 'gooseflow'".into());
-    if wave.mode.mode == CascadeMode::Full {
+    if wave.mode.mode == CascadeMode::Full
+        && (wave.target_prev_snapshot_id.is_some() || wave.recompute_from.is_some())
+    {
         options.push("'gooseflow.recompute_after_snapshot' = NULL".into());
     }
     sql.replacen(
         " USING ICEBERG AS",
-        &format!(" WITH ({}) AS", options.join(", ")),
+        &format!(" USING ICEBERG WITH ({}) AS", options.join(", ")),
         1,
     )
 }

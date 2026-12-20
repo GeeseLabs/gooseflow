@@ -103,6 +103,14 @@ fn spawn_live_goose_serve(goose_bin: &Path, warehouse_dir: &Path) -> LiveGooseSe
     let port = pick_free_port();
     let addr = format!("127.0.0.1:{port}");
     let child = Command::new(goose_bin)
+        .env_remove("GOOSE_TOKEN")
+        .env_remove("GOOSE_TOKEN_FILE")
+        .env_remove("GOOSE_INSECURE_NO_AUTH")
+        .env_remove("GOOSE_WORKSPACE")
+        .env_remove("GOOSE_PROFILE")
+        .env_remove("GOOSE_CONFIG")
+        .env_remove("GOOSE_ENDPOINT")
+        .env_remove("GOOSE_CONNECTION")
         .args([
             "serve",
             "--http",
@@ -167,7 +175,7 @@ fn workspace_root() -> PathBuf {
 }
 
 fn load_live_state(dir: &Path, table: &str) -> TableCatalogState {
-    let meta = gooseflow_flock::S3CasWarehouse::local(dir, "lake", "main")
+    let meta = gooseflow_flock::S3CasWarehouse::local(dir, "lake", "default")
         .unwrap()
         .load_table_metadata(table)
         .unwrap()
@@ -428,6 +436,14 @@ fn live_goose_serve_examples_cli_end_to_end() -> Result<()> {
 
     let run_gf = |args: &[&str]| -> serde_json::Value {
         let out = Command::new(&gf_bin)
+            .env_remove("GOOSE_TOKEN")
+            .env_remove("GOOSE_TOKEN_FILE")
+            .env_remove("GOOSE_INSECURE_NO_AUTH")
+            .env_remove("GOOSE_WORKSPACE")
+            .env_remove("GOOSE_PROFILE")
+            .env_remove("GOOSE_CONFIG")
+            .env_remove("GOOSE_ENDPOINT")
+            .env_remove("GOOSE_CONNECTION")
             .env("GOOSE_TOKEN", "local-test-token")
             .args(args)
             .output()

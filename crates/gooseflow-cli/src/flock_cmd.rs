@@ -786,7 +786,11 @@ impl Server {
         let path = flags.goosefile.as_deref().ok_or_raise(|| {
             FlockError::new("local execution requires a Goosefile.toml workspace or --endpoint")
         })?;
-        let mut cmd = Command::new(std::env::var_os("GOOSE_BIN").unwrap_or_else(|| "goose".into()));
+        let mut cmd = Command::new(
+            std::env::var_os("GOOSE_BIN")
+                .filter(|p| !p.is_empty())
+                .unwrap_or_else(|| "goose".into()),
+        );
         cmd.env_remove("GOOSE_TOKEN")
             .env_remove("GOOSE_TOKEN_FILE")
             .env_remove("GOOSE_INSECURE_NO_AUTH")

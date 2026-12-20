@@ -44,9 +44,7 @@ use gooseflow_flock::HttpFlockClient;
 use gooseflow_flock::Result;
 use gooseflow_flock::TableCatalogState;
 use gooseflow_flock::TenantPriorityMap;
-use gooseflow_flock::WarehouseLayout;
 use gooseflow_flock::catalog_state_from_iceberg_metadata;
-use gooseflow_flock::load_local_iceberg_metadata;
 use gooseflow_flock::parse_models_sql;
 
 struct LiveGooseServer {
@@ -100,9 +98,19 @@ fn http_healthz_ok(addr: &str) -> bool {
 
 fn spawn_live_goose_serve(goose_bin: &Path, warehouse_dir: &Path) -> LiveGooseServer {
     std::fs::create_dir_all(warehouse_dir).unwrap();
+    let workspace = warehouse_dir.parent().unwrap().join("Goosefile.toml");
+    std::fs::write(&workspace, include_str!("../../../examples/Goosefile.toml")).unwrap();
     let port = pick_free_port();
     let addr = format!("127.0.0.1:{port}");
     let child = Command::new(goose_bin)
+        .env_remove("GOOSE_TOKEN")
+        .env_remove("GOOSE_TOKEN_FILE")
+        .env_remove("GOOSE_INSECURE_NO_AUTH")
+        .env_remove("GOOSE_WORKSPACE")
+        .env_remove("GOOSE_PROFILE")
+        .env_remove("GOOSE_CONFIG")
+        .env_remove("GOOSE_ENDPOINT")
+        .env_remove("GOOSE_CONNECTION")
         .args([
             "serve",
             "--http",
@@ -111,8 +119,9 @@ fn spawn_live_goose_serve(goose_bin: &Path, warehouse_dir: &Path) -> LiveGooseSe
             "local-test-token",
             "--no-config",
             "--allow-local-paths",
+            "-w",
         ])
-        .arg(warehouse_dir)
+        .arg(workspace)
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .spawn()
@@ -166,7 +175,9 @@ fn workspace_root() -> PathBuf {
 }
 
 fn load_live_state(dir: &Path, table: &str) -> TableCatalogState {
-    let meta = load_local_iceberg_metadata(&dir.join(table))
+    let meta = gooseflow_flock::S3CasWarehouse::local(dir, "lake", "default")
+        .unwrap()
+        .load_table_metadata(table)
         .unwrap()
         .unwrap_or_else(|| panic!("expected Iceberg metadata for `{table}`"));
     catalog_state_from_iceberg_metadata(&meta)
@@ -213,10 +224,9 @@ fn live_goose_serve_multihop_checked_compaction_and_overwrite() -> Result<()> {
            SELECT uid AS k, COUNT(*) AS n, SUM(_weight) AS total FROM clean_w GROUP BY k;",
     )?;
 
-    let layout = WarehouseLayout {
-        configured_paths: BTreeMap::new(),
-        warehouse_root: Some(wh_dir.clone()),
-    };
+    let store = gooseflow_flock::loader::load_warehouse_store_from_goosefile(
+        &dir.path().join("Goosefile.toml"),
+    )?;
     let controller = FlockController::new(CascadeOrchestrator {
         executor: HttpFlockClient::new({
             let mut cfg = FlockClientConfig::new(srv.endpoint.clone());
@@ -226,7 +236,7 @@ fn live_goose_serve_multihop_checked_compaction_and_overwrite() -> Result<()> {
         tenant_map: TenantPriorityMap::default(),
         workspace_dsl: None,
     })
-    .with_warehouse_layout(layout.clone());
+    .with_warehouse_store(store);
 
     // 3. Initial materialization (direct CTAS)
     let mut state = BTreeMap::from([("orders".to_owned(), load_live_state(&wh_dir, "orders"))]);
@@ -247,7 +257,12 @@ fn live_goose_serve_multihop_checked_compaction_and_overwrite() -> Result<()> {
 
     // Verify Iceberg lineage on disk
     let agg_meta_1 = load_live_state(&wh_dir, "agg_alias");
-    assert_eq!(agg_meta_1.query_hash, Some(models[1].query_hash()));
+    assert_eq!(
+        agg_meta_1.query_hash,
+        Some(gooseflow_flock::cascade::effective_query_hash(
+            &models[1], &state
+        )?)
+    );
     assert!(agg_meta_1.upstream_watermarks.contains_key("clean_w"));
 
     // 4. Append new row -> incremental direct CTAS across 2-hop chain!
@@ -419,9 +434,16 @@ fn live_goose_serve_examples_cli_end_to_end() -> Result<()> {
          UNION ALL SELECT CAST(2 AS BIGINT), CAST(10 AS BIGINT), CAST(45 AS BIGINT)",
     );
 
-    let state_path = dir.path().join("state.json");
     let run_gf = |args: &[&str]| -> serde_json::Value {
         let out = Command::new(&gf_bin)
+            .env_remove("GOOSE_TOKEN")
+            .env_remove("GOOSE_TOKEN_FILE")
+            .env_remove("GOOSE_INSECURE_NO_AUTH")
+            .env_remove("GOOSE_WORKSPACE")
+            .env_remove("GOOSE_PROFILE")
+            .env_remove("GOOSE_CONFIG")
+            .env_remove("GOOSE_ENDPOINT")
+            .env_remove("GOOSE_CONNECTION")
             .env("GOOSE_TOKEN", "local-test-token")
             .args(args)
             .output()
@@ -455,8 +477,6 @@ fn live_goose_serve_examples_cli_end_to_end() -> Result<()> {
         models.to_str().unwrap(),
         "--workspace",
         goosefile.to_str().unwrap(),
-        "--catalog-state",
-        state_path.to_str().unwrap(),
         "--endpoint",
         &srv.endpoint,
     ]);
@@ -472,8 +492,6 @@ fn live_goose_serve_examples_cli_end_to_end() -> Result<()> {
         models.to_str().unwrap(),
         "--workspace",
         goosefile.to_str().unwrap(),
-        "--catalog-state",
-        state_path.to_str().unwrap(),
         "--endpoint",
         &srv.endpoint,
         "--watch",
@@ -504,8 +522,6 @@ fn live_goose_serve_examples_cli_end_to_end() -> Result<()> {
         models.to_str().unwrap(),
         "--workspace",
         goosefile.to_str().unwrap(),
-        "--catalog-state",
-        state_path.to_str().unwrap(),
     ]);
     let _ = run_gf(&[
         "pause",
@@ -513,23 +529,23 @@ fn live_goose_serve_examples_cli_end_to_end() -> Result<()> {
         "clean_orders",
         "--reason",
         "maintenance",
-        "--catalog-state",
-        state_path.to_str().unwrap(),
+        "--workspace",
+        goosefile.to_str().unwrap(),
     ]);
     let _ = run_gf(&[
         "recompute",
         models.to_str().unwrap(),
         "clean_orders",
         "--cascade",
-        "--catalog-state",
-        state_path.to_str().unwrap(),
+        "--workspace",
+        goosefile.to_str().unwrap(),
     ]);
     let _ = run_gf(&[
         "resume",
         models.to_str().unwrap(),
         "clean_orders",
-        "--catalog-state",
-        state_path.to_str().unwrap(),
+        "--workspace",
+        goosefile.to_str().unwrap(),
     ]);
     let sim = run_gf(&["simulate", scenario.to_str().unwrap()]);
     assert!(sim.is_object());

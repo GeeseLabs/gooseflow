@@ -20,7 +20,6 @@
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;
 use std::path::Path;
-use std::path::PathBuf;
 use std::time::Duration;
 
 use gooseflow_plan::RefreshMode;
@@ -38,7 +37,6 @@ use crate::error::Result;
 use crate::error::bail;
 use crate::error::ensure;
 use crate::loader::WarehouseStore;
-use crate::loader::commit_iceberg_lineage_summary;
 use crate::loader::iceberg_schema_column_names;
 use crate::sql_ast::INTERNAL_WEIGHT_COL;
 use crate::sql_ast::TableRewrite;
@@ -150,11 +148,10 @@ pub struct TableCatalogState {
     /// Active Iceberg snapshot lineage ordered oldest-to-newest.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub snapshot_history: Vec<SnapshotSummaryEntry>,
-    /// Count of terminal `Failed`/`Cancelled` Flock jobs for the pending cut,
-    /// bumped so retries receive a fresh idempotency key instead of replaying a
-    /// cached cancelled/failed server job record.
-    #[serde(default, skip_serializing_if = "is_zero_u64")]
-    pub failed_attempts: u64,
+    #[serde(default)]
+    pub schema_id: Option<i64>,
+    #[serde(default)]
+    pub active_fields: Vec<(i64, String, String, bool)>,
     /// Whether this table's active Iceberg schema contains any `float`/`double`
     /// columns. Floating-point tables degrade to `FULL` refresh so SQL `EXCEPT ALL`
     /// normalization never conflates `-0.0` vs `+0.0` or distinct NaN payloads.
@@ -277,9 +274,6 @@ pub struct CascadeWave {
     /// Prior committed snapshot ID of this target DT (needed for incremental merge).
     #[serde(default)]
     pub target_prev_snapshot_id: Option<i64>,
-    /// Retry attempt nonce incremented after terminal `Failed`/`Cancelled` jobs.
-    #[serde(default)]
-    pub failed_attempts: u64,
     /// `true` when this incremental wave emits strictly positive (`+1`) rows
     /// and can append directly via `INSERT INTO target` instead of rewriting
     /// the target table with `CREATE OR REPLACE TABLE ... EXCEPT ALL`.
@@ -686,7 +680,7 @@ pub fn build_cascade_plan(
     let mut waves = Vec::new();
     for name in &topo {
         let m = by_name[name];
-        let model_hash = m.query_hash();
+        let model_hash = effective_query_hash(m, catalog)?;
         let self_state = catalog_get_ci(catalog, name).cloned().unwrap_or_default();
         let canon_sources = &canonical_sources_of[name];
         let aligned_root_cut: BTreeMap<String, i64> = roots_of[name]
@@ -711,10 +705,11 @@ pub fn build_cascade_plan(
         let mut blocker = if self_state.paused {
             Some("paused".to_owned())
         } else if canon_sources.iter().any(|s| {
-            matches!(
-                blockers.get(s).map(String::as_str),
-                Some("paused" | "upstream_paused")
-            )
+            catalog_get_ci(catalog, s).is_some_and(|x| x.paused)
+                || matches!(
+                    blockers.get(s).map(String::as_str),
+                    Some("paused" | "upstream_paused")
+                )
         }) {
             Some("upstream_paused".to_owned())
         } else if canon_sources.iter().any(|s| blockers.contains_key(s)) {
@@ -872,7 +867,6 @@ pub fn build_cascade_plan(
                 query_hash: model_hash,
                 watermark_advance_only: false,
                 target_prev_snapshot_id: self_state.current_snapshot_id,
-                failed_attempts: self_state.failed_attempts,
                 pure_append_publish: false,
                 algebraic_publish_sql: None,
             });
@@ -988,8 +982,8 @@ pub fn build_cascade_plan(
             checks: m.checks.clone(),
             blocker: None,
             recompute_from: self_state
-                .current_snapshot_id
-                .filter(|_| self_state.force_full_recompute),
+                .force_full_recompute
+                .then_some(self_state.current_snapshot_id.unwrap_or(0)),
             pinned_sources,
             depends_on_waves,
             aligned_root_cut,
@@ -997,7 +991,6 @@ pub fn build_cascade_plan(
             query_hash: model_hash,
             watermark_advance_only,
             target_prev_snapshot_id: self_state.current_snapshot_id,
-            failed_attempts: self_state.failed_attempts,
             pure_append_publish,
             algebraic_publish_sql,
         });
@@ -1742,6 +1735,7 @@ pub(crate) enum ExecutionPublishMode<'a> {
     /// - Checked waves compute `gf_candidate`, run all `CHECK`/`ASSERT` audits, and publish only
     ///   when all blocking checks pass.
     DirectIceberg {
+        models: &'a [FlowTableModel],
         warehouse: Option<&'a WarehouseStore>,
     },
 }
@@ -1750,7 +1744,6 @@ pub(crate) enum ExecutionPublishMode<'a> {
 pub(crate) struct WaveCommitContext<'a> {
     pub wave: &'a CascadeWave,
     pub run: &'a LastRun,
-    pub terminal_job_failure: bool,
     pub candidate: Option<(&'a FlockJobRecord, &'a IcebergLineageSummary, &'a str)>,
     pub published: Option<(i64, &'a IcebergLineageSummary)>,
 }
@@ -1780,9 +1773,9 @@ impl<E: FlockExecutor> CascadeOrchestrator<E> {
         &self,
         wave: &CascadeWave,
         pub_job: &FlockJobRecord,
-        lineage: &IcebergLineageSummary,
+        _lineage: &IcebergLineageSummary,
         warehouse: Option<&WarehouseStore>,
-        local_table_dir: Option<&Path>,
+        _local_table_dir: Option<&Path>,
     ) -> Result<i64> {
         let snap_id = pub_job
             .sink_summary
@@ -1810,66 +1803,20 @@ impl<E: FlockExecutor> CascadeOrchestrator<E> {
             .map(str::trim)
             .filter(|p| !p.is_empty());
 
-        if let Some(WarehouseStore::S3Cas(s3)) = warehouse {
-            if let Some(raw) = sink_path_raw {
-                s3.check_sink_path_within_warehouse(raw)?;
+        if let Some(raw) = sink_path_raw {
+            match warehouse {
+                Some(WarehouseStore::S3Cas(w)) => w.check_sink_path_within_warehouse(raw)?,
+                Some(WarehouseStore::Registry(r)) => r
+                    .route(&wave.table, true)?
+                    .check_sink_path_within_warehouse(raw)?,
+                _ if raw.contains("://") && !raw.starts_with("file://") => {
+                    bail!(FlockError::new("unconfigured remote sink"))
+                }
+                None if !Path::new(raw.strip_prefix("file://").unwrap_or(raw)).exists() => {
+                    bail!(FlockError::new("sink missing"))
+                }
+                _ => {}
             }
-            s3.commit_lineage_summary(&wave.table, snap_id, lineage)?;
-            return Ok(snap_id);
-        }
-
-        let effective_local_dir: Option<PathBuf> = local_table_dir
-            .map(Path::to_path_buf)
-            .or_else(|| warehouse.and_then(|w| w.local_table_dir(&wave.table)));
-
-        let lineage_dir: Option<PathBuf> = if let Some(raw) = sink_path_raw {
-            if let Some(stripped) = raw.strip_prefix("file://") {
-                let p = PathBuf::from(stripped);
-                ensure!(
-                    p.exists(),
-                    FlockError::new(format!(
-                        "Flock publish sink path `{raw}` for `{}` does not exist locally; cannot commit GooseFlow Iceberg lineage",
-                        wave.table
-                    ))
-                );
-                Some(p)
-            } else if raw.contains("://") {
-                bail!(FlockError::new(format!(
-                    "cannot commit GooseFlow Iceberg lineage summary to remote sink `{raw}` for `{}`; configure an `iceberg-s3` warehouse manifest or fail closed to prevent missing watermarks",
-                    wave.table
-                )));
-            } else {
-                let p = PathBuf::from(raw);
-                ensure!(
-                    p.exists(),
-                    FlockError::new(format!(
-                        "Flock publish sink path `{raw}` for `{}` is not locally accessible; failing closed to prevent missing Iceberg lineage",
-                        wave.table
-                    ))
-                );
-                Some(p)
-            }
-        } else if let Some(dir) = effective_local_dir {
-            ensure!(
-                dir.exists(),
-                FlockError::new(format!(
-                    "configured local Iceberg table directory {} for `{}` does not exist after publish; failing closed",
-                    dir.display(),
-                    wave.table
-                ))
-            );
-            Some(dir)
-        } else if self.workspace_dsl.is_some() {
-            bail!(FlockError::new(format!(
-                "Flock publish job {} for `{}` returned no local sink_summary.target_path for committing GooseFlow Iceberg lineage; failing closed",
-                pub_job.job_id, wave.table
-            )));
-        } else {
-            None
-        };
-
-        if let Some(dir) = lineage_dir {
-            commit_iceberg_lineage_summary(&dir, snap_id, lineage)?;
         }
 
         Ok(snap_id)
@@ -1942,9 +1889,9 @@ impl<E: FlockExecutor> CascadeOrchestrator<E> {
         let tenant_id = self.tenant_map.tenant_for(wave.priority).to_owned();
         let publish_req = FlockJobRequest {
             write_origin: crate::client::gooseflow_origin(),
-            sql: publish_sql,
+            sql: atomic_sql(wave, publish_sql, lineage),
             tenant_id: Some(tenant_id),
-            idempotency_key: Some(format!("{base_idempotency_key}:publish")),
+            idempotency_key: Some(base_idempotency_key.to_owned()),
             wait_ms: Some(5_000),
             limits: crate::JobLimits {
                 timeout_ms: Some(300_000),
@@ -2084,6 +2031,29 @@ impl<E: FlockExecutor> CascadeOrchestrator<E> {
                 watermarks.insert(src.table.clone(), concrete_id);
             }
 
+            // Downstream waves must fingerprint the schema that actually landed this tick.
+            let mut current;
+            let wave = if !wave.depends_on_waves.is_empty()
+                && let ExecutionPublishMode::DirectIceberg {
+                    warehouse: Some(wh),
+                    models,
+                } = publish_mode
+                && let Some(model) = models.iter().find(|m| m.name == wave.table)
+            {
+                let mut sources = BTreeMap::new();
+                for src in &wave.pinned_sources {
+                    if let Some(mut meta) = wh.load_table_metadata(&src.table)? {
+                        let pinned = watermarks[&src.table];
+                        let state = pinned_source_state(&mut meta, pinned);
+                        sources.insert(src.table.clone(), state);
+                    }
+                }
+                current = wave.clone();
+                current.query_hash = effective_query_hash(model, &sources)?;
+                &current
+            } else {
+                wave
+            };
             // Scope the idempotency key to target prior snapshot AND per-source
             // delta endpoints so `A -> B -> A` model edits never replay an old job.
             let endpoints = wave
@@ -2101,21 +2071,16 @@ impl<E: FlockExecutor> CascadeOrchestrator<E> {
                 })
                 .collect::<Vec<_>>()
                 .join(",");
-            let prev_target = wave
-                .target_prev_snapshot_id
-                .map_or_else(|| "none".to_owned(), |id| id.to_string());
-            let mut idempotency_key = format!(
-                "gf:{}:{}:prev={prev_target}:{endpoints}:{}",
+            let digest = crate::sql_ast::fnv1a_hex64(&[
+                &endpoints,
+                &wave.query_hash,
+                &format_root_cut(&wave.aligned_root_cut),
+            ]);
+            let idempotency_key = format!(
+                "gf:{}:base={}:cut={digest}",
                 wave.table,
-                wave.query_hash,
-                format_root_cut(&wave.aligned_root_cut)
+                wave.target_prev_snapshot_id.unwrap_or(0)
             );
-            if let Some(prev) = wave.recompute_from {
-                idempotency_key.push_str(&format!(":recompute:{prev}"));
-            }
-            if wave.failed_attempts > 0 {
-                idempotency_key.push_str(&format!(":attempt:{}", wave.failed_attempts));
-            }
 
             let tenant_id = self.tenant_map.tenant_for(wave.priority).to_owned();
             let start = std::time::Instant::now();
@@ -2132,7 +2097,7 @@ impl<E: FlockExecutor> CascadeOrchestrator<E> {
 
             // Direct server-side Iceberg CTAS path for unchecked waves: avoids
             // routing all rows through Flock's row-capped `gf_candidate` input.
-            if let ExecutionPublishMode::DirectIceberg { warehouse } = publish_mode
+            if let ExecutionPublishMode::DirectIceberg { warehouse, .. } = publish_mode
                 && wave.checks.is_empty()
             {
                 let direct_cols: Option<Vec<String>> = match wave.mode.mode {
@@ -2164,9 +2129,20 @@ impl<E: FlockExecutor> CascadeOrchestrator<E> {
                     };
                     let publish_req = FlockJobRequest {
                         write_origin: crate::client::gooseflow_origin(),
-                        sql: direct_sql,
+                        sql: atomic_sql(
+                            wave,
+                            direct_sql,
+                            &IcebergLineageSummary::build(
+                                &watermarks,
+                                &wave.aligned_root_cut,
+                                wave.mode.mode,
+                                "",
+                                &idempotency_key,
+                                &wave.query_hash,
+                            ),
+                        ),
                         tenant_id: Some(tenant_id),
-                        idempotency_key: Some(format!("{idempotency_key}:publish")),
+                        idempotency_key: Some(idempotency_key.clone()),
                         wait_ms: Some(5_000),
                         limits: crate::JobLimits {
                             timeout_ms: Some(300_000),
@@ -2175,23 +2151,16 @@ impl<E: FlockExecutor> CascadeOrchestrator<E> {
                         result_mode: None,
                         inputs: BTreeMap::new(),
                     };
-                    let mut terminal_job_failure = false;
                     let pub_job = match self.executor.submit_and_wait(&publish_req) {
                         Ok(job) if job.state == FlockJobState::Succeeded => Ok(job),
-                        Ok(job) => {
-                            terminal_job_failure = matches!(
-                                job.state,
-                                FlockJobState::Failed | FlockJobState::Cancelled
-                            );
-                            Err(FlockError::new(format!(
-                                "Flock publish job {} for `{}` ended in {:?}: {}",
-                                job.job_id,
-                                wave.table,
-                                job.state,
-                                job.error.as_deref().unwrap_or("unknown error")
-                            ))
-                            .into())
-                        }
+                        Ok(job) => Err(FlockError::new(format!(
+                            "Flock publish job {} for `{}` ended in {:?}: {}",
+                            job.job_id,
+                            wave.table,
+                            job.state,
+                            job.error.as_deref().unwrap_or("unknown error")
+                        ))
+                        .into()),
                         Err(err) => Err(err),
                     };
                     let pub_job = match pub_job {
@@ -2202,7 +2171,6 @@ impl<E: FlockExecutor> CascadeOrchestrator<E> {
                             finish(WaveCommitContext {
                                 wave,
                                 run: &run,
-                                terminal_job_failure,
                                 candidate: None,
                                 published: None,
                             })?;
@@ -2227,7 +2195,6 @@ impl<E: FlockExecutor> CascadeOrchestrator<E> {
                             finish(WaveCommitContext {
                                 wave,
                                 run: &run,
-                                terminal_job_failure: false,
                                 candidate: None,
                                 published: None,
                             })?;
@@ -2238,7 +2205,6 @@ impl<E: FlockExecutor> CascadeOrchestrator<E> {
                     let snapshot = finish(WaveCommitContext {
                         wave,
                         run: &run,
-                        terminal_job_failure: false,
                         candidate: None,
                         published: Some((snap_id, &lineage)),
                     })?;
@@ -2265,7 +2231,7 @@ impl<E: FlockExecutor> CascadeOrchestrator<E> {
                 write_origin: crate::client::gooseflow_origin(),
                 sql: resolved_sql,
                 tenant_id: Some(tenant_id),
-                idempotency_key: Some(idempotency_key.clone()),
+                idempotency_key: Some(format!("{idempotency_key}:candidate")),
                 wait_ms: Some(5_000),
                 limits: crate::JobLimits {
                     timeout_ms: Some(300_000),
@@ -2274,21 +2240,16 @@ impl<E: FlockExecutor> CascadeOrchestrator<E> {
                 result_mode: None,
                 inputs: BTreeMap::new(),
             };
-            let mut terminal_job_failure = false;
             let record = match self.executor.submit_and_wait(&req) {
                 Ok(job) if job.state == FlockJobState::Succeeded => Ok(job),
-                Ok(job) => {
-                    terminal_job_failure =
-                        matches!(job.state, FlockJobState::Failed | FlockJobState::Cancelled);
-                    Err(FlockError::new(format!(
-                        "Flock job {} for `{}` ended in {:?}: {}",
-                        job.job_id,
-                        wave.table,
-                        job.state,
-                        job.error.as_deref().unwrap_or("unknown error")
-                    ))
-                    .into())
-                }
+                Ok(job) => Err(FlockError::new(format!(
+                    "Flock job {} for `{}` ended in {:?}: {}",
+                    job.job_id,
+                    wave.table,
+                    job.state,
+                    job.error.as_deref().unwrap_or("unknown error")
+                ))
+                .into()),
                 Err(err) => Err(err),
             };
             let record = match record {
@@ -2299,7 +2260,6 @@ impl<E: FlockExecutor> CascadeOrchestrator<E> {
                     finish(WaveCommitContext {
                         wave,
                         run: &run,
-                        terminal_job_failure,
                         candidate: None,
                         published: None,
                     })?;
@@ -2327,13 +2287,12 @@ impl<E: FlockExecutor> CascadeOrchestrator<E> {
                 ExecutionPublishMode::ExternalCommit => finish(WaveCommitContext {
                     wave,
                     run: &run,
-                    terminal_job_failure: false,
                     candidate: lineage
                         .as_ref()
                         .map(|summary| (&record, summary, idempotency_key.as_str())),
                     published: None,
                 })?,
-                ExecutionPublishMode::DirectIceberg { warehouse } => {
+                ExecutionPublishMode::DirectIceberg { warehouse, .. } => {
                     if let Some(summary) = lineage.as_ref() {
                         match self.publish_wave_to_iceberg_checked(
                             wave,
@@ -2346,17 +2305,15 @@ impl<E: FlockExecutor> CascadeOrchestrator<E> {
                             Ok(snap_id) => finish(WaveCommitContext {
                                 wave,
                                 run: &run,
-                                terminal_job_failure: false,
                                 candidate: None,
                                 published: Some((snap_id, summary)),
                             })?,
-                            Err((e, terminal_pub_failure)) => {
+                            Err((e, _)) => {
                                 run.wall_ms = elapsed();
                                 run.error = Some(e.to_string());
                                 finish(WaveCommitContext {
                                     wave,
                                     run: &run,
-                                    terminal_job_failure: terminal_pub_failure,
                                     candidate: None,
                                     published: None,
                                 })?;
@@ -2367,7 +2324,6 @@ impl<E: FlockExecutor> CascadeOrchestrator<E> {
                         finish(WaveCommitContext {
                             wave,
                             run: &run,
-                            terminal_job_failure: false,
                             candidate: None,
                             published: None,
                         })?
@@ -2390,4 +2346,82 @@ impl<E: FlockExecutor> CascadeOrchestrator<E> {
         }
         Ok(executed)
     }
+}
+
+// A concurrent append can advance the head after VERSION AS OF was planned.
+fn pinned_source_state(meta: &mut serde_json::Value, pinned: i64) -> TableCatalogState {
+    if let Some(id) = meta["snapshots"]
+        .as_array()
+        .and_then(|snaps| snaps.iter().find(|snap| snap["snapshot-id"] == pinned))
+        .and_then(|snap| snap["schema-id"].as_i64())
+    {
+        meta["current-schema-id"] = id.into();
+    }
+    crate::loader::catalog_state_from_iceberg_metadata(meta)
+}
+
+#[test]
+fn pinned_schema_survives_concurrent_append() {
+    let mut meta = serde_json::json!({"current-schema-id":2,"current-snapshot-id":102,
+"snapshots":[{"snapshot-id":101,"schema-id":1},{"snapshot-id":102,"schema-id":2}],
+"schemas":[{"schema-id":1,"fields":[{"id":1,"name":"x","type":"int","required":true}]},{"schema-id":2,"fields":[]}]});
+    let pinned = pinned_source_state(&mut meta, 101);
+    assert_eq!(pinned.schema_id, Some(1));
+    assert_eq!(pinned.active_fields.len(), 1);
+    assert!(pinned.active_fields[0].3);
+}
+
+fn atomic_sql(wave: &CascadeWave, sql: String, lineage: &IcebergLineageSummary) -> String {
+    let mut options = vec![format!(
+        "'expected_snapshot_id' = '{}'",
+        wave.target_prev_snapshot_id
+            .map_or_else(|| "null".to_owned(), |id| id.to_string())
+    )];
+    for key in [
+        "upstream_watermarks",
+        "root_cut",
+        "query_hash",
+        "refresh_mode",
+    ] {
+        let prop = format!("gooseflow.{key}");
+        if let Some(value) = lineage.properties.get(&prop) {
+            options.push(format!(
+                "'summary.{prop}' = '{}'",
+                value.replace('\'', "''")
+            ));
+        }
+    }
+    if sql.starts_with("INSERT INTO ") {
+        let at = "INSERT INTO ".len() + quote_sql_relation(&wave.table).len();
+        let (head, tail) = sql.split_at(at);
+        return format!("{head} WITH ({}){tail}", options.join(", "));
+    }
+    options.push("'goose.managed_by' = 'gooseflow'".into());
+    if wave.mode.mode == CascadeMode::Full
+        && (wave.target_prev_snapshot_id.is_some() || wave.recompute_from.is_some())
+    {
+        options.push("'gooseflow.recompute_after_snapshot' = NULL".into());
+    }
+    sql.replacen(
+        " USING ICEBERG AS",
+        &format!(" USING ICEBERG WITH ({}) AS", options.join(", ")),
+        1,
+    )
+}
+
+pub fn effective_query_hash(
+    model: &FlowTableModel,
+    catalog: &BTreeMap<String, TableCatalogState>,
+) -> Result<String> {
+    let mut digest = model.query_hash();
+    for source in &model.sources {
+        if let Some(state) = catalog_get_ci(catalog, &source.table)
+            && !state.active_fields.is_empty()
+        {
+            let fields =
+                crate::sql_ast::referenced_fields(&model.query_sql, source, &state.active_fields)?;
+            digest = crate::sql_ast::fnv1a_hex64(&[&digest, &source.table, &format!("{fields:?}")]);
+        }
+    }
+    Ok(digest)
 }

@@ -132,11 +132,11 @@ Those control-plane policies can be built cleanly on top of the Phase 2a telemet
 
 ## Flock operator state
 
-`flock status MODELS_PATH --catalog-state FILE` reports flow tables by name under `tables`. Current lag is the nonnegative time since the last successful refresh, in milliseconds. It is null before the first publication. SLA breach requires a known lag greater than the effective freshness target, including downstream inheritance. Blockers are `paused`, `upstream_paused`, `missing_source` or `quality_blocked`. A new attempt may clear a prior quality failure.
+`gooseflow status MODELS_PATH --workspace Goosefile.toml` reports flow tables by name under `tables`. Current lag is the nonnegative time since the last successful refresh, in milliseconds. It is null before the first publication. SLA breach requires a known lag greater than the effective freshness target, including downstream inheritance. Blockers are `paused`, `upstream_paused`, `missing_source` or `quality_blocked`. A new attempt may clear a prior quality failure.
 
 Catalog entries default to `paused=false`, `pause_reason=null`, `force_full_recompute=false` and `last_run=null`. The latest attempt records `started_ms`, `wall_ms` through the end of auditing, `mode`, `degraded_reason`, `quality_gate` and `error`. A failed attempt may have diagnostics without a published snapshot.
 
-Operator commands accept a model path followed by one flow table name and a shared `--catalog-state FILE`. Pause accepts `--reason TEXT`. Resume clears only that table's pause. Recompute with `--cascade` marks the transitive downstream closure. Requests bypass cooldown and unchanged watermarks but respect pauses and missing inputs. Only successful publication clears a request. Writers lock a sibling `.lock` file through each tick and release it before sleeping. Interventions between ticks are reloaded before the next plan. Warehouse metadata updates preserve operator state.
+Operator commands use the workspace catalog. Pause accepts `--reason TEXT` and fences descendants. Resume clears the pause and reason. Recompute stores the current snapshot ID on the table and applies once while that snapshot remains current. Use `--cascade` to include downstream tables. Each update uses the catalog pointer ETag.
 
 ### Tick wake tiers
 

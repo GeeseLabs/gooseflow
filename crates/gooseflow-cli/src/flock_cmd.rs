@@ -42,18 +42,15 @@ use gooseflow_flock::error::OptionExt;
 use gooseflow_flock::error::ResultExt;
 use gooseflow_flock::error::bail;
 use gooseflow_flock::error::ensure;
-use gooseflow_flock::load_catalog_state_file;
 use gooseflow_flock::load_goosefile;
 use gooseflow_flock::load_model_decls_from_path;
 use gooseflow_flock::loader::FlockConnectionRequest;
 use gooseflow_flock::loader::GoosefileSpec;
 use gooseflow_flock::loader::ResolvedFlockConnection;
 use gooseflow_flock::loader::goosefile_compute_connection;
-use gooseflow_flock::loader::goosefile_warehouse_read_only;
 use gooseflow_flock::loader::parse_workspace;
 use gooseflow_flock::loader::resolve_flock_connection;
 use gooseflow_flock::loader::warehouse_from_spec;
-use gooseflow_flock::save_catalog_state_file_atomic;
 use serde_json::Value;
 use serde_json::json;
 use serde_json::to_value;
@@ -61,7 +58,7 @@ use serde_json::to_value;
 pub const FLOCK_HELP: &str = "Usage:
   gooseflow validate|plan|status MODELS_PATH [OPTIONS]
   gooseflow up MODELS_PATH [--watch] [--dry-run] [OPTIONS]
-  gooseflow pause|resume|recompute MODELS_PATH TABLE [--catalog-state FILE] [--dry-run]
+  gooseflow pause|resume|recompute [MODELS_PATH] TABLE [--reason TEXT] [--cascade]
   gooseflow simulate SCENARIO.json
   gooseflow --version
 
@@ -69,7 +66,6 @@ Options:
   -w, --workspace PATH   Goosefile.toml (GOOSE_WORKSPACE)
   --profile NAME         Workspace profile (GOOSE_PROFILE)
   --base TABLE           Declare a source (repeatable)
-  --catalog-state FILE   Persist controller state
   --connection NAME      Connection in config.toml (GOOSE_CONFIG)
   --endpoint URL         Override compute endpoint (GOOSE_ENDPOINT)
   --tenant ID            Explicit gateway tenant
@@ -84,7 +80,6 @@ Options:
 struct FlockFlags {
     positional: Vec<String>,
     base_tables: Vec<String>,
-    catalog_state: Option<PathBuf>,
     profile: Option<String>,
     tenant: Option<String>,
     watch: bool,
@@ -157,10 +152,6 @@ fn parse_flock_flags(args: &[String]) -> FlockResult<FlockFlags> {
         } else if let Some(v) = arg.strip_prefix("--base=") {
             ensure!(!v.is_empty(), FlockError::new("empty value for --base"));
             flags.base_tables.push(v.to_owned());
-        } else if arg == "--catalog-state" {
-            flags.catalog_state = Some(PathBuf::from(take_val("--catalog-state", &mut i)?));
-        } else if let Some(v) = arg.strip_prefix("--catalog-state=") {
-            flags.catalog_state = Some(PathBuf::from(v));
         } else if arg == "--watch" {
             flags.watch = true;
         } else if arg == "--tenant" {
@@ -338,29 +329,6 @@ fn load_warehouse_store_from_flags(
     Ok(None)
 }
 
-/// Refuses to run write commands against a Goosefile catalog marked `read_only`.
-fn ensure_writable_goosefile_catalog(
-    loaded_goosefile: Option<&LoadedGoosefile>,
-    dry_run: bool,
-) -> FlockResult<()> {
-    if dry_run {
-        return Ok(());
-    }
-    let Some(spec) = loaded_goosefile.and_then(|gf| gf.spec.as_ref()) else {
-        return Ok(());
-    };
-    let Some((alias, read_only)) = goosefile_warehouse_read_only(spec)? else {
-        return Ok(());
-    };
-    ensure!(
-        !read_only,
-        FlockError::new(format!(
-            "Goosefile catalog `{alias}` is read_only; set `read_only = false` in [catalogs.{alias}] to let GooseFlow write"
-        ))
-    );
-    Ok(())
-}
-
 fn build_http_client_from_resolved(conn: &ResolvedFlockConnection) -> FlockResult<HttpFlockClient> {
     let mut cfg = FlockClientConfig::new(conn.endpoint.clone());
     if let Some(ms) = conn.timeout_ms {
@@ -397,10 +365,6 @@ fn resolve_base_tables(
     bases.into_iter().collect()
 }
 
-/// Overlays live Iceberg snapshots from a loaded [`WarehouseStore`] (`local` or
-/// `iceberg-s3`) onto `state`, preserving lineage and refresh timestamp metadata
-/// from `state` whenever both refer to the exact same snapshot ID, and clearing
-/// stale cached snapshots when an explicitly configured table is absent.
 fn overlay_warehouse_store_state(
     state: &mut BTreeMap<String, TableCatalogState>,
     store: &WarehouseStore,
@@ -419,59 +383,18 @@ fn overlay_warehouse_store_state(
     }
     for table_name in candidate_tables {
         if let Some(meta) = store.load_table_metadata(&table_name)? {
-            let mut live = catalog_state_from_iceberg_metadata(&meta);
-            if let Some(prev) = state.get(&table_name) {
-                live.paused = prev.paused;
-                live.pause_reason = prev.pause_reason.clone();
-                live.force_full_recompute = prev.force_full_recompute;
-                live.last_run = prev.last_run.clone();
-                live.failed_attempts = prev.failed_attempts;
-            }
-            if let Some(prev) = state.get(&table_name)
-                && prev.current_snapshot_id == live.current_snapshot_id
-            {
-                if live.upstream_watermarks.is_empty() && !prev.upstream_watermarks.is_empty() {
-                    live.upstream_watermarks = prev.upstream_watermarks.clone();
-                }
-                if live.root_cut.is_empty() && !prev.root_cut.is_empty() {
-                    live.root_cut = prev.root_cut.clone();
-                }
-                if live.query_hash.is_none() {
-                    live.query_hash = prev.query_hash.clone();
-                }
-                if live.last_refresh_ms.is_none() {
-                    live.last_refresh_ms = prev.last_refresh_ms;
-                }
-            }
-            state.insert(table_name, live);
-        } else if store.is_explicitly_configured(&table_name) {
-            // Explicitly configured source/table is missing or empty:
-            // invalidate any stale cached snapshot from state.json.
-            if let Some(prev) = state.get_mut(&table_name) {
-                prev.current_snapshot_id = None;
-                prev.snapshot_history.clear();
-            }
+            state.insert(table_name, catalog_state_from_iceberg_metadata(&meta));
         }
     }
     Ok(())
 }
 
-/// Loads catalog state by reading optional `--catalog-state STATE.json` as a
-/// baseline and overlaying live Iceberg metadata from the selected workspace.
-/// Live warehouse snapshots always take precedence over stale file entries; when
-/// both refer to the exact same snapshot ID, lineage metadata from the state
-/// file is preserved if absent from Iceberg snapshot summary or table properties.
 fn load_combined_catalog_state_with_store(
     flags: &FlockFlags,
     models: &[FlowTableModel],
     warehouse: Option<&WarehouseStore>,
 ) -> FlockResult<BTreeMap<String, TableCatalogState>> {
     let mut state = BTreeMap::new();
-
-    if let Some(state_path) = &flags.catalog_state {
-        let file_state = load_catalog_state_file(state_path)?;
-        state.extend(file_state);
-    }
 
     if let Some(store) = warehouse {
         overlay_warehouse_store_state(&mut state, store, flags, models)?;
@@ -487,28 +410,6 @@ fn load_combined_catalog_state(
 ) -> FlockResult<BTreeMap<String, TableCatalogState>> {
     let warehouse = load_warehouse_store_from_flags(flags, loaded_goosefile)?;
     load_combined_catalog_state_with_store(flags, models, warehouse.as_ref())
-}
-
-// Lock a stable sibling, not the catalog inode replaced by atomic rename.
-fn lock_state(flags: &FlockFlags) -> FlockResult<Option<std::fs::File>> {
-    let Some(path) = &flags.catalog_state else {
-        return Ok(None);
-    };
-    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
-        std::fs::create_dir_all(parent)
-            .or_raise(|| FlockError::new("creating catalog directory"))?;
-    }
-    let mut lock = path.as_os_str().to_owned();
-    lock.push(".lock");
-    let file = std::fs::File::options()
-        .create(true)
-        .truncate(false)
-        .write(true)
-        .open(lock)
-        .or_raise(|| FlockError::new("opening catalog lock"))?;
-    file.lock()
-        .or_raise(|| FlockError::new("locking catalog"))?;
-    Ok(Some(file))
 }
 
 fn status(
@@ -561,13 +462,15 @@ fn intervene(
     table: &str,
     flags: &FlockFlags,
     models: &[FlowTableModel],
+    loaded: Option<&LoadedGoosefile>,
 ) -> FlockResult<Value> {
-    let path = flags
-        .catalog_state
-        .as_deref()
-        .ok_or_raise(|| FlockError::new("provide --catalog-state for table operations"))?;
-    let _guard = lock_state(flags)?;
-    let mut state = load_catalog_state_file(path)?;
+    let store = load_warehouse_store_from_flags(flags, loaded)?;
+    let Some(WarehouseStore::Registry(ref reg)) = store else {
+        bail!(FlockError::new(
+            "table operations require an Iceberg workspace"
+        ))
+    };
+    let state = load_combined_catalog_state_with_store(flags, models, store.as_ref())?;
     let bases = resolve_base_tables(&flags.base_tables, models, &state);
     let refs: Vec<_> = bases.iter().map(String::as_str).collect();
     let plan = build_cascade_plan(&refs, models, &state)?;
@@ -589,16 +492,10 @@ fn intervene(
         }
     }
     for name in &changed {
-        let entry = state.entry(name.clone()).or_default();
-        if op == "recompute" {
-            entry.force_full_recompute = true;
-        } else {
-            entry.paused = op == "pause";
-            entry.pause_reason = flags.reason.clone();
+        let wh = reg.route(name, true)?;
+        if !flags.dry_run {
+            wh.control(name, op, flags.reason.as_deref())?;
         }
-    }
-    if !flags.dry_run {
-        save_catalog_state_file_atomic(path, &state)?;
     }
     Ok(json!({"operation":op,"tables":changed,"dry_run":flags.dry_run}))
 }
@@ -607,12 +504,15 @@ pub fn run_flock_cli(subcmd: &str, extra: &[String]) -> FlockResult<Value> {
     if matches!(subcmd, "--help" | "-h") {
         return Ok(json!({ "help": FLOCK_HELP }));
     }
-    let flags = parse_flock_flags(extra)?;
+    let mut flags = parse_flock_flags(extra)?;
+    let default_path = if Path::new("models.sql").is_file() {
+        String::from("models.sql")
+    } else {
+        String::from("models")
+    };
     let (models_path, table) = match (flags.positional.as_slice(), subcmd) {
         ([path, table], "pause" | "resume" | "recompute") => (path, Some(table)),
-        ([_], "pause" | "resume" | "recompute") => {
-            bail!(FlockError::new("missing flow table name"))
-        }
+        ([table], "pause" | "resume" | "recompute") => (&default_path, Some(table)),
         ([path], _) => (path, None),
         _ => bail!(FlockError::new(FLOCK_HELP)),
     };
@@ -622,11 +522,8 @@ pub fn run_flock_cli(subcmd: &str, extra: &[String]) -> FlockResult<Value> {
     );
     let subcmd = if flags.watch { "control" } else { subcmd };
     validate_flags_for_subcommand(subcmd, &flags)?;
-    let (models, views) = load_model_decls_from_path(Path::new(models_path))?;
+    let (mut models, mut views) = load_model_decls_from_path(Path::new(models_path))?;
 
-    if let Some(table) = table {
-        return intervene(subcmd, table, &flags, &models);
-    }
     let loaded_goosefile = flags
         .goosefile
         .as_deref()
@@ -636,12 +533,26 @@ pub fn run_flock_cli(subcmd: &str, extra: &[String]) -> FlockResult<Value> {
         .as_ref()
         .and_then(LoadedGoosefile::compute_connection);
 
-    let scope = loaded_goosefile
-        .as_ref()
-        .and_then(|gf| gf.spec.as_ref())
-        .map(gooseflow_flock::loader::view_scope)
-        .transpose()?
-        .flatten();
+    let scope = None;
+    let mut target = table.cloned();
+    if let Some(spec) = loaded_goosefile.as_ref().and_then(|g| g.spec.as_ref()) {
+        let write = subcmd == "validate" || (!flags.dry_run && matches!(subcmd, "up" | "control"));
+        for m in &mut models {
+            spec.bind(&mut m.name, &mut m.query_sql, &mut m.sources, write)?;
+        }
+        for v in &mut views {
+            spec.bind(&mut v.name, &mut v.query_sql, &mut v.sources, write)?;
+        }
+        for b in &mut flags.base_tables {
+            *b = spec.qualify(b, false)?;
+        }
+        if let Some(name) = &mut target {
+            *name = spec.qualify(name, true)?;
+        }
+    }
+    if let Some(name) = target {
+        return intervene(subcmd, &name, &flags, &models, loaded_goosefile.as_ref());
+    }
     match subcmd {
         "status" => status(&flags, &models, loaded_goosefile.as_ref(), current_utc_ms()),
         "validate" => {
@@ -679,12 +590,6 @@ pub fn run_flock_cli(subcmd: &str, extra: &[String]) -> FlockResult<Value> {
             to_value(plan).or_raise(|| FlockError::new("serializing cascade plan JSON"))
         }
         "up" => {
-            ensure_writable_goosefile_catalog(loaded_goosefile.as_ref(), flags.dry_run)?;
-            let _guard = if flags.dry_run {
-                None
-            } else {
-                lock_state(&flags)?
-            };
             let warehouse_store =
                 load_warehouse_store_from_flags(&flags, loaded_goosefile.as_ref())?;
             let mut catalog =
@@ -731,12 +636,7 @@ pub fn run_flock_cli(subcmd: &str, extra: &[String]) -> FlockResult<Value> {
                     force_refresh: true,
                     ..Default::default()
                 },
-                |state| {
-                    if let Some(path) = &flags.catalog_state {
-                        save_catalog_state_file_atomic(path, state)?;
-                    }
-                    Ok(())
-                },
+                |_| Ok(()),
             )?;
             let executed = report.executed;
             let all_missing_sources = executed.is_empty()
@@ -770,11 +670,9 @@ pub fn run_flock_cli(subcmd: &str, extra: &[String]) -> FlockResult<Value> {
                 "executed": executed,
                 "published_views": report.published_views,
                 "wake_tier": report.wake_tier,
-                "catalog_state_saved": flags.catalog_state.is_some(),
             }))
         }
         "control" => {
-            ensure_writable_goosefile_catalog(loaded_goosefile.as_ref(), flags.dry_run)?;
             let warehouse_store =
                 load_warehouse_store_from_flags(&flags, loaded_goosefile.as_ref())?;
             let mut catalog =
@@ -840,31 +738,20 @@ pub fn run_flock_cli(subcmd: &str, extra: &[String]) -> FlockResult<Value> {
                 &mut catalog,
                 &options,
                 |_tick, state| {
-                    let guard = lock_state(&flags)?;
-                    if flags.catalog_state.is_some() {
-                        *state = load_combined_catalog_state_with_store(
-                            &flags,
-                            &models,
-                            warehouse_store.as_ref(),
-                        )?;
-                    } else if let Some(store) = warehouse_store.as_ref() {
-                        overlay_warehouse_store_state(state, store, &flags, &models)?;
-                    }
-                    Ok((current_utc_ms(), guard))
+                    *state = load_combined_catalog_state_with_store(
+                        &flags,
+                        &models,
+                        warehouse_store.as_ref(),
+                    )?;
+                    Ok((current_utc_ms(), ()))
                 },
-                |state| {
-                    if let Some(state_path) = &flags.catalog_state {
-                        save_catalog_state_file_atomic(state_path, state)?;
-                    }
-                    Ok(())
-                },
+                |_| Ok(()),
             )?;
 
             Ok(json!({
                 "dry_run": false,
                 "base_tables": bases,
                 "ticks": reports,
-                "catalog_state_saved": flags.catalog_state.is_some(),
             }))
         }
         other => bail!(FlockError::new(format!(
@@ -899,7 +786,11 @@ impl Server {
         let path = flags.goosefile.as_deref().ok_or_raise(|| {
             FlockError::new("local execution requires a Goosefile.toml workspace or --endpoint")
         })?;
-        let mut cmd = Command::new(std::env::var_os("GOOSE_BIN").unwrap_or_else(|| "goose".into()));
+        let mut cmd = Command::new(
+            std::env::var_os("GOOSE_BIN")
+                .filter(|p| !p.is_empty())
+                .unwrap_or_else(|| "goose".into()),
+        );
         cmd.env_remove("GOOSE_TOKEN")
             .env_remove("GOOSE_TOKEN_FILE")
             .env_remove("GOOSE_INSECURE_NO_AUTH")

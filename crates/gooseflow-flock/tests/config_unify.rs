@@ -134,7 +134,7 @@ auth = "chain"
     let (chain_cfg, chain_creds) =
         resolve_goosefile_s3_config_with_env(&vhost_spec, dir.path(), &env_map(&[]))?
             .expect("should resolve aws_chain catalog");
-    assert_eq!(chain_cfg.namespace, "main");
+    assert_eq!(chain_cfg.namespace, "default");
     assert_eq!(chain_cfg.catalog_alias.as_deref(), Some("prod"));
     assert_eq!(chain_cfg.region.as_deref(), Some("eu-central-1"));
     assert_eq!(chain_cfg.path_style, None);
@@ -173,7 +173,7 @@ fn goosefile_local_iceberg_catalog_and_defaults_selection() -> Result<()> {
     write_local_iceberg_table(&dir.path().join("wh_a").join("orders"), 77);
     write_local_iceberg_table(&dir.path().join("wh_b").join("orders"), 88);
 
-    // Ambiguous multiple warehouse catalogs without [defaults].use must fail clearly.
+    // Multiple catalogs may be addressed explicitly without defaults.
     let multi_no_default = dir.path().join("Goosefile.ambiguous.toml");
     std::fs::write(
         &multi_no_default,
@@ -188,8 +188,8 @@ uri = "./wh_b"
 "#,
     )
     .unwrap();
-    let err = load_warehouse_store_from_goosefile(&multi_no_default).unwrap_err();
-    assert!(err.to_string().contains("multiple warehouse catalogs"));
+    let store = load_warehouse_store_from_goosefile(&multi_no_default)?;
+    assert!(store.load_table_metadata("orders").is_err());
 
     // Selecting via [defaults].use opens the chosen local warehouse.
     let selected = dir.path().join("Goosefile.toml");
@@ -211,16 +211,19 @@ read_only = false
     )
     .unwrap();
     let store = load_warehouse_store_from_goosefile(&selected)?;
-    let meta = store
-        .load_table_metadata("orders")?
-        .expect("orders metadata should load");
-    assert_eq!(meta["current-snapshot-id"].as_i64(), Some(88));
-
-    // Qualified alias.table also resolves cleanly against local warehouse root.
-    let qual_meta = store
-        .load_table_metadata("b.orders")?
-        .expect("qualified b.orders metadata should load");
-    assert_eq!(qual_meta["current-snapshot-id"].as_i64(), Some(88));
+    assert_eq!(
+        load_goosefile_spec(&selected)?.qualify("b.org.sales.orders", true)?,
+        "b.org.sales.orders"
+    );
+    assert!(
+        store
+            .load_table_metadata("missing.org.sales.orders")
+            .is_err()
+    );
+    assert!(store.load_table_metadata("b.org.sales.orders")?.is_none());
+    assert!(store.load_table_metadata("b.main.orders")?.is_none());
+    assert!(store.load_table_metadata("a.main.orders")?.is_none());
+    assert!(store.load_table_metadata("missing.main.orders").is_err());
     Ok(())
 }
 

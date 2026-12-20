@@ -48,8 +48,6 @@ use goose_iceberg_spec::TableMetadata;
 use goose_iceberg_spec::manifest;
 use goose_iceberg_storage::OpendalObjectIO;
 use goose_iceberg_storage::S3Builder;
-use gooseflow_flock::CascadeMode;
-use gooseflow_flock::IcebergLineageSummary;
 use gooseflow_flock::LINEAGE_SNAPSHOT_ID_PROP;
 use gooseflow_flock::Result;
 use gooseflow_flock::S3CasWarehouse;
@@ -190,16 +188,14 @@ fn hermetic_s3_cas_lineage_compaction_recovery_and_overwrite_invalidation() -> R
             .is_none()
     );
 
-    // 2. Commit GooseFlow lineage via S3-CAS properties (immutable snapshots preserved!)
-    let lineage = IcebergLineageSummary::build(
-        &BTreeMap::from([("lake.public.orders".to_owned(), 50)]),
-        &BTreeMap::from([("lake.public.orders".to_owned(), 50)]),
-        CascadeMode::Full,
-        "job-1",
-        "key-1",
+    let marks = BTreeMap::from([("lake.public.orders".to_owned(), 50)]);
+    s3_wh.advance_watermark_metadata(
+        "lake.public.clean_orders",
+        100,
+        &marks,
+        &marks,
         "abcd1234abcd1234",
-    );
-    s3_wh.commit_lineage_summary("lake.public.clean_orders", 100, &lineage)?;
+    )?;
 
     let meta_after = s3_wh
         .load_table_metadata("lake.public.clean_orders")?
@@ -248,7 +244,7 @@ fn hermetic_s3_cas_lineage_compaction_recovery_and_overwrite_invalidation() -> R
     );
 
     // 4. External pure compaction (`operation = replace`, snap 101) without touching `properties`:
-    //    lineage MUST recover cleanly from ancestor snapshot 100!
+    //    an old table-level anchor must expire.
     let loaded_before_compact = s3_wh.catalog().load_table(&ident).unwrap();
     assert_eq!(
         loaded_before_compact.metadata.json()["properties"][MANAGED_BY_PROPERTY],
@@ -283,11 +279,8 @@ fn hermetic_s3_cas_lineage_compaction_recovery_and_overwrite_invalidation() -> R
         st_compact.last_transition,
         UpstreamTransition::CompactionOnly
     );
-    assert_eq!(
-        st_compact.upstream_watermarks.get("lake.public.orders"),
-        Some(&51)
-    );
-    assert_eq!(st_compact.query_hash.as_deref(), Some("abcd1234abcd1234"));
+    assert!(st_compact.upstream_watermarks.is_empty());
+    assert!(st_compact.query_hash.is_none());
 
     // 5. External logical `overwrite` (snap 102) without updating `lineage_snapshot_id`: stale
     //    properties MUST be invalidated so GooseFlow forces a FULL rebuild!
@@ -334,7 +327,7 @@ fn hermetic_s3_cas_lineage_compaction_recovery_and_overwrite_invalidation() -> R
         let advance =
             s3_wh.advance_watermark_metadata(table, 102, &marks, &marks, "abcd1234abcd1234");
         let adopted = catalog.load_table(&ident).unwrap();
-        let commit = s3_wh.commit_lineage_summary(table, 102, &lineage);
+        let commit = s3_wh.control(table, "pause", Some("maintenance"));
         if owner.trim().is_empty() || owner == MANAGED_BY_GOOSEFLOW {
             advance?;
             assert_eq!(
@@ -370,6 +363,52 @@ fn hermetic_s3_cas_lineage_compaction_recovery_and_overwrite_invalidation() -> R
             .check_sink_path_within_warehouse("s3://other/warehouse/public/clean_orders")
             .is_err()
     );
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn local_warehouse_sink_path_check_resolves_symlinks_and_rejects_escape() -> Result<()> {
+    let tmp = tempfile::tempdir().unwrap();
+    let real_wh = tmp.path().join("real_warehouse");
+    std::fs::create_dir_all(&real_wh).unwrap();
+    let link_wh = tmp.path().join("link_warehouse");
+    std::os::unix::fs::symlink(&real_wh, &link_wh).unwrap();
+
+    let local_wh = S3CasWarehouse::local(&real_wh, "lake", "default")?;
+    let linked_table = link_wh.join("orders_dt");
+    local_wh.check_sink_path_within_warehouse(&linked_table.to_string_lossy())?;
+    local_wh.check_sink_path_within_warehouse(&format!("file://{}", linked_table.display()))?;
+
+    // Sibling prefix, parent traversal, and remote scheme must all fail closed.
+    assert!(
+        local_wh
+            .check_sink_path_within_warehouse(
+                &tmp.path()
+                    .join("real_warehouse_other/orders_dt")
+                    .to_string_lossy()
+            )
+            .is_err()
+    );
+    assert!(
+        local_wh
+            .check_sink_path_within_warehouse(&format!("{}/../outside", link_wh.display()))
+            .is_err()
+    );
+    assert!(
+        local_wh
+            .check_sink_path_within_warehouse(&format!(
+                "{}/nonexistent/../../outside",
+                link_wh.display()
+            ))
+            .is_err()
+    );
+    assert!(
+        local_wh
+            .check_sink_path_within_warehouse("s3://lake/warehouse/orders_dt")
+            .is_err()
+    );
+    assert!(local_wh.check_sink_path_within_warehouse("").is_err());
     Ok(())
 }
 

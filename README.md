@@ -50,12 +50,12 @@ GooseFlow is a lightweight **Flock Client** that parses declarative `CREATE FLOW
 ```text
 gooseflow validate examples/iceberg-s3/models.sql --workspace examples/iceberg-s3/Goosefile.toml
 gooseflow plan examples/iceberg-s3/models.sql --workspace examples/iceberg-s3/Goosefile.toml
-gooseflow up examples/iceberg-s3/models.sql --workspace examples/iceberg-s3/Goosefile.toml --connection local --catalog-state state.json
-gooseflow up examples/iceberg-s3/models.sql --watch --workspace examples/iceberg-s3/Goosefile.toml --connection local --catalog-state state.json --once
-gooseflow status examples/iceberg-s3/models.sql --workspace examples/iceberg-s3/Goosefile.toml --catalog-state state.json
-gooseflow pause examples/models.sql clean_orders --reason maintenance --catalog-state state.json
-gooseflow recompute examples/models.sql clean_orders --cascade --catalog-state state.json
-gooseflow resume examples/models.sql clean_orders --catalog-state state.json
+gooseflow up examples/iceberg-s3/models.sql --workspace examples/iceberg-s3/Goosefile.toml --connection local
+gooseflow up examples/iceberg-s3/models.sql --watch --workspace examples/iceberg-s3/Goosefile.toml --connection local --once
+gooseflow status examples/iceberg-s3/models.sql --workspace examples/iceberg-s3/Goosefile.toml
+gooseflow pause examples/models.sql clean_orders --reason maintenance --workspace examples/Goosefile.toml
+gooseflow recompute examples/models.sql clean_orders --cascade --workspace examples/Goosefile.toml
+gooseflow resume examples/models.sql clean_orders --workspace examples/Goosefile.toml
 gooseflow simulate examples/scenario.json
 ```
 
@@ -85,7 +85,7 @@ GROUP BY uid;
 
 - `FRESHNESS` accepts compact durations (`'30s'`, `'1m'`, `'2h'`), long durations (`'30 seconds'`, `'1 minute'`, `'2 hours'`), or `DOWNSTREAM` (inherit tightest downstream freshness).
 - `CHECK` / `ASSERT` predicates must evaluate to true for every row. By default (`ON FAILURE BLOCK`), any violation or audit error blocks publication and its downstream branch. Use `ON FAILURE WARN` to record a warning and still publish. Checked Flow Tables materialize a full candidate for audit before publishing; unchecked Flow Tables publish directly via server-side `CREATE OR REPLACE TABLE ... USING ICEBERG`.
-- Use the same `--catalog-state` path for `up`, `control`, and operator commands (`status`, `pause`, `resume`, `recompute`). Pausing a Flow Table also fences its descendants. Recompute requests persist until publication succeeds; add `--cascade` to include all descendants.
+- Use the same workspace for `up`, `control`, and operator commands (`status`, `pause`, `resume`, `recompute`). Pausing a Flow Table also fences its descendants. Recompute requests persist until publication succeeds; add `--cascade` to include all descendants.
 
 ## Architecture & Roadmap
 

@@ -40,8 +40,8 @@ Validate the workspace, inspect the plan, materialize all Flow Tables and inspec
 ```bash
 gooseflow validate examples/models.sql --workspace examples/Goosefile.toml --endpoint http://127.0.0.1:8080
 gooseflow plan examples/models.sql --workspace examples/Goosefile.toml
-gooseflow up examples/models.sql --workspace examples/Goosefile.toml --catalog-state /tmp/gooseflow-state.json --endpoint http://127.0.0.1:8080
-gooseflow status examples/models.sql --workspace examples/Goosefile.toml --catalog-state /tmp/gooseflow-state.json
+gooseflow up examples/models.sql --workspace examples/Goosefile.toml --endpoint http://127.0.0.1:8080
+gooseflow status examples/models.sql --workspace examples/Goosefile.toml
 ```
 
 Append new rows and run an incremental reconciliation tick:
@@ -55,15 +55,15 @@ curl -sf -X POST http://127.0.0.1:8080/api/v1/jobs \
     "wait_ms": 5000
   }'
 
-gooseflow up examples/models.sql --watch --workspace examples/Goosefile.toml --catalog-state /tmp/gooseflow-state.json --endpoint http://127.0.0.1:8080 --once --force
+gooseflow up examples/models.sql --watch --workspace examples/Goosefile.toml --endpoint http://127.0.0.1:8080 --once --force
 ```
 
 Operator interventions (`pause`, `recompute`, `resume`):
 
 ```bash
-gooseflow pause examples/models.sql clean_orders --reason maintenance --catalog-state /tmp/gooseflow-state.json
-gooseflow recompute examples/models.sql clean_orders --cascade --catalog-state /tmp/gooseflow-state.json
-gooseflow resume examples/models.sql clean_orders --catalog-state /tmp/gooseflow-state.json
+gooseflow pause examples/models.sql clean_orders --reason maintenance --workspace examples/Goosefile.toml
+gooseflow recompute examples/models.sql clean_orders --cascade --workspace examples/Goosefile.toml
+gooseflow resume examples/models.sql clean_orders --workspace examples/Goosefile.toml
 ```
 
 ## 3. Serverless `iceberg-s3` End-to-End Pipeline (No Catalog Server)

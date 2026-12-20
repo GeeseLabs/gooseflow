@@ -331,21 +331,46 @@ impl<E: FlockExecutor> FlockController<E> {
             });
         }
 
-        let published_views = if self.views.is_empty() {
-            vec![]
-        } else if let Some(WarehouseStore::S3Cas(wh)) = &self.warehouse {
-            wh.publish_views(&self.views, &self.orchestrator.executor)?
-        } else if let Some(WarehouseStore::Local(layout)) = &self.warehouse
-            && let Some(root) = &layout.warehouse_root
-        {
-            crate::s3_cas::publish_local(
-                root,
-                self.view_scope.as_ref(),
-                &self.views,
-                &self.orchestrator.executor,
-            )?
-        } else {
-            return Err(FlockError::new("publishing views requires an Iceberg catalog").into());
+        let publish_views = || -> Result<Vec<_>> {
+            Ok(if self.views.is_empty() {
+                vec![]
+            } else if let Some(WarehouseStore::Registry(reg)) = &self.warehouse {
+                let mut outcomes = vec![];
+                let mut hashes = BTreeMap::new();
+                for mut view in self.views.clone() {
+                    for source in view.source_names() {
+                        let schema = if let Some(h) = hashes.get(&source) {
+                            String::clone(h)
+                        } else {
+                            reg.route(&source, false)?
+                                .load_table_metadata(&source)?
+                                .map(|v| v["current-schema-id"].to_string())
+                                .unwrap_or_default()
+                        };
+                        view.query_hash =
+                            crate::sql_ast::fnv1a_hex64(&[&view.query_hash, &source, &schema]);
+                    }
+                    hashes.insert(view.name.clone(), view.query_hash.clone());
+                    outcomes.extend(
+                        reg.route(&view.name, true)?
+                            .publish_views(&[view], &self.orchestrator.executor)?,
+                    );
+                }
+                outcomes
+            } else if let Some(WarehouseStore::S3Cas(wh)) = &self.warehouse {
+                wh.publish_views(&self.views, &self.orchestrator.executor)?
+            } else if let Some(WarehouseStore::Local(layout)) = &self.warehouse
+                && let Some(root) = &layout.warehouse_root
+            {
+                crate::s3_cas::publish_local(
+                    root,
+                    self.view_scope.as_ref(),
+                    &self.views,
+                    &self.orchestrator.executor,
+                )?
+            } else {
+                return Err(FlockError::new("publishing views requires an Iceberg catalog").into());
+            })
         };
         // Advance watermarks for pure compaction-only NoOp waves without running compute.
         let mut advanced_any_compaction = false;
@@ -384,6 +409,7 @@ impl<E: FlockExecutor> FlockController<E> {
         }
 
         if tick_plan.due_waves.is_empty() {
+            let published_views = publish_views()?;
             return Ok(FlockTickReport {
                 tick,
                 now_ms,
@@ -418,6 +444,7 @@ impl<E: FlockExecutor> FlockController<E> {
         let executed = self.orchestrator.execute_observed_with_mode(
             &filtered_plan,
             ExecutionPublishMode::DirectIceberg {
+                models,
                 warehouse: self.warehouse.as_ref(),
             },
             |ctx| {
@@ -426,9 +453,6 @@ impl<E: FlockExecutor> FlockController<E> {
                     // Save diagnostics without touching the published cut or a pending recompute.
                     let state = catalog.entry(table.to_owned()).or_default();
                     state.last_run = Some(ctx.run.clone());
-                    if ctx.terminal_job_failure {
-                        state.failed_attempts = state.failed_attempts.saturating_add(1);
-                    }
                     on_wave_committed(catalog)?;
                     return Ok(None);
                 };
@@ -469,18 +493,23 @@ impl<E: FlockExecutor> FlockController<E> {
                 );
                 state.force_full_recompute = false;
                 state.query_hash = Some(ctx.wave.query_hash.clone());
-                state.failed_attempts = 0;
                 if let Some(wh) = self.warehouse.as_ref()
-                    && let Ok(cols) = wh.schema_column_names(table)
-                    && !cols.is_empty()
+                    && let Ok(Some(meta)) = wh.load_table_metadata(table)
                 {
-                    state.schema_columns = cols;
+                    let live = crate::loader::catalog_state_from_iceberg_metadata(&meta);
+                    if live.current_snapshot_id == Some(snap_id) {
+                        state.schema_columns = live.schema_columns;
+                        state.active_fields = live.active_fields;
+                        state.schema_id = live.schema_id;
+                        state.has_float_columns = live.has_float_columns;
+                    }
                 }
                 on_wave_committed(catalog)?;
                 Ok(Some(snap_id))
             },
         )?;
 
+        let published_views = publish_views()?;
         Ok(FlockTickReport {
             tick,
             now_ms,

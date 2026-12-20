@@ -122,7 +122,7 @@ fn write_iceberg_metadata(table_dir: &Path, snapshot_id: i64) {
 fn cli_goosefile_warehouse_and_client_toml_connection_end_to_end() -> Result<()> {
     let dir = tempfile::tempdir().unwrap();
     let wh_dir = dir.path().join("warehouse");
-    write_iceberg_metadata(&wh_dir.join("orders"), 1001);
+    common::seed(&wh_dir, "orders", 1001, None);
 
     let model_path = dir.path().join("models.sql");
     std::fs::write(
@@ -183,7 +183,7 @@ connection = "staging"
             goosefile.to_str().unwrap(),
         ]),
     )?;
-    assert!(st["tables"]["orders_dt"].is_object());
+    assert!(st["tables"]["lake.default.orders_dt"].is_object());
 
     // 2. Start loopback mock Flock server; wire it into config.toml under [connection.staging] and
     //    [connection.explicit_conn] so we verify Goosefile `compute` and `--connection` precedence
@@ -220,9 +220,9 @@ bearer_token = "tok-from-explicit"
         for seq in 1..=2u64 {
             let (mut stream, _) = listener.accept().unwrap();
             let req = read_http_request(&mut stream);
-            captured_srv.lock().unwrap().push(req);
+            captured_srv.lock().unwrap().push(req.clone());
             let snap = 5000 + seq as i64;
-            write_iceberg_metadata(&dt_dir, snap);
+            common::seed(dt_dir.parent().unwrap(), "orders_dt", snap, Some(&req));
             let body = serde_json::to_string(&json!({
                 "job_id": seq,
                 "state": "SUCCEEDED",
@@ -238,8 +238,6 @@ bearer_token = "tok-from-explicit"
             write_http_json_response(&mut stream, &body);
         }
     });
-
-    let state_path = dir.path().join("state.json");
 
     // 2a. `flock up` without --endpoint or --connection resolves Goosefile `connection =
     // "staging"`.
@@ -263,15 +261,18 @@ bearer_token = "tok-from-explicit"
             model_path.to_str().unwrap(),
             "--workspace",
             goosefile.to_str().unwrap(),
-            "--catalog-state",
-            state_path.to_str().unwrap(),
         ]),
     )?;
     assert_eq!(up_res["executed"].as_array().map(Vec::len), Some(1));
 
     // Advance the upstream source snapshot so the next control tick has a due wave to submit
     // (a `control --force` tick on an unchanged source plans a NoOp wave and submits nothing).
-    write_iceberg_metadata(&wh_dir.join("orders"), 1002);
+    common::seed(&wh_dir, "orders", 1002, None);
+    gooseflow_flock::S3CasWarehouse::local(&wh_dir, "lake", "default")?.control(
+        "orders_dt",
+        "recompute",
+        None,
+    )?;
 
     // 2b. `flock control` with explicit `--connection explicit_conn` overrides Goosefile `compute`.
     let ctrl_res = execute(
@@ -282,8 +283,6 @@ bearer_token = "tok-from-explicit"
             goosefile.to_str().unwrap(),
             "--connection",
             "explicit_conn",
-            "--catalog-state",
-            state_path.to_str().unwrap(),
             "--watch",
             "--once",
             "--force",
@@ -305,6 +304,12 @@ bearer_token = "tok-from-explicit"
         reqs[1]
     );
     // Host-bound local Goosefile must NOT be forwarded in per-request `workspace` JSON.
+    assert!(reqs[0].contains("gf:lake.default.orders_dt:base=0:cut="));
+    assert!(reqs[0].contains("USING ICEBERG WITH ('expected_snapshot_id' = 'null'"));
+    assert!(!reqs[0].contains("gooseflow.recompute_after_snapshot' = NULL"));
+    assert!(reqs[1].contains("gooseflow.recompute_after_snapshot' = NULL"));
+    assert!(reqs[1].contains("expected_snapshot_id' = '5001"));
+    assert!(reqs[1].contains("lake.default.orders=1002"));
     for raw_req in reqs.iter() {
         let (_, body) = raw_req.split_once("\r\n\r\n").unwrap();
         let payload: Value = serde_json::from_str(body).unwrap();
@@ -357,7 +362,7 @@ fn cli_legacy_warehouse_flag_is_rejected() {
 fn cli_up_rejects_read_only_goosefile_catalog_but_plan_and_dry_run_work() {
     let dir = tempfile::tempdir().unwrap();
     let wh_dir = dir.path().join("warehouse");
-    write_iceberg_metadata(&wh_dir.join("orders"), 1001);
+    common::seed(&wh_dir, "orders", 1001, None);
     let model_path = dir.path().join("models.sql");
     std::fs::write(
         &model_path,
@@ -528,3 +533,4 @@ read_only = false
             .exists()
     );
 }
+mod common;

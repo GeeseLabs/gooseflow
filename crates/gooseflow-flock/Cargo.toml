@@ -24,18 +24,19 @@ rust-version.workspace = true
 version.workspace = true
 
 [dependencies]
+anyhow.workspace = true
 exn.workspace = true
 goose-iceberg-catalog.workspace = true
 goose-iceberg-spec.workspace = true
 goose-iceberg-storage.workspace = true
 gooseflow-plan.workspace = true
 jiff.workspace = true
+percent-encoding.workspace = true
 serde.workspace = true
 serde_json.workspace = true
-toml.workspace = true
-
-[dev-dependencies]
+sha2.workspace = true
 tempfile.workspace = true
+toml.workspace = true
 
 [lints]
 workspace = true

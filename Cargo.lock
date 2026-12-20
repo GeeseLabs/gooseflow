@@ -657,6 +657,8 @@ dependencies = [
 name = "gooseflow-cli"
 version = "0.1.0"
 dependencies = [
+ "goose-iceberg-catalog",
+ "goose-iceberg-spec",
  "gooseflow-flock",
  "gooseflow-plan",
  "serde",
@@ -668,14 +670,17 @@ dependencies = [
 name = "gooseflow-flock"
 version = "0.1.0"
 dependencies = [
+ "anyhow",
  "exn",
  "goose-iceberg-catalog",
  "goose-iceberg-spec",
  "goose-iceberg-storage",
  "gooseflow-plan",
  "jiff 1.1.1",
+ "percent-encoding",
  "serde",
  "serde_json",
+ "sha2",
  "tempfile",
  "toml",
 ]

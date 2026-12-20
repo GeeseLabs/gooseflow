@@ -12,11 +12,11 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-[connections.local]
+[connection.local]
 timeout_ms = 30000
 # Optional bearer auth:
-# token_env = "GOOSE_TOKEN"
-url = "http://127.0.0.1:8080"
+endpoint = "http://127.0.0.1:8080"
+token_env = "GOOSE_TOKEN"
 
-[defaults]
+[client]
 connection = "local"

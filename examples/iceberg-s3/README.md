@@ -46,42 +46,42 @@ Mount `Goosefile.toml` on the server via `-w` so `goose serve` resolves `{ env =
 ```bash
 goose serve -w examples/iceberg-s3/Goosefile.toml \
   --http 127.0.0.1:8080 \
-  --insecure-no-auth \
+  --dev-token \
   --no-config
 ```
+
+In the client shell export GOOSE_CONFIG=examples/iceberg-s3/config.toml. Export GOOSE_TOKEN with the temporary server token.
 
 Validate the Flow Table models and `Goosefile.toml` schema offline:
 
 ```bash
-gooseflow flock validate examples/iceberg-s3/models.sql \
-  --goosefile examples/iceberg-s3/Goosefile.toml
+gooseflow validate examples/iceberg-s3/models.sql \
+  --workspace examples/iceberg-s3/Goosefile.toml
 ```
 
 ## 4. Plan, Materialize, and Continuously Reconcile Flow Tables
 
-GooseFlow reads S3-CAS catalog coordinates directly from `Goosefile.toml` (`--goosefile`) and Flock server connections from `client.toml` (`--client-config` / `$XDG_CONFIG_HOME/goose/client.toml` + `--connection`, or `--endpoint` to override):
+GooseFlow reads S3-CAS catalog coordinates directly from `Goosefile.toml` (`--workspace`) and Flock server connections from `config.toml` (`GOOSE_CONFIG` / `$XDG_CONFIG_HOME/goose/config.toml` + `--connection`, or `--endpoint` to override):
 
 ```bash
 # Inspect live snapshots directly from S3-CAS metadata via Goosefile.toml
-gooseflow flock plan examples/iceberg-s3/models.sql \
-  --goosefile examples/iceberg-s3/Goosefile.toml
+gooseflow plan examples/iceberg-s3/models.sql \
+  --workspace examples/iceberg-s3/Goosefile.toml
 
 # Materialize all Flow Tables and commit atomic S3-CAS lineage properties
-gooseflow flock up examples/iceberg-s3/models.sql \
-  --goosefile examples/iceberg-s3/Goosefile.toml \
-  --client-config examples/iceberg-s3/client.toml \
+gooseflow up examples/iceberg-s3/models.sql \
+  --workspace examples/iceberg-s3/Goosefile.toml \
   --connection local \
   --catalog-state /tmp/gooseflow-s3-state.json
 
 # Inspect freshness, snapshots, and quality-gate audit results
-gooseflow flock status examples/iceberg-s3/models.sql \
-  --goosefile examples/iceberg-s3/Goosefile.toml \
+gooseflow status examples/iceberg-s3/models.sql \
+  --workspace examples/iceberg-s3/Goosefile.toml \
   --catalog-state /tmp/gooseflow-s3-state.json
 
 # Run freshness-driven continuous reconciliation
-gooseflow flock control examples/iceberg-s3/models.sql \
-  --goosefile examples/iceberg-s3/Goosefile.toml \
-  --client-config examples/iceberg-s3/client.toml \
+gooseflow up examples/iceberg-s3/models.sql --watch \
+  --workspace examples/iceberg-s3/Goosefile.toml \
   --connection local \
   --catalog-state /tmp/gooseflow-s3-state.json \
   --once --force

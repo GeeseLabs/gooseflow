@@ -911,12 +911,12 @@ mod client_tests {
             let (mut s1, _) = listener.accept().unwrap();
             let req1 = read_http_request(&mut s1);
             assert!(req1.starts_with("POST /api/v1/jobs HTTP/1.1"));
-            assert!(req1.contains("X-Tenant-Id: gooseflow-p0"));
+            assert!(!req1.contains("X-Tenant-Id") && !req1.contains("X-Goose-Tenant"));
             let body1 = r#"{"job_id":42,"state":"RUNNING","tenant_id":"gooseflow-p0"}"#;
             write_http_response(
                 &mut s1,
                 &format!(
-                    "HTTP/1.1 202 Accepted\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body1}",
+                    "HTTP/1.1 202 Accepted\r\nx-GoOsE-Coordinator-ID: node-7\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body1}",
                     body1.len()
                 ),
             );
@@ -925,6 +925,7 @@ mod client_tests {
             // 2. Accept GET /api/v1/jobs/42?wait_ms=... -> return 200 SUCCEEDED
             let (mut s2, _) = listener.accept().unwrap();
             let req2 = read_http_request(&mut s2);
+            assert!(req2.contains("X-Goose-Coordinator-Id: node-7"));
             assert!(req2.starts_with("GET /api/v1/jobs/42?wait_ms="));
             let body2 = r#"{"job_id":42,"state":"SUCCEEDED","tenant_id":"gooseflow-p0","total_rows":128,"wall_ms":12.5}"#;
             write_http_response(
@@ -1506,6 +1507,9 @@ mod sql_ast_tests {
 fn legacy_job_defaults_to_gooseflow() {
     use gooseflow_flock::client::FlockJobRequest;
     let req: FlockJobRequest = serde_json::from_str(r#"{"sql":"SELECT 1"}"#).unwrap();
-    assert_eq!(req.write_origin.as_deref(), Some("gooseflow"));
+    assert_eq!(
+        req.write_origin.as_ref().map(|v| v.managed.as_str()),
+        Some("gooseflow")
+    );
     assert_eq!(req.write_origin, FlockJobRequest::default().write_origin);
 }

@@ -27,15 +27,7 @@ use serde::Deserialize;
 use serde_json::Value;
 use serde_json::to_value;
 
-pub const HELP: &str = "Usage:
-  gooseflow flock <validate|plan|up|control|status|pause|resume|recompute> MODELS_PATH [OPTIONS...]
-  gooseflow simulate SCENARIO.json
-  gooseflow --version
-
-Subcommands:
-  flock     Validate, plan, execute, or continuously reconcile SQL Flow Table cascades over Flock (`goose serve`)
-  simulate  Run offline discrete-event capacity and freshness simulation from a JSON scenario file";
-
+pub const HELP: &str = flock_cmd::FLOCK_HELP;
 pub const SIMULATE_HELP: &str = "Usage:
   gooseflow simulate SCENARIO.json
 
@@ -87,12 +79,6 @@ pub fn run_main() -> Result<()> {
         println!("gooseflow {}", env!("CARGO_PKG_VERSION"));
         return Ok(());
     }
-    if matches!(args.as_slice(), [cmd] if cmd == "flock") {
-        bail!(FlockError::new(format!(
-            "missing flock subcommand\n{}",
-            flock_cmd::FLOCK_HELP
-        )));
-    }
     if matches!(args.as_slice(), [cmd] if cmd == "simulate") {
         bail!(FlockError::new(format!(
             "missing scenario JSON path\n{SIMULATE_HELP}"
@@ -105,10 +91,8 @@ pub fn run_main() -> Result<()> {
         println!("{SIMULATE_HELP}");
         return Ok(());
     }
-    if cmd == "flock"
-        && let Some(help_text) = flock_cmd::help_for_args(arg, extra)
-    {
-        println!("{help_text}");
+    if arg == "--help" || arg == "-h" || extra.iter().any(|a| a == "--help" || a == "-h") {
+        println!("{HELP}");
         return Ok(());
     }
     let output = run_cli(cmd, arg, extra)?;
@@ -120,7 +104,9 @@ pub fn run_main() -> Result<()> {
 
 pub fn run_cli(cmd: &str, arg: &str, extra: &[String]) -> Result<Value> {
     match cmd {
-        "flock" => flock_cmd::run_flock_cli(arg, extra),
+        "up" | "validate" | "plan" | "status" | "pause" | "resume" | "recompute" => {
+            flock_cmd::run_flock_cli(cmd, &[&[arg.to_owned()][..], extra].concat())
+        }
         "simulate" => {
             if !extra.is_empty() {
                 bail!(FlockError::new(format!(

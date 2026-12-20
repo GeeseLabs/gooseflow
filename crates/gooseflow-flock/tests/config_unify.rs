@@ -344,12 +344,7 @@ fn examples_iceberg_s3_goosefile_and_client_toml_are_valid_and_warehouse_json_re
         "examples/iceberg-s3/warehouse.json should be deleted"
     );
 
-    // Goosefile.toml must parse with BOTH GooseFlow's loader and GooseDB's WorkspaceSpec.
     let gf_path = ex_dir.join("Goosefile.toml");
-    let raw_gf = std::fs::read_to_string(&gf_path).unwrap();
-    let _goosedb_spec = goose_io::workspace::WorkspaceSpec::parse(&raw_gf)
-        .expect("examples/iceberg-s3/Goosefile.toml must remain valid for GooseDB");
-
     let spec = load_goosefile_spec(&gf_path)?;
     let env = env_map(&[
         ("AWS_ACCESS_KEY_ID", "minioadmin"),
@@ -368,8 +363,8 @@ fn examples_iceberg_s3_goosefile_and_client_toml_are_valid_and_warehouse_json_re
         Some("minioadmin")
     );
 
-    // client.toml example must load and select the default local connection.
-    let client_path = ex_dir.join("client.toml");
+    // config.toml example must load and select the default local connection.
+    let client_path = ex_dir.join("config.toml");
     let client_cfg = load_client_config(&client_path)?;
     assert_eq!(client_cfg.default_connection(), Some("local"));
     let resolved = resolve_flock_connection_with_env(
@@ -378,7 +373,7 @@ fn examples_iceberg_s3_goosefile_and_client_toml_are_valid_and_warehouse_json_re
             allow_default_connection: true,
             ..Default::default()
         },
-        &env_map(&[]),
+        &env_map(&[("GOOSE_TOKEN", "fixture")]),
     )?
     .expect("default local connection should resolve");
     assert_eq!(resolved.endpoint, "http://127.0.0.1:8080");
@@ -389,51 +384,51 @@ fn examples_iceberg_s3_goosefile_and_client_toml_are_valid_and_warehouse_json_re
 
 #[test]
 fn client_toml_discovery_selection_and_flag_precedence() -> Result<()> {
-    // Path discovery precedence: explicit > GOOSE_CONFIG_DIR > XDG_CONFIG_HOME > HOME.
+    // Path discovery precedence: explicit > GOOSE_CONFIG > XDG_CONFIG_HOME > HOME.
     assert_eq!(
         resolve_client_config_path_with_env(
-            Some(Path::new("/explicit/client.toml")),
-            Some("/goose_dir"),
+            Some(Path::new("/explicit/config.toml")),
+            Some("/goose_dir/config.toml"),
             Some("/xdg"),
             Some("/home/u"),
         ),
-        Some(PathBuf::from("/explicit/client.toml"))
+        Some(PathBuf::from("/explicit/config.toml"))
     );
     assert_eq!(
         resolve_client_config_path_with_env(
             None,
-            Some("/goose_dir"),
+            Some("/goose_dir/config.toml"),
             Some("/xdg"),
             Some("/home/u")
         ),
-        Some(PathBuf::from("/goose_dir/client.toml"))
+        Some(PathBuf::from("/goose_dir/config.toml"))
     );
     assert_eq!(
         resolve_client_config_path_with_env(None, None, Some("/xdg"), Some("/home/u")),
-        Some(PathBuf::from("/xdg/goose/client.toml"))
+        Some(PathBuf::from("/xdg/goose/config.toml"))
     );
     assert_eq!(
         resolve_client_config_path_with_env(None, None, None, Some("/home/u")),
-        Some(PathBuf::from("/home/u/.config/goose/client.toml"))
+        Some(PathBuf::from("/home/u/.config/goose/config.toml"))
     );
 
     let dir = tempfile::tempdir().unwrap();
     let xdg_goose = dir.path().join("xdg").join("goose");
     std::fs::create_dir_all(&xdg_goose).unwrap();
     std::fs::write(xdg_goose.join("prod.token"), "token-from-file\n").unwrap();
-    let client_toml = xdg_goose.join("client.toml");
+    let client_toml = xdg_goose.join("config.toml");
     std::fs::write(
         &client_toml,
         r#"
-[defaults]
+[client]
 connection = "default_conn"
 
-[connections.default_conn]
+[connection.default_conn]
 url = "http://default.local:8080"
 bearer_token = "inline-default-tok"
 timeout_ms = 12000
 
-[connections.staging]
+[connection.staging]
 url = "http://staging.local:8080"
 token_env = "STAGING_TOK"
 timeout_ms = 25000
@@ -452,7 +447,7 @@ token_file = "prod.token"
         ("OVERRIDE_TOK", "tok-cli-override"),
     ]);
 
-    // 1. Default connection from $XDG_CONFIG_HOME/goose/client.toml when allowed.
+    // 1. Default connection from $XDG_CONFIG_HOME/goose/config.toml when allowed.
     let def = resolve_flock_connection_with_env(
         &FlockConnectionRequest {
             allow_default_connection: true,
@@ -476,7 +471,7 @@ token_file = "prod.token"
     )?;
     assert!(none.is_none());
 
-    // 2. Goosefile [catalogs.<alias>].compute overrides client.toml default.
+    // 2. Goosefile [catalogs.<alias>].compute overrides config.toml default.
     let via_compute = resolve_flock_connection_with_env(
         &FlockConnectionRequest {
             goosefile_compute: Some("staging"),
@@ -526,7 +521,7 @@ token_file = "prod.token"
     );
     assert_eq!(overridden_auth.timeout_ms, Some(9_000));
 
-    // 5. Explicit --endpoint overrides --connection, Goosefile compute, and client.toml defaults,
+    // 5. Explicit --endpoint overrides --connection, Goosefile compute, and config.toml defaults,
     //    and never leaks a named connection's token.
     let explicit_ep = resolve_flock_connection_with_env(
         &FlockConnectionRequest {
@@ -549,8 +544,8 @@ token_file = "prod.token"
 fn client_toml_errors_for_missing_or_invalid_config() {
     let dir = tempfile::tempdir().unwrap();
 
-    // Missing explicit --client-config fails clearly even if --endpoint is provided.
-    let missing_path = dir.path().join("missing_client.toml");
+    // Missing explicit config file fails clearly even if --endpoint is provided.
+    let missing_path = dir.path().join("missing_config.toml");
     let err = resolve_flock_connection_with_env(
         &FlockConnectionRequest {
             explicit_endpoint: Some("http://127.0.0.1:8080"),
@@ -560,9 +555,9 @@ fn client_toml_errors_for_missing_or_invalid_config() {
         &env_map(&[]),
     )
     .unwrap_err();
-    assert!(err.to_string().contains("missing_client.toml"));
+    assert!(err.to_string().contains("missing_config.toml"));
 
-    // Named connection requested when default client.toml does not exist.
+    // Named connection requested when default config.toml does not exist.
     let absent_xdg = dir.path().join("no_xdg");
     let absent_xdg_str = absent_xdg.to_string_lossy().into_owned();
     let err = resolve_flock_connection_with_env(
@@ -574,13 +569,13 @@ fn client_toml_errors_for_missing_or_invalid_config() {
     )
     .unwrap_err();
     assert!(err.to_string().contains("prod"));
-    assert!(err.to_string().contains("client.toml"));
+    assert!(err.to_string().contains("config.toml"));
 
     // Unknown connection name lists available connections.
-    let cfg_path = dir.path().join("client.toml");
+    let cfg_path = dir.path().join("config.toml");
     std::fs::write(
         &cfg_path,
-        "[connections.alpha]\nurl = \"http://a:8080\"\n[connections.beta]\nurl = \"http://b:8080\"\n",
+        "[connection.alpha]\nurl = \"http://a:8080\"\n[connection.beta]\nurl = \"http://b:8080\"\n",
     )
     .unwrap();
     let err = resolve_flock_connection_with_env(
@@ -600,7 +595,7 @@ fn client_toml_errors_for_missing_or_invalid_config() {
     // Conflicting credential fields in a single connection.
     let err = parse_client_config(
         r#"
-[connections.bad]
+[connection.bad]
 url = "http://127.0.0.1:8080"
 bearer_token = "a"
 token_env = "B"
@@ -609,7 +604,7 @@ token_env = "B"
     .unwrap_err();
     assert!(err.to_string().contains("multiple credential sources"));
 
-    // Duplicate connection across [connections.*] and [connection.*].
+    // Duplicate connection across [connection.*] and [connection.*].
     let err = parse_client_config(
         r#"
 [connections.dup]
@@ -622,10 +617,10 @@ endpoint = "http://127.0.0.1:8081"
     assert!(err.to_string().contains("duplicate connection"));
 
     // Missing token_env variable fails clearly.
-    let env_cfg = dir.path().join("env_client.toml");
+    let env_cfg = dir.path().join("env_config.toml");
     std::fs::write(
         &env_cfg,
-        "[connections.secure]\nurl = \"http://127.0.0.1:8080\"\ntoken_env = \"MISSING_FLOCK_TOK\"\n",
+        "[connection.secure]\nurl = \"http://127.0.0.1:8080\"\ntoken_env = \"MISSING_FLOCK_TOK\"\n",
     )
     .unwrap();
     let err = resolve_flock_connection_with_env(
@@ -642,17 +637,17 @@ endpoint = "http://127.0.0.1:8081"
 
 #[test]
 fn config_parse_errors_do_not_leak_secret_values() {
-    // Misspelled key on a client.toml line holding an inline token.
+    // Misspelled key on a config.toml line holding an inline token.
     let cases = [
-        "[connections.prod]\nurl = \"http://127.0.0.1:8080\"\nbearer_tokn = \"SUPERSECRET123\"\n",
-        "[connections.prod]\nurl = \"http://127.0.0.1:8080\"\nbearer_token = \"SUPERSECRET123\n",
+        "[connection.prod]\nurl = \"http://127.0.0.1:8080\"\nbearer_tokn = \"SUPERSECRET123\"\n",
+        "[connection.prod]\nurl = \"http://127.0.0.1:8080\"\nbearer_token = \"SUPERSECRET123\n",
     ];
     for text in cases {
         let err = parse_client_config(text).unwrap_err();
         for rendered in [err.to_string(), format!("{err:?}")] {
             assert!(
                 !rendered.contains("SUPERSECRET123"),
-                "client.toml parse error leaked secret: {rendered}"
+                "config.toml parse error leaked secret: {rendered}"
             );
         }
     }
@@ -705,4 +700,43 @@ fn goosefile_warehouse_read_only_resolves_catalog_and_defaults() {
         goosefile_warehouse_read_only(&defaults_spec).unwrap(),
         Some(("lake".to_owned(), false))
     );
+}
+
+#[test]
+fn config_and_environment_credentials_stay_with_their_endpoint() -> Result<()> {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("config.toml");
+    std::fs::write(
+        &file,
+        r#"[client]
+connection="prod"
+[connection.prod]
+endpoint="http://prod:80"
+bearer_token="from-config"
+"#,
+    )
+    .unwrap();
+    let env = env_map(&[
+        ("GOOSE_CONFIG", file.to_str().unwrap()),
+        ("GOOSE_ENDPOINT", "http://dev:80"),
+        ("GOOSE_TOKEN", "from-env"),
+    ]);
+    let mut req = FlockConnectionRequest {
+        allow_default_connection: true,
+        ..Default::default()
+    };
+    let dev = resolve_flock_connection_with_env(&req, &env)?.unwrap();
+    assert_eq!(dev.bearer_token.as_deref(), Some("from-env"));
+    req.explicit_connection = Some("prod");
+    let prod = resolve_flock_connection_with_env(&req, &env)?.unwrap();
+    assert_eq!(prod.endpoint, "http://prod:80");
+    assert_eq!(prod.bearer_token.as_deref(), Some("from-config"));
+    req.explicit_endpoint = Some("http://other:80");
+    assert!(
+        resolve_flock_connection_with_env(&req, &env)?
+            .unwrap()
+            .bearer_token
+            .is_none()
+    );
+    Ok(())
 }

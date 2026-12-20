@@ -142,17 +142,17 @@ use = "lake"
 type = "iceberg"
 uri = "./warehouse"
 read_only = false
-compute = "staging"
+connection = "staging"
 "#,
     )
     .unwrap();
 
-    // 1. Offline validate + plan + status work directly from --goosefile (no warehouse.json).
+    // 1. Offline validate + plan + status work directly from --workspace (no warehouse.json).
     let val = run_flock_cli(
         "validate",
         &vec_str(&[
             model_path.to_str().unwrap(),
-            "--goosefile",
+            "--workspace",
             goosefile.to_str().unwrap(),
         ]),
     )?;
@@ -166,7 +166,7 @@ compute = "staging"
         "plan",
         &vec_str(&[
             model_path.to_str().unwrap(),
-            "--goosefile",
+            "--workspace",
             goosefile.to_str().unwrap(),
         ]),
     )?;
@@ -179,34 +179,34 @@ compute = "staging"
         "status",
         &vec_str(&[
             model_path.to_str().unwrap(),
-            "--goosefile",
+            "--workspace",
             goosefile.to_str().unwrap(),
         ]),
     )?;
     assert!(st["tables"]["orders_dt"].is_object());
 
-    // 2. Start loopback mock Flock server; wire it into client.toml under [connections.staging] and
-    //    [connections.explicit_conn] so we verify Goosefile `compute` and `--connection` precedence
+    // 2. Start loopback mock Flock server; wire it into config.toml under [connection.staging] and
+    //    [connection.explicit_conn] so we verify Goosefile `compute` and `--connection` precedence
     //    as well as Authorization header and omission of host-bound workspace payload.
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let endpoint = format!("http://{}", listener.local_addr().unwrap());
-    let client_cfg = dir.path().join("client.toml");
+    let client_cfg = dir.path().join("config.toml");
     std::fs::write(
         &client_cfg,
         format!(
             r#"
-[defaults]
+[client]
 connection = "unused_default"
 
-[connections.unused_default]
-url = "http://127.0.0.1:1"
+[connection.unused_default]
+endpoint = "http://127.0.0.1:1"
 
-[connections.staging]
-url = "{endpoint}"
+[connection.staging]
+endpoint = "{endpoint}"
 bearer_token = "tok-from-staging"
 
-[connections.explicit_conn]
-url = "{endpoint}"
+[connection.explicit_conn]
+endpoint = "{endpoint}"
 bearer_token = "tok-from-explicit"
 "#
         ),
@@ -241,15 +241,28 @@ bearer_token = "tok-from-explicit"
 
     let state_path = dir.path().join("state.json");
 
-    // 2a. `flock up` without --endpoint or --connection resolves Goosefile `compute = "staging"`.
-    let up_res = run_flock_cli(
+    // 2a. `flock up` without --endpoint or --connection resolves Goosefile `connection =
+    // "staging"`.
+    let execute = |cmd: &str, args: &[String]| -> gooseflow_flock::Result<Value> {
+        let out = Command::new(env!("CARGO_BIN_EXE_gooseflow"))
+            .env("GOOSE_CONFIG", &client_cfg)
+            .arg(cmd)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        Ok(serde_json::from_slice(&out.stdout).unwrap())
+    };
+    let up_res = execute(
         "up",
         &vec_str(&[
             model_path.to_str().unwrap(),
-            "--goosefile",
+            "--workspace",
             goosefile.to_str().unwrap(),
-            "--client-config",
-            client_cfg.to_str().unwrap(),
             "--catalog-state",
             state_path.to_str().unwrap(),
         ]),
@@ -261,18 +274,17 @@ bearer_token = "tok-from-explicit"
     write_iceberg_metadata(&wh_dir.join("orders"), 1002);
 
     // 2b. `flock control` with explicit `--connection explicit_conn` overrides Goosefile `compute`.
-    let ctrl_res = run_flock_cli(
-        "control",
+    let ctrl_res = execute(
+        "up",
         &vec_str(&[
             model_path.to_str().unwrap(),
-            "--goosefile",
+            "--workspace",
             goosefile.to_str().unwrap(),
-            "--client-config",
-            client_cfg.to_str().unwrap(),
             "--connection",
             "explicit_conn",
             "--catalog-state",
             state_path.to_str().unwrap(),
+            "--watch",
             "--once",
             "--force",
         ]),
@@ -305,7 +317,7 @@ bearer_token = "tok-from-explicit"
 }
 
 #[test]
-fn cli_legacy_warehouse_flag_emits_deprecation_warning_and_succeeds() {
+fn cli_legacy_warehouse_flag_is_rejected() {
     let dir = tempfile::tempdir().unwrap();
     let orders_dir = dir.path().join("orders");
     write_iceberg_metadata(&orders_dir, 2026);
@@ -329,7 +341,6 @@ fn cli_legacy_warehouse_flag_emits_deprecation_warning_and_succeeds() {
 
     let out = Command::new(env!("CARGO_BIN_EXE_gooseflow"))
         .args([
-            "flock",
             "plan",
             model_path.to_str().unwrap(),
             "--warehouse",
@@ -338,21 +349,8 @@ fn cli_legacy_warehouse_flag_emits_deprecation_warning_and_succeeds() {
         .output()
         .expect("run gooseflow binary");
 
-    assert!(
-        out.status.success(),
-        "legacy --warehouse plan should still succeed; stderr: {}",
-        String::from_utf8_lossy(&out.stderr)
-    );
-    let stderr = String::from_utf8_lossy(&out.stderr);
-    assert!(
-        stderr.contains("deprecated") && stderr.contains("Goosefile.toml"),
-        "expected deprecation warning on stderr, got: {stderr}"
-    );
-    let stdout_json: Value = serde_json::from_slice(&out.stdout).expect("valid JSON stdout");
-    assert_eq!(
-        stdout_json["waves"][0]["pinned_sources"][0]["to_snapshot_id"].as_i64(),
-        Some(2026)
-    );
+    assert!(!out.status.success());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("--warehouse"));
 }
 
 #[test]
@@ -376,7 +374,7 @@ use = "lake"
 [catalogs.lake]
 type = "iceberg"
 uri = "./warehouse"
-compute = "staging"
+connection = "staging"
 "#,
     )
     .unwrap();
@@ -386,7 +384,7 @@ compute = "staging"
         "plan",
         &vec_str(&[
             model_path.to_str().unwrap(),
-            "--goosefile",
+            "--workspace",
             goosefile.to_str().unwrap(),
         ]),
     )
@@ -396,7 +394,7 @@ compute = "staging"
         "up",
         &vec_str(&[
             model_path.to_str().unwrap(),
-            "--goosefile",
+            "--workspace",
             goosefile.to_str().unwrap(),
             "--dry-run",
         ]),
@@ -409,7 +407,7 @@ compute = "staging"
         "up",
         &vec_str(&[
             model_path.to_str().unwrap(),
-            "--goosefile",
+            "--workspace",
             goosefile.to_str().unwrap(),
             "--endpoint",
             "http://127.0.0.1:9",
@@ -420,5 +418,113 @@ compute = "staging"
     assert!(
         rendered.contains("read_only"),
         "expected read_only rejection, got: {rendered}"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn local_server_starts_only_for_compute_and_is_reaped() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    let bin = root.join("goose");
+    std::fs::write(
+        &bin,
+        format!(
+            r#"#!/bin/sh
+echo "$@" > args
+echo "$$" > child
+echo "Goose temporary client token: temporary" >&2
+echo "  Console & HTTP API : http://{address}/" >&2
+exec sleep 20
+"#
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+    std::fs::write(
+        root.join("Goosefile.toml"),
+        r#"
+[defaults]
+use = "lake.public"
+[catalogs.lake]
+type = "iceberg"
+uri = "./lake"
+read_only = true
+[profiles.dev.catalogs.lake]
+read_only = false
+"#,
+    )
+    .unwrap();
+    std::fs::create_dir(root.join("lake")).unwrap();
+    std::fs::write(
+        root.join("model.sql"),
+        "CREATE FLOW TABLE dt FRESHNESS='1s' AS SELECT id FROM missing;",
+    )
+    .unwrap();
+    let run = |extra: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_gooseflow"))
+            .current_dir(root)
+            .env_clear()
+            .env("PATH", "/usr/bin:/bin")
+            .env("GOOSE_BIN", &bin)
+            .env("GOOSE_PROFILE", "dev")
+            .env("GOOSE_WORKSPACE", "Goosefile.toml")
+            .args(["up", "model.sql"])
+            .args(extra)
+            .output()
+            .unwrap()
+    };
+    let idle = run(&["--watch", "--once"]);
+    assert!(
+        idle.status.success(),
+        "{}",
+        String::from_utf8_lossy(&idle.stderr)
+    );
+    assert!(!root.join("child").exists());
+    std::fs::write(
+        root.join("model.sql"),
+        "CREATE VIEW v AS SELECT id FROM orders;",
+    )
+    .unwrap();
+    let server = thread::spawn(move || {
+        let (mut socket, _) = listener.accept().unwrap();
+        let req = read_http_request(&mut socket);
+        write_http_json_response(
+            &mut socket,
+            r#"{"job_id":11,"state":"SUCCEEDED","total_rows":0}"#,
+        );
+        req
+    });
+    let out = run(&["--tenant", "gateway"]);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(!String::from_utf8_lossy(&out.stderr).contains("temporary"));
+    let request = server.join().unwrap();
+    assert!(request.contains("Authorization: Bearer temporary"));
+    assert!(request.contains("X-Goose-Tenant: gateway"));
+    let body: Value = serde_json::from_str(request.split_once("\r\n\r\n").unwrap().1).unwrap();
+    assert!(
+        body["sql"]
+            .as_str()
+            .unwrap()
+            .starts_with(r#"CREATE OR REPLACE VIEW "lake"."public"."v" WITH"#)
+    );
+    assert_eq!(body["write_origin"]["managed"], "gooseflow");
+    assert!(body.get("workspace").is_none());
+    assert_eq!(
+        std::fs::read_to_string(root.join("args")).unwrap().trim(),
+        "serve --dev-token -w Goosefile.toml --profile dev --http 127.0.0.1:0 --idle-exit-secs 300"
+    );
+    #[cfg(target_os = "linux")]
+    assert!(
+        !Path::new("/proc")
+            .join(std::fs::read_to_string(root.join("child")).unwrap().trim())
+            .exists()
     );
 }

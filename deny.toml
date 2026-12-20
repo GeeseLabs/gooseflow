@@ -14,20 +14,16 @@
 
 [advisories]
 yanked = "deny"
-# Transitive dev-dependency advisory via embedded GooseDB test suite.
-ignore = ["RUSTSEC-2023-0071"]
 
 [licenses]
 allow = [
   "Apache-2.0",
   "Apache-2.0 WITH LLVM-exception",
-  "BSD-2-Clause",
-  "BSD-3-Clause",
   "MIT",
   "Unicode-3.0",
   "Zlib",
 ]
-# Rustls and its trust roots (pulled via goose-iceberg-storage / opendal S3 transport).
+# Rustls, its trust roots, and reqsign-aws transitive deps (via goose-iceberg-storage / opendal).
 exceptions = [
   { crate = "aws-lc-rs", allow = [
     "ISC",
@@ -42,6 +38,9 @@ exceptions = [
   { crate = "subtle", allow = [
     "BSD-3-Clause",
   ] },
+  { crate = "tiny-keccak", allow = [
+    "CC0-1.0",
+  ] },
   { crate = "untrusted", allow = [
     "ISC",
   ] },
@@ -55,13 +54,10 @@ ignore = true
 
 [bans]
 multiple-versions = "allow"
-# Git dev-dependencies pinned by exact commit `rev` have no crates.io version requirement.
+# Git dependencies pinned by exact commit `rev` have no crates.io version requirement.
 wildcards = "allow"
 
 [sources]
-allow-git = [
-  "https://github.com/GeeseLabs/GooseDB",
-  "https://github.com/GeeseLabs/goose-iceberg.git",
-]
+allow-git = ["https://github.com/GeeseLabs/goose-iceberg.git"]
 unknown-git = "deny"
 unknown-registry = "deny"

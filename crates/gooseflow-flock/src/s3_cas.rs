@@ -426,16 +426,30 @@ impl S3CasWarehouse {
         )
     }
 
-    /// Verifies that a remote sink path returned by Flock belongs to this
-    /// configured S3-CAS warehouse (failing closed on cross-warehouse writes).
+    /// Verifies that a remote or local sink path returned by Flock belongs to
+    /// this configured S3-CAS warehouse (failing closed on cross-warehouse writes).
     pub fn check_sink_path_within_warehouse(&self, sink_path: &str) -> Result<()> {
         let wh = self.warehouse().trim_end_matches('/');
         let normalized = sink_path.trim().trim_end_matches('/');
-        let normalized = normalized.strip_prefix("file://").unwrap_or(normalized);
-        let within = normalized == wh
-            || normalized
-                .strip_prefix(wh)
-                .is_some_and(|rest| rest.starts_with('/'));
+        let wh_local = wh.strip_prefix("file://");
+        let within = if wh_local.is_none() && wh.contains("://") {
+            normalized == wh
+                || normalized
+                    .strip_prefix(wh)
+                    .is_some_and(|rest| rest.starts_with('/'))
+        } else {
+            let local_sink = normalized.strip_prefix("file://").unwrap_or(normalized);
+            if local_sink.is_empty() || local_sink.contains("://") {
+                false
+            } else {
+                let wh_path =
+                    canonicalize_local_path(std::path::Path::new(wh_local.unwrap_or(wh)))?;
+                match canonicalize_local_path(std::path::Path::new(local_sink)) {
+                    Ok(sink_buf) => sink_buf.starts_with(&wh_path),
+                    Err(_) => false,
+                }
+            }
+        };
         ensure!(
             within,
             FlockError::new(format!(
@@ -701,22 +715,34 @@ fn publish(
         .collect()
 }
 
+fn canonicalize_local_path(path: &std::path::Path) -> Result<std::path::PathBuf> {
+    let abs = std::path::absolute(path).or_raise(|| FlockError::new("absolute local path"))?;
+    let ancestor = abs
+        .ancestors()
+        .find(|p| p.exists())
+        .ok_or_raise(|| FlockError::new("missing local path ancestor"))?;
+    let rest = abs
+        .strip_prefix(ancestor)
+        .or_raise(|| FlockError::new("invalid local path"))?;
+    ensure!(
+        !rest
+            .components()
+            .any(|c| matches!(c, std::path::Component::ParentDir)),
+        FlockError::new(format!(
+            "local path `{}` contains unresolved parent traversal",
+            path.display()
+        ))
+    );
+    let canonical_ancestor = ancestor
+        .canonicalize()
+        .or_raise(|| FlockError::new("resolving local path"))?;
+    Ok(canonical_ancestor.join(rest))
+}
+
 pub type CasWarehouse = S3CasWarehouse;
 impl S3CasWarehouse {
     pub fn local(root: &std::path::Path, alias: &str, ns: &str) -> Result<Self> {
-        let root =
-            std::path::absolute(root).or_raise(|| FlockError::new("absolute warehouse path"))?;
-        let ancestor = root
-            .ancestors()
-            .find(|p| p.exists())
-            .ok_or_raise(|| FlockError::new("missing warehouse ancestor"))?;
-        let root = ancestor
-            .canonicalize()
-            .or_raise(|| FlockError::new("resolving local warehouse"))?
-            .join(
-                root.strip_prefix(ancestor)
-                    .or_raise(|| FlockError::new("invalid warehouse path"))?,
-            );
+        let root = canonicalize_local_path(root)?;
         let cat = S3CasCatalog::new(
             root.display().to_string(),
             Arc::new(crate::local_cas::LocalStore(root)),

@@ -366,6 +366,52 @@ fn hermetic_s3_cas_lineage_compaction_recovery_and_overwrite_invalidation() -> R
     Ok(())
 }
 
+#[cfg(unix)]
+#[test]
+fn local_warehouse_sink_path_check_resolves_symlinks_and_rejects_escape() -> Result<()> {
+    let tmp = tempfile::tempdir().unwrap();
+    let real_wh = tmp.path().join("real_warehouse");
+    std::fs::create_dir_all(&real_wh).unwrap();
+    let link_wh = tmp.path().join("link_warehouse");
+    std::os::unix::fs::symlink(&real_wh, &link_wh).unwrap();
+
+    let local_wh = S3CasWarehouse::local(&real_wh, "lake", "default")?;
+    let linked_table = link_wh.join("orders_dt");
+    local_wh.check_sink_path_within_warehouse(&linked_table.to_string_lossy())?;
+    local_wh.check_sink_path_within_warehouse(&format!("file://{}", linked_table.display()))?;
+
+    // Sibling prefix, parent traversal, and remote scheme must all fail closed.
+    assert!(
+        local_wh
+            .check_sink_path_within_warehouse(
+                &tmp.path()
+                    .join("real_warehouse_other/orders_dt")
+                    .to_string_lossy()
+            )
+            .is_err()
+    );
+    assert!(
+        local_wh
+            .check_sink_path_within_warehouse(&format!("{}/../outside", link_wh.display()))
+            .is_err()
+    );
+    assert!(
+        local_wh
+            .check_sink_path_within_warehouse(&format!(
+                "{}/nonexistent/../../outside",
+                link_wh.display()
+            ))
+            .is_err()
+    );
+    assert!(
+        local_wh
+            .check_sink_path_within_warehouse("s3://lake/warehouse/orders_dt")
+            .is_err()
+    );
+    assert!(local_wh.check_sink_path_within_warehouse("").is_err());
+    Ok(())
+}
+
 // ---------------------------------------------------------------------------
 // Minimal loopback HTTP/1.1 Mock S3 server with real If-None-Match / If-Match
 // ---------------------------------------------------------------------------

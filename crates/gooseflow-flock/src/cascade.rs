@@ -165,6 +165,16 @@ pub struct TableCatalogState {
     /// data columns from native `iceberg_diff` without leaking virtual columns).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub schema_columns: Vec<String>,
+    /// All currently live (non-expired) snapshot IDs present in Iceberg table metadata.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub all_snapshot_ids: BTreeSet<i64>,
+    /// Historical Iceberg schemas indexed by `schema-id` for verifying column name,
+    /// field-id, and type compatibility across two-snapshot `UNION ALL` diffs.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub schemas_by_id: BTreeMap<i64, Vec<(i64, String, String, bool)>>,
+    /// Map from `snapshot-id` to its recorded Iceberg `schema-id`.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub snapshot_schemas: BTreeMap<i64, i64>,
 }
 
 fn is_zero_u64(v: &u64) -> bool {
@@ -457,6 +467,73 @@ pub(crate) fn classify_unconsumed_interval(
             true,
         )
     }
+}
+
+fn diff_projection_columns(
+    model: &FlowTableModel,
+    src_table: &str,
+    src_state: &TableCatalogState,
+) -> Vec<String> {
+    if !src_state.active_fields.is_empty()
+        && let Some(source_ref) = model
+            .sources
+            .iter()
+            .find(|s| s.table.eq_ignore_ascii_case(src_table))
+        && let Ok(fields) = crate::sql_ast::referenced_fields(
+            &model.query_sql,
+            source_ref,
+            &src_state.active_fields,
+        )
+        && !fields.is_empty()
+    {
+        return fields
+            .into_iter()
+            .map(|(_, name, _, _)| name.clone())
+            .collect();
+    }
+    src_state.schema_columns.clone()
+}
+
+fn historical_schema_compatible(
+    src_state: &TableCatalogState,
+    from_id: i64,
+    projected_cols: &[String],
+) -> bool {
+    if src_state.schemas_by_id.is_empty() || projected_cols.is_empty() {
+        return true;
+    }
+    let Some(&from_schema_id) = src_state.snapshot_schemas.get(&from_id) else {
+        return true;
+    };
+    if Some(from_schema_id) == src_state.schema_id {
+        return true;
+    }
+    let Some(from_fields) = src_state.schemas_by_id.get(&from_schema_id) else {
+        return false;
+    };
+    let cur_fields = if !src_state.active_fields.is_empty() {
+        src_state.active_fields.as_slice()
+    } else if let Some(cur_id) = src_state.schema_id
+        && let Some(f) = src_state.schemas_by_id.get(&cur_id)
+    {
+        f.as_slice()
+    } else {
+        return false;
+    };
+    projected_cols.iter().all(|col| {
+        let cur = cur_fields
+            .iter()
+            .find(|(_, name, _, _)| name.eq_ignore_ascii_case(col));
+        let old = from_fields
+            .iter()
+            .find(|(_, name, _, _)| name.eq_ignore_ascii_case(col));
+        match (cur, old) {
+            (Some((cur_id, _, cur_ty, _)), Some((old_id, _, old_ty, _))) => {
+                cur_id == old_id && cur_ty == old_ty
+            }
+            _ => false,
+        }
+    })
 }
 
 fn schema_safe_for_iceberg_diff(cols: &[String]) -> bool {
@@ -759,11 +836,24 @@ pub fn build_cascade_plan(
         let mut max_upstream_change_pct = 0u8;
         let mut max_delta_change_pct_large = 0u8;
         let mut all_large_deltas_pure_append = true;
+        let mut expired_watermark: Option<(String, i64)> = None;
+        let mut incompatible_schema_source: Option<String> = None;
 
         for src in canon_sources {
             let src_state = catalog_get_ci(catalog, src).cloned().unwrap_or_default();
             let prev_wm = watermark_get_ci(&self_state.upstream_watermarks, src);
-            let cols_safe = schema_safe_for_iceberg_diff(&src_state.schema_columns);
+            let diff_cols = diff_projection_columns(m, src, &src_state);
+            let cols_safe = schema_safe_for_iceberg_diff(&diff_cols);
+            if let Some(wm) = prev_wm {
+                if !src_state.all_snapshot_ids.is_empty()
+                    && !src_state.all_snapshot_ids.contains(&wm)
+                    && Some(wm) != src_state.current_snapshot_id
+                {
+                    expired_watermark.get_or_insert_with(|| (src.clone(), wm));
+                } else if !historical_schema_compatible(&src_state, wm, &diff_cols) {
+                    incompatible_schema_source.get_or_insert_with(|| src.clone());
+                }
+            }
             if let Some(&parent_mode) = planned_modes.get(src) {
                 depends_on_waves.push(src.clone());
                 any_changed = true;
@@ -806,11 +896,7 @@ pub fn build_cascade_plan(
                     transition,
                     is_pure_append: parent_is_pure_append,
                     use_iceberg_diff,
-                    source_columns: if use_iceberg_diff {
-                        src_state.schema_columns.clone()
-                    } else {
-                        Vec::new()
-                    },
+                    source_columns: diff_cols,
                 });
             } else if let Some(to_snap) = src_state.current_snapshot_id {
                 let (interval_transition, interval_pct, interval_pure_append, unbroken_lineage) =
@@ -851,11 +937,7 @@ pub fn build_cascade_plan(
                     transition: interval_transition,
                     is_pure_append: interval_pure_append,
                     use_iceberg_diff,
-                    source_columns: if use_iceberg_diff {
-                        src_state.schema_columns.clone()
-                    } else {
-                        Vec::new()
-                    },
+                    source_columns: diff_cols,
                 });
             } else {
                 // Freshly created empty Iceberg table (or upstream DT waiting on one):
@@ -925,6 +1007,42 @@ pub fn build_cascade_plan(
                 mode: CascadeMode::Full,
                 reason: "operator requested recompute".into(),
             };
+        } else if let Some((exp_src, exp_wm)) = expired_watermark
+            && matches!(
+                mode_reason.mode,
+                CascadeMode::IncrementalDelta | CascadeMode::IncrementalSnapshotDiff
+            )
+        {
+            if m.refresh_mode == RefreshMode::Incremental {
+                bail!(FlockError::new(format!(
+                    "cannot execute REFRESH_MODE = INCREMENTAL for `{}`: upstream `{exp_src}` watermark snapshot {exp_wm} has expired and is no longer present in table metadata; run `gooseflow recompute` or switch to REFRESH_MODE = AUTO/FULL",
+                    m.name
+                )));
+            }
+            mode_reason = CascadeModeReason {
+                mode: CascadeMode::Full,
+                reason: format!(
+                    "upstream `{exp_src}` watermark snapshot {exp_wm} expired; degrading to FULL"
+                ),
+            };
+        } else if let Some(incompat_src) = incompatible_schema_source
+            && matches!(
+                mode_reason.mode,
+                CascadeMode::IncrementalDelta | CascadeMode::IncrementalSnapshotDiff
+            )
+        {
+            if m.refresh_mode == RefreshMode::Incremental {
+                bail!(FlockError::new(format!(
+                    "cannot execute REFRESH_MODE = INCREMENTAL for `{}`: upstream `{incompat_src}` changed projected column schema across the diff window; run `gooseflow recompute` or switch to REFRESH_MODE = AUTO/FULL",
+                    m.name
+                )));
+            }
+            mode_reason = CascadeModeReason {
+                mode: CascadeMode::Full,
+                reason: format!(
+                    "upstream `{incompat_src}` schema changed across snapshot diff window; degrading to FULL"
+                ),
+            };
         } else if !m.checks.is_empty()
             && matches!(
                 mode_reason.mode,
@@ -974,6 +1092,7 @@ pub fn build_cascade_plan(
                 &parsed_q,
                 &delta_cte,
                 &src.table,
+                &src.source_columns,
             )
         } else {
             None
@@ -1317,6 +1436,7 @@ pub fn rewrite_refresh_sql(
                 &src.table,
                 src.from_snapshot_id,
                 &to_tok,
+                &src.source_columns,
             ) {
                 agg_sql
             } else {
@@ -1364,19 +1484,22 @@ fn build_source_delta_cte(idx: usize, src: &SnapshotRef, pending: &BTreeSet<&str
     };
     let cte_name = format!("__gf_delta_{idx}");
     let quoted_src = quote_sql_relation(&src.table);
+    let explicit_cols = (!src.source_columns.is_empty()).then(|| {
+        src.source_columns
+            .iter()
+            .map(|c| quote_sql_ident(c))
+            .collect::<Vec<_>>()
+            .join(", ")
+    });
+    let proj = explicit_cols.as_deref().unwrap_or("*");
     match src.from_snapshot_id {
         Some(from_id) if !is_pending && from_id == src.to_snapshot_id => {
             format!(
-                "{cte_name} AS (\n  SELECT *, CAST(1 AS BIGINT) AS {INTERNAL_WEIGHT_COL} FROM {quoted_src} VERSION AS OF {to_tok} WHERE FALSE\n)"
+                "{cte_name} AS (\n  SELECT {proj}, CAST(1 AS BIGINT) AS {INTERNAL_WEIGHT_COL} FROM {quoted_src} VERSION AS OF {to_tok} WHERE FALSE\n)"
             )
         }
-        Some(from_id) if src.use_iceberg_diff && !src.source_columns.is_empty() => {
-            let cols = src
-                .source_columns
-                .iter()
-                .map(|c| quote_sql_ident(c))
-                .collect::<Vec<_>>()
-                .join(", ");
+        Some(from_id) if src.use_iceberg_diff && explicit_cols.is_some() => {
+            let cols = explicit_cols.as_deref().unwrap_or("*");
             let escaped_name = src.table.replace('\'', "''");
             format!(
                 "{cte_name} AS (\n  SELECT {cols}, _weight AS {INTERNAL_WEIGHT_COL} FROM iceberg_diff('{escaped_name}', {from_id}, {to_tok})\n)"
@@ -1384,12 +1507,12 @@ fn build_source_delta_cte(idx: usize, src: &SnapshotRef, pending: &BTreeSet<&str
         }
         Some(from_id) => {
             format!(
-                "{cte_name} AS (\n  SELECT *, CAST(1 AS BIGINT) AS {INTERNAL_WEIGHT_COL} FROM {quoted_src} VERSION AS OF {to_tok}\n  UNION ALL\n  SELECT *, CAST(-1 AS BIGINT) AS {INTERNAL_WEIGHT_COL} FROM {quoted_src} VERSION AS OF {from_id}\n)"
+                "{cte_name} AS (\n  SELECT {proj}, CAST(1 AS BIGINT) AS {INTERNAL_WEIGHT_COL} FROM {quoted_src} VERSION AS OF {to_tok}\n  UNION ALL\n  SELECT {proj}, CAST(-1 AS BIGINT) AS {INTERNAL_WEIGHT_COL} FROM {quoted_src} VERSION AS OF {from_id}\n)"
             )
         }
         None => {
             format!(
-                "{cte_name} AS (\n  SELECT *, CAST(1 AS BIGINT) AS {INTERNAL_WEIGHT_COL} FROM {quoted_src} VERSION AS OF {to_tok}\n)"
+                "{cte_name} AS (\n  SELECT {proj}, CAST(1 AS BIGINT) AS {INTERNAL_WEIGHT_COL} FROM {quoted_src} VERSION AS OF {to_tok}\n)"
             )
         }
     }

@@ -3105,7 +3105,7 @@ fn classify_select_core(sel: &SelectCore) -> IvmCapability {
             {
                 return full_only("complex GROUP BY expressions degrade to FULL refresh");
             }
-            if let Some(resolved) = resolve_group_by_alias_expr(sel, g_expr)
+            if let Some(resolved) = resolve_group_by_alias_expr(sel, g_expr, None)
                 && (resolved.contains_any_aggregate()
                     || resolved.contains_subquery()
                     || resolved.contains_window()
@@ -3216,7 +3216,104 @@ fn select_item_uses_reserved_weight(item: &SelectItem) -> bool {
     }
 }
 
-fn resolve_group_by_alias_expr<'a>(sel: &'a SelectCore, g_expr: &Expr) -> Option<&'a Expr> {
+fn expr_references_ident(expr: &Expr, target: &str) -> bool {
+    match expr {
+        Expr::Ident(parts) => parts.last().is_some_and(|p| p.eq_ignore_ascii_case(target)),
+        Expr::Literal | Expr::FloatLiteral | Expr::Exists { .. } | Expr::Subquery(_) => false,
+        Expr::UnaryOp { expr }
+        | Expr::Cast { expr, .. }
+        | Expr::IsNull { expr }
+        | Expr::InSubquery { expr, .. }
+        | Expr::Nested(expr) => expr_references_ident(expr, target),
+        Expr::BinaryOp { left, right, .. } | Expr::IsDistinctFrom { left, right } => {
+            expr_references_ident(left, target) || expr_references_ident(right, target)
+        }
+        Expr::Like {
+            expr,
+            pattern,
+            escape,
+        } => {
+            expr_references_ident(expr, target)
+                || expr_references_ident(pattern, target)
+                || escape
+                    .as_deref()
+                    .is_some_and(|e| expr_references_ident(e, target))
+        }
+        Expr::Between { expr, low, high } => {
+            expr_references_ident(expr, target)
+                || expr_references_ident(low, target)
+                || expr_references_ident(high, target)
+        }
+        Expr::InList { expr, list } => {
+            expr_references_ident(expr, target)
+                || list.iter().any(|e| expr_references_ident(e, target))
+        }
+        Expr::Case {
+            operand,
+            branches,
+            else_expr,
+        } => {
+            operand
+                .as_deref()
+                .is_some_and(|e| expr_references_ident(e, target))
+                || branches.iter().any(|(w, t)| {
+                    expr_references_ident(w, target) || expr_references_ident(t, target)
+                })
+                || else_expr
+                    .as_deref()
+                    .is_some_and(|e| expr_references_ident(e, target))
+        }
+        Expr::Function {
+            args,
+            order_by,
+            filter,
+            ..
+        } => {
+            args.iter().any(|a| match a {
+                FuncArg::Expr(e) => expr_references_ident(e, target),
+                FuncArg::Wildcard => false,
+            }) || order_by.iter().any(|e| expr_references_ident(e, target))
+                || filter
+                    .as_deref()
+                    .is_some_and(|e| expr_references_ident(e, target))
+        }
+    }
+}
+
+fn group_by_prefers_input_column(
+    sel: &SelectCore,
+    key: &str,
+    input_columns: Option<&[String]>,
+) -> bool {
+    if input_columns.is_some_and(|cols| cols.iter().any(|c| c.eq_ignore_ascii_case(key))) {
+        return true;
+    }
+    // Even without catalog metadata, `SELECT f(k) AS k ... GROUP BY k` proves `k` is an
+    // input column (self-referencing output alias); SQL binds `GROUP BY k` to input `k`.
+    sel.items.iter().any(|item| match item {
+        SelectItem::Expr {
+            expr,
+            alias: Some(alias),
+            ..
+        } if alias.eq_ignore_ascii_case(key) => expr_references_ident(expr, key),
+        _ => false,
+    })
+}
+
+fn select_has_output_alias(sel: &SelectCore, key: &str) -> bool {
+    sel.items.iter().any(|item| match item {
+        SelectItem::Expr {
+            alias: Some(alias), ..
+        } => alias.eq_ignore_ascii_case(key),
+        _ => false,
+    })
+}
+
+fn resolve_group_by_alias_expr<'a>(
+    sel: &'a SelectCore,
+    g_expr: &Expr,
+    input_columns: Option<&[String]>,
+) -> Option<&'a Expr> {
     let Expr::Ident(parts) = g_expr else {
         return None;
     };
@@ -3224,6 +3321,9 @@ fn resolve_group_by_alias_expr<'a>(sel: &'a SelectCore, g_expr: &Expr) -> Option
         return None;
     }
     let key = parts[0].as_str();
+    if group_by_prefers_input_column(sel, key, input_columns) {
+        return None;
+    }
     sel.items.iter().find_map(|item| match item {
         SelectItem::Expr {
             expr,
@@ -3234,7 +3334,11 @@ fn resolve_group_by_alias_expr<'a>(sel: &'a SelectCore, g_expr: &Expr) -> Option
     })
 }
 
-fn resolve_group_by_alias_span(sel: &SelectCore, g_expr: &Expr) -> Option<Span> {
+fn resolve_group_by_alias_span(
+    sel: &SelectCore,
+    g_expr: &Expr,
+    input_columns: Option<&[String]>,
+) -> Option<Span> {
     let Expr::Ident(parts) = g_expr else {
         return None;
     };
@@ -3242,6 +3346,9 @@ fn resolve_group_by_alias_span(sel: &SelectCore, g_expr: &Expr) -> Option<Span> 
         return None;
     }
     let key = parts[0].as_str();
+    if group_by_prefers_input_column(sel, key, input_columns) {
+        return None;
+    }
     sel.items.iter().find_map(|item| match item {
         SelectItem::Expr {
             expr_span,
@@ -3606,6 +3713,10 @@ fn collect_factor_edits(
 /// Matching uses SQL null-safe `IS NOT DISTINCT FROM` so `NULL` group keys,
 /// `NULL` aggregate values (`SUM` over all-NULL rows), zero-out groups, empty
 /// tables, and refills match full recomputation identically.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "SQL delta builder threads explicit model, query, snapshot, and input column metadata"
+)]
 pub fn build_linear_aggregate_delta_sql(
     model_name: &str,
     sql: &str,
@@ -3614,6 +3725,7 @@ pub fn build_linear_aggregate_delta_sql(
     src_table: &str,
     from_snap: Option<i64>,
     to_tok: &str,
+    input_columns: &[String],
 ) -> Option<String> {
     let SetExpr::Select(sel) = &query.body else {
         return None;
@@ -3637,12 +3749,25 @@ pub fn build_linear_aggregate_delta_sql(
         .where_clause
         .as_ref()
         .map(|(_, span)| sql[span.start..span.end].trim());
-    let group_exprs: Vec<&str> = sel
+    let known_inputs = (!input_columns.is_empty()).then_some(input_columns);
+    let group_exprs: Vec<String> = sel
         .group_by
         .iter()
         .map(|(g_expr, span)| {
-            let resolved_span = resolve_group_by_alias_span(sel, g_expr).unwrap_or(*span);
-            sql[resolved_span.start..resolved_span.end].trim()
+            if let Some(resolved_span) = resolve_group_by_alias_span(sel, g_expr, known_inputs) {
+                sql[resolved_span.start..resolved_span.end]
+                    .trim()
+                    .to_owned()
+            } else if let Expr::Ident(parts) = g_expr
+                && parts.len() == 1
+                && select_has_output_alias(sel, &parts[0])
+            {
+                // Qualify bare input column when shadowed by a same-named output alias so
+                // `GROUP BY` always binds to the input column rather than the output alias.
+                format!("{effective_alias}.{}", quote_sql_ident(&parts[0]))
+            } else {
+                sql[span.start..span.end].trim().to_owned()
+            }
         })
         .collect();
     let group_by_list = group_exprs.join(", ");
@@ -3694,6 +3819,10 @@ pub fn build_linear_aggregate_delta_sql(
 /// Returns `None` if the query shape is outside the exact algebraic fragment (e.g. arithmetic
 /// wrapping an aggregate, unprojected group keys, or `HAVING`), in which case the caller
 /// safely falls back to key-scoped recomputation.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Algebraic publish builder threads explicit target, query, delta CTE, and input column metadata"
+)]
 pub fn build_algebraic_pure_append_aggregate_publish_sql(
     target_table: &str,
     prev_snap: i64,
@@ -3702,6 +3831,7 @@ pub fn build_algebraic_pure_append_aggregate_publish_sql(
     query: &Query,
     delta_cte_sql: &str,
     src_table: &str,
+    input_columns: &[String],
 ) -> Option<String> {
     let SetExpr::Select(sel) = &query.body else {
         return None;
@@ -3735,11 +3865,13 @@ pub fn build_algebraic_pure_append_aggregate_publish_sql(
         .map(|(_, span)| format!("\nWHERE {}", sql[span.start..span.end].trim()))
         .unwrap_or_default();
 
+    let known_inputs = (!input_columns.is_empty()).then_some(input_columns);
     let group_exprs: Vec<&str> = sel
         .group_by
         .iter()
         .map(|(g_expr, span)| {
-            let resolved_span = resolve_group_by_alias_span(sel, g_expr).unwrap_or(*span);
+            let resolved_span =
+                resolve_group_by_alias_span(sel, g_expr, known_inputs).unwrap_or(*span);
             sql[resolved_span.start..resolved_span.end].trim()
         })
         .collect();

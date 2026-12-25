@@ -343,6 +343,26 @@ pub fn catalog_state_from_iceberg_metadata(metadata: &Value) -> TableCatalogStat
         schema_id: active_schema(metadata).and_then(|s| s["schema-id"].as_i64()),
         ..Default::default()
     };
+    if let Some(schemas) = metadata.get("schemas").and_then(Value::as_array) {
+        for schema in schemas {
+            if let Some(sid) = schema.get("schema-id").and_then(Value::as_i64)
+                && let Some(fields) = schema.get("fields").and_then(Value::as_array)
+            {
+                let mut parsed = Vec::with_capacity(fields.len());
+                for f in fields {
+                    if let Some(n) = f["name"].as_str() {
+                        parsed.push((
+                            f["id"].as_i64().unwrap_or_default(),
+                            n.to_owned(),
+                            f["type"].to_string(),
+                            f["required"].as_bool().unwrap_or(false),
+                        ));
+                    }
+                }
+                state.schemas_by_id.insert(sid, parsed);
+            }
+        }
+    }
     if let Some(fields) = active_schema(metadata).and_then(|s| s["fields"].as_array()) {
         for f in fields {
             if let Some(n) = f["name"].as_str() {
@@ -366,9 +386,13 @@ pub fn catalog_state_from_iceberg_metadata(metadata: &Value) -> TableCatalogStat
                 && id > 0
             {
                 by_id.insert(id, s);
+                if let Some(sid) = s.get("schema-id").and_then(Value::as_i64) {
+                    state.snapshot_schemas.insert(id, sid);
+                }
             }
         }
     }
+    state.all_snapshot_ids = by_id.keys().copied().collect();
 
     // Walk active parent lineage chain backwards from cur_id (cycle-safe).
     let mut chain_rev: Vec<SnapshotSummaryEntry> = Vec::new();
@@ -531,22 +555,39 @@ pub fn catalog_state_from_iceberg_metadata(metadata: &Value) -> TableCatalogStat
             else {
                 break;
             };
-            let ancestor_wm = ancestor_summary
+            let summary_wm = ancestor_summary
                 .get("gooseflow.upstream_watermarks")
                 .and_then(Value::as_str)
                 .map(parse_kv_watermarks)
                 .unwrap_or_default();
-            let ancestor_rc = ancestor_summary
+            let summary_rc = ancestor_summary
                 .get("gooseflow.root_cut")
                 .and_then(Value::as_str)
                 .map(parse_kv_watermarks)
                 .unwrap_or_default();
-            let ancestor_qh = ancestor_summary
+            let summary_qh = ancestor_summary
                 .get("gooseflow.query_hash")
                 .and_then(Value::as_str)
                 .filter(|s| !s.is_empty())
                 .map(str::to_owned);
-            if ancestor_qh.is_some() || !ancestor_wm.is_empty() {
+            if summary_qh.is_some() || !summary_wm.is_empty() {
+                // When the ancestor snapshot itself carries GooseFlow summary lineage, overlay
+                // property-backed lineage anchored to that exact ancestor so a later external
+                // compaction cannot regress an advanced watermark back to the older summary.
+                let prop_match = prop_lineage
+                    .as_ref()
+                    .filter(|(pid, _, _, _, _)| *pid == entry.snapshot_id);
+                let ancestor_wm = prop_match
+                    .filter(|(_, wm, _, _, _)| !wm.is_empty())
+                    .map(|(_, wm, _, _, _)| wm.clone())
+                    .unwrap_or(summary_wm);
+                let ancestor_rc = prop_match
+                    .filter(|(_, _, rc, _, _)| !rc.is_empty())
+                    .map(|(_, _, rc, _, _)| rc.clone())
+                    .unwrap_or(summary_rc);
+                let ancestor_qh = prop_match
+                    .and_then(|(_, _, _, qh, _)| qh.clone())
+                    .or(summary_qh);
                 if state.upstream_watermarks.is_empty() {
                     state.upstream_watermarks = ancestor_wm;
                 }

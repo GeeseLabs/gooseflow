@@ -271,9 +271,15 @@ pub fn evaluate_table_health(
         small.is_some() || dv.is_some() || unclustered.is_some() || ratio.is_some();
     health.small_data_files = small.unwrap_or(0);
     health.unclustered_bytes = unclustered.unwrap_or(0);
-    health.puffin_dv_files = match dv {
-        Some(n) => n,
-        None => summary_u64(summary, "total-delete-files")?.unwrap_or(0),
+    let total_del = summary_u64(summary, "total-delete-files")?.unwrap_or(0);
+    health.puffin_dv_files = if table.format() < 3 {
+        dv.unwrap_or(0).max(total_del)
+    } else {
+        match dv {
+            Some(0) if total_del > 0 => total_del,
+            Some(n) => n,
+            None => total_del,
+        }
     };
     health.delete_row_ratio_bps = match ratio {
         Some(bps) => bps,
@@ -343,7 +349,7 @@ pub fn plan_auto_optimize(
             health: health.clone(),
         });
     }
-    if needs_recluster && health.unclustered_bytes > policy.in_place_memory_budget_bytes {
+    if needs_recluster {
         return Ok(AutoOptimizeDecision::DelegateRecluster {
             sql: format!("OPTIMIZE TABLE {}", quote_sql_relation(&table)),
             table,
@@ -353,15 +359,11 @@ pub fn plan_auto_optimize(
             health: health.clone(),
         });
     }
-    if needs_small || needs_dv || needs_ratio || needs_recluster {
+    if needs_small || needs_dv || needs_ratio {
         return Ok(AutoOptimizeDecision::InPlaceMaintain {
             table,
             triggers,
-            estimated_bytes: if needs_recluster {
-                health.unclustered_bytes
-            } else {
-                0
-            },
+            estimated_bytes: 0,
             expirable_snapshot_ids: health.expirable_snapshot_ids.clone(),
             health: health.clone(),
         });

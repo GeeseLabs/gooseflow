@@ -402,21 +402,29 @@ fn aws_lambda_custom_runtime_handles_partial_policy_eventbridge_chunked_errors_a
     assert_eq!(got[2].0, "/2018-06-01/runtime/invocation/req-3/error");
     assert_eq!(got[2].1["errorType"], "GooseFlow.OptimizeError");
 
-    // Premature EOF during HTTP headers fails closed instead of running default request (P0-3).
+    // Premature EOF during HTTP headers fails closed without posting `/runtime/init/error`
+    // (AWS Lambda rejects `/init/error` with HTTP 403 once `/invocation/next` has started).
     let eof_listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let eof_addr = eof_listener.local_addr().unwrap();
+    let unexpected_second_conn = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let unexpected_flag = unexpected_second_conn.clone();
     let eof_server = thread::spawn(move || {
         let (mut s, _) = eof_listener.accept().unwrap();
         s.write_all(b"HTTP/1.1 200 OK\r\nLambda-Runtime-Aws-Request-Id: req-eof\r\n")
             .unwrap();
         drop(s);
-        // Best-effort /init/error connection (optional).
-        if let Ok((mut s2, _)) = eof_listener.accept() {
-            let _ = s2.write_all(b"HTTP/1.1 202 Accepted\r\nContent-Length: 0\r\n\r\n");
+        eof_listener.set_nonblocking(true).unwrap();
+        thread::sleep(std::time::Duration::from_millis(50));
+        if eof_listener.accept().is_ok() {
+            unexpected_flag.store(true, std::sync::atomic::Ordering::SeqCst);
         }
     });
     assert!(run_lambda_runtime(&eof_addr.to_string(), Some(1)).is_err());
     eof_server.join().unwrap();
+    assert!(
+        !unexpected_second_conn.load(std::sync::atomic::Ordering::SeqCst),
+        "must not POST /runtime/init/error after /invocation/next"
+    );
 }
 
 #[test]
@@ -826,5 +834,320 @@ fn optimize_cli_override_ownership_propagates_override_write_origin_over_http() 
     assert_eq!(
         *captured_origin_2.lock().unwrap(),
         json!({"managed": "gooseflow"})
+    );
+}
+
+#[test]
+fn optimize_cli_auto_delegates_requires_delegation_or_fails_closed_without_endpoint() {
+    let dir = tempfile::tempdir().unwrap();
+    let wh = S3CasWarehouse::local(dir.path(), "lake", "public").unwrap();
+    let ns = Namespace::single("public").unwrap();
+    wh.catalog().create_namespace(&ns, BTreeMap::new()).unwrap();
+    let ident = TableIdent::new(ns, "big_files").unwrap();
+    let loc = wh.catalog().default_table_location(&ident).unwrap();
+
+    let fields = vec![Field::new(1, "id", "long", true)];
+    let init = TableMetadata::new(
+        3,
+        "12345678-aaaa-4bbb-8ccc-dddddddddddd",
+        &loc,
+        1_000,
+        &fields,
+    )
+    .unwrap();
+    wh.catalog().create_table(&ident, &init).unwrap();
+
+    let io = wh.catalog().store();
+    let batch = arrow_array::RecordBatch::try_new(
+        arrow_schema(&fields).unwrap(),
+        vec![Arc::new(arrow_array::Int64Array::from(vec![1, 2, 3, 4]))],
+    )
+    .unwrap();
+    let w = write_data_file(&fields, &[batch], ParquetCompression::Zstd).unwrap();
+    let p1 = format!("{loc}/data/f1.parquet");
+    let p2 = format!("{loc}/data/f2.parquet");
+    io.put(&p1, &w.bytes).unwrap();
+    io.put(&p2, &w.bytes).unwrap();
+    // Mark files as > 1 MiB in manifest so a 1 MiB in-place budget (256 KiB after 4x headroom)
+    // triggers `RequiresDelegation`.
+    let e1 = Entry {
+        content: 0,
+        path: p1,
+        size: 1 << 20,
+        count: 4,
+        snapshot: 1,
+        sequence: 1,
+        file_sequence: 1,
+        ..Entry::default()
+    };
+    let e2 = Entry {
+        content: 0,
+        path: p2,
+        size: 1 << 20,
+        count: 4,
+        snapshot: 1,
+        sequence: 1,
+        file_sequence: 1,
+        ..Entry::default()
+    };
+    let loaded0 = wh.catalog().load_table(&ident).unwrap();
+    let mut s1 = Snapshot {
+        snapshot_id: 1,
+        parent_snapshot_id: None,
+        sequence_number: 1,
+        timestamp_ms: 10_000,
+        manifest_list: format!("{loc}/metadata/s1.avro"),
+        summary: Summary::from([
+            ("operation".to_owned(), "append".to_owned()),
+            ("total-records".to_owned(), "8".to_owned()),
+            (HEALTH_SMALL_DATA_FILES_PROP.to_owned(), "2".to_owned()),
+        ]),
+        schema_id: Some(0),
+        first_row_id: None,
+        added_rows: None,
+    };
+    let (mf1, b1) = manifest::encode_manifest(
+        &loaded0.metadata,
+        &s1,
+        format!("{loc}/metadata/s1-d.avro"),
+        &[e1, e2],
+        &[],
+        [7; 16],
+    )
+    .unwrap();
+    io.put(&mf1.manifest_path, &b1).unwrap();
+    let mut l1 = vec![mf1];
+    manifest::allocate_list(&loaded0.metadata, &mut s1, &mut l1).unwrap();
+    io.put(
+        &s1.manifest_list,
+        &manifest::encode_list(&s1, &l1, [8; 16]).unwrap(),
+    )
+    .unwrap();
+    wh.catalog()
+        .commit_table_from_loaded(
+            &ident,
+            &loaded0,
+            &loaded0.metadata.with_snapshot(&s1).unwrap(),
+            &CommitOptions::new(),
+        )
+        .unwrap();
+
+    let goosefile = dir.path().join("Goosefile.toml");
+    std::fs::write(
+        &goosefile,
+        format!(
+            "[defaults]\ncatalog = \"lake\"\n\n[catalogs.lake]\ntype = \"iceberg\"\nuri = \"{}\"\nread_only = false\n",
+            dir.path().display()
+        ),
+    )
+    .unwrap();
+
+    // 1. Without a compute endpoint, `RequiresDelegation` MUST fail closed instead of succeeding.
+    let err = run_cli(
+        "optimize",
+        &format!("--workspace={}", goosefile.display()),
+        &[
+            "--table=lake.public.big_files".into(),
+            "--small-file-threshold=2".into(),
+            "--memory-budget-mb=1".into(),
+            "--now-ms=20000".into(),
+        ],
+    )
+    .unwrap_err();
+    assert!(
+        err.to_string().contains("requires compute delegation"),
+        "{err}"
+    );
+
+    // 2. With a compute endpoint, `RequiresDelegation` auto-routes to `OPTIMIZE TABLE` with a
+    //    deterministic idempotency key.
+    let (endpoint, seen, server) = spawn_mock_flock_jobs_server();
+    let out = run_cli(
+        "optimize",
+        &format!("--workspace={}", goosefile.display()),
+        &[
+            "--table=lake.public.big_files".into(),
+            "--small-file-threshold=2".into(),
+            "--memory-budget-mb=1".into(),
+            "--endpoint".into(),
+            endpoint,
+            "--now-ms=20000".into(),
+        ],
+    )
+    .unwrap();
+    server.join().unwrap();
+    assert_eq!(out["tables"][0]["action_taken"], "delegated_recluster");
+    assert_eq!(out["tables"][0]["delegated_job_id"], "job-opt-1");
+    assert_eq!(
+        seen.lock().unwrap().as_slice(),
+        &[("OPTIMIZE TABLE lake.public.big_files".to_owned(), None)]
+    );
+}
+
+#[test]
+fn aws_lambda_enforces_deadline_reserve_and_cancels_slow_flock_job() {
+    let dir = tempfile::tempdir().unwrap();
+    let gf = seed_postberg_table(dir.path(), 600 << 20, false);
+
+    // Slow mock Flock server: submit returns RUNNING, poll returns RUNNING, cancel succeeds.
+    let flock_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let flock_addr = flock_listener.local_addr().unwrap();
+    let saw_cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let saw_idem = Arc::new(Mutex::new(Option::<String>::None));
+    let cancel_flag = saw_cancel.clone();
+    let idem_slot = saw_idem.clone();
+    let flock_server = thread::spawn(move || {
+        for _ in 0..8 {
+            let Ok((mut stream, _)) = flock_listener.accept() else {
+                break;
+            };
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            let mut line = String::new();
+            if reader.read_line(&mut line).unwrap_or(0) == 0 {
+                continue;
+            }
+            let mut content_len = 0usize;
+            loop {
+                let mut h = String::new();
+                reader.read_line(&mut h).unwrap();
+                if h == "\r\n" || h.is_empty() {
+                    break;
+                }
+                if let Some((k, v)) = h.split_once(':')
+                    && k.eq_ignore_ascii_case("content-length")
+                {
+                    content_len = v.trim().parse().unwrap_or(0);
+                }
+            }
+            let mut body = vec![0u8; content_len];
+            if content_len > 0 {
+                reader.read_exact(&mut body).unwrap();
+            }
+            let resp_val = if line.starts_with("POST /api/v1/jobs ") {
+                let parsed: Value = serde_json::from_slice(&body).unwrap();
+                *idem_slot.lock().unwrap() = parsed["idempotency_key"].as_str().map(str::to_owned);
+                json!({"job_id": "job-slow-1", "state": "RUNNING"})
+            } else if line.starts_with("DELETE /api/v1/jobs/") {
+                cancel_flag.store(true, std::sync::atomic::Ordering::SeqCst);
+                let resp_body =
+                    serde_json::to_vec(&json!({"job_id": "job-slow-1", "state": "CANCELLED"}))
+                        .unwrap();
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    resp_body.len()
+                );
+                let _ = stream.write_all(resp.as_bytes());
+                let _ = stream.write_all(&resp_body);
+                break;
+            } else {
+                thread::sleep(std::time::Duration::from_millis(80));
+                json!({"job_id": "job-slow-1", "state": "RUNNING"})
+            };
+            let resp_body = serde_json::to_vec(&resp_val).unwrap();
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                resp_body.len()
+            );
+            let _ = stream.write_all(resp.as_bytes());
+            let _ = stream.write_all(&resp_body);
+        }
+    });
+
+    let ev_short = json!({
+        "workspace": gf,
+        "tables": ["orders"],
+        "override_ownership": true,
+        "endpoint": format!("http://{flock_addr}"),
+        "now_ms": 100_000
+    })
+    .to_string();
+    let ev_timeout = ev_short.clone();
+
+    let lambda_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let lambda_addr = lambda_listener.local_addr().unwrap();
+    let recorded = Arc::new(Mutex::new(Vec::<(String, Value)>::new()));
+    let rec_clone = recorded.clone();
+    let lambda_server = thread::spawn(move || {
+        let now = gooseflow_flock::current_utc_ms();
+        let cases = [
+            // Inside 2s cleanup reserve -> immediate /error without contacting Flock.
+            ("req-short", now + 500, ev_short),
+            // ~250 ms usable time after 2s reserve -> contacts Flock, hits deadline, cancels job.
+            ("req-timeout", now + 2_250, ev_timeout),
+        ];
+        for (req_id, deadline_ms, payload) in cases {
+            let (mut s, _) = lambda_listener.accept().unwrap();
+            let mut r = BufReader::new(s.try_clone().unwrap());
+            let mut line = String::new();
+            r.read_line(&mut line).unwrap();
+            loop {
+                let mut h = String::new();
+                r.read_line(&mut h).unwrap();
+                if h == "\r\n" || h.is_empty() {
+                    break;
+                }
+            }
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nLambda-Runtime-Aws-Request-Id: {req_id}\r\nLambda-Runtime-Deadline-Ms: {deadline_ms}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                payload.len(),
+                payload
+            );
+            s.write_all(resp.as_bytes()).unwrap();
+            drop(s);
+
+            let (mut s2, _) = lambda_listener.accept().unwrap();
+            let mut r2 = BufReader::new(s2.try_clone().unwrap());
+            let mut line2 = String::new();
+            r2.read_line(&mut line2).unwrap();
+            let mut len = 0usize;
+            loop {
+                let mut h = String::new();
+                r2.read_line(&mut h).unwrap();
+                if h == "\r\n" || h.is_empty() {
+                    break;
+                }
+                if let Some((k, v)) = h.split_once(':')
+                    && k.eq_ignore_ascii_case("content-length")
+                {
+                    len = v.trim().parse().unwrap_or(0);
+                }
+            }
+            let mut body = vec![0u8; len];
+            r2.read_exact(&mut body).unwrap();
+            let path = line2.split_whitespace().nth(1).unwrap().to_owned();
+            let parsed: Value = serde_json::from_slice(&body).unwrap();
+            rec_clone.lock().unwrap().push((path, parsed));
+            s2.write_all(
+                b"HTTP/1.1 202 Accepted\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+            )
+            .unwrap();
+        }
+    });
+
+    run_lambda_runtime(&lambda_addr.to_string(), Some(2)).unwrap();
+    lambda_server.join().unwrap();
+    flock_server.join().unwrap();
+
+    let got = recorded.lock().unwrap();
+    assert_eq!(got.len(), 2);
+    assert_eq!(got[0].0, "/2018-06-01/runtime/invocation/req-short/error");
+    assert!(
+        got[0].1["errorMessage"]
+            .as_str()
+            .unwrap()
+            .contains("cleanup reserve")
+    );
+    assert_eq!(got[1].0, "/2018-06-01/runtime/invocation/req-timeout/error");
+    assert!(
+        saw_cancel.load(std::sync::atomic::Ordering::SeqCst),
+        "timed-out delegated Flock job must be cancelled before Lambda exits"
+    );
+    assert!(
+        saw_idem
+            .lock()
+            .unwrap()
+            .as_deref()
+            .is_some_and(|k| k.starts_with("gf-opt:req-timeout:lake.public.orders:")),
+        "delegated job must bind deterministic idempotency_key"
     );
 }

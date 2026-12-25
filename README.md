@@ -20,7 +20,7 @@ PostgreSQL / ETL  ──▶  Postberg (CDC)  ──▶  Apache Iceberg v2/v3
 
 ## Core Design Principles
 
-1. **Standard Apache Iceberg Output**: Every Flow Table is a plain Iceberg v2/v3 table (Parquet data files with explicit field IDs + Position Delete Files / Puffin Deletion Vectors). Any Iceberg reader (`GooseDB`, `DuckDB`, `Spark`, `Trino`) reads it natively with zero custom plugins.
+1. **Standard Apache Iceberg Output**: Every Flow Table is a plain Iceberg v2/v3 table (Parquet data files with explicit field IDs + Position Delete Files / Puffin Deletion Vectors). Any Iceberg reader ([GooseDB by GeeseLabs](https://goosedb.org), `DuckDB`, `Spark`, `Trino`) reads it natively with zero custom plugins.
 2. **Atomic Snapshot Watermarks**: Each target Iceberg snapshot atomically records consumed upstream watermarks (`gooseflow.upstream_watermarks`), aligned root cut (`gooseflow.root_cut`), query fingerprint (`gooseflow.query_hash`), and refresh mode (`gooseflow.refresh_mode`) in Iceberg snapshot metadata via non-overwriting CAS.
 3. **Compaction-Aware Watermark Advance**: Iceberg compaction (`operation = replace`) preserves logical rows. When every unconsumed snapshot in `(watermark, head]` is a verified pure compaction, a Flow Table advances its watermark metadata with zero compute.
 4. **Hybrid `REFRESH_MODE = AUTO` (Never "DBSP Everywhere")**:

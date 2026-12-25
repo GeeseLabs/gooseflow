@@ -25,6 +25,7 @@ use std::collections::BTreeMap;
 use std::fmt;
 use std::sync::Arc;
 
+use goose_iceberg_catalog::CommitOptions;
 use goose_iceberg_catalog::MANAGED_BY_GOOSEFLOW;
 use goose_iceberg_catalog::MANAGED_BY_PROPERTY;
 use goose_iceberg_catalog::S3CasCatalog;
@@ -393,12 +394,12 @@ impl S3CasWarehouse {
         &self.catalog
     }
 
-    /// Explicitly configured SQL table names from `warehouse.json`.
+    /// Explicitly configured SQL table names from warehouse configuration.
     pub fn configured_table_names(&self) -> Vec<String> {
         self.configured_idents.keys().cloned().collect()
     }
 
-    /// Returns whether `table` was explicitly listed in `warehouse.json`.
+    /// Returns whether `table` was explicitly listed in warehouse configuration.
     pub fn is_explicitly_configured(&self, table: &str) -> bool {
         self.configured_idents.contains_key(table)
             || self
@@ -599,11 +600,12 @@ impl S3CasWarehouse {
                 "validating updated iceberg-s3 metadata for `{table}` ({ident}): {e:#}"
             ))
         })?;
+        let options = CommitOptions::new().with_write_origin(origin);
         self.catalog
-            .commit_table_with_origin(&ident, &loaded.etag, &validated, &origin)
+            .commit_table_from_loaded(&ident, &loaded, &validated, &options)
             .map_err(|e| {
                 FlockError::new(format!(
-                    "committing iceberg-s3 lineage for `{table}` ({ident}): {e:#}"
+                    "committing iceberg-s3 lineage for `{table}` ({ident}): {e}"
                 ))
             })?;
         Ok(())

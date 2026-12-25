@@ -341,10 +341,24 @@ fn examples_iceberg_s3_goosefile_and_client_toml_are_valid_and_warehouse_json_re
         .unwrap();
     let ex_dir = root.join("examples/iceberg-s3");
 
-    // warehouse.json must be retired from examples/iceberg-s3.
+    // Legacy warehouse.json and duplicate extensionless Goosefile must be retired across examples/.
+    assert!(
+        !root.join("examples/warehouse.json").exists(),
+        "examples/warehouse.json should be deleted"
+    );
+    assert!(
+        !root.join("examples/Goosefile").exists(),
+        "legacy extensionless examples/Goosefile should be deleted in favor of examples/Goosefile.toml"
+    );
     assert!(
         !ex_dir.join("warehouse.json").exists(),
         "examples/iceberg-s3/warehouse.json should be deleted"
+    );
+    let local_gf_path = root.join("examples/Goosefile.toml");
+    let local_spec = load_goosefile_spec(&local_gf_path)?;
+    assert_eq!(
+        goosefile_warehouse_read_only(&local_spec)?,
+        Some(("lake".to_owned(), false))
     );
 
     let gf_path = ex_dir.join("Goosefile.toml");

@@ -642,7 +642,7 @@ pub enum WarehouseStore {
 }
 
 impl WarehouseStore {
-    /// Explicitly configured table names from `warehouse.json` (`sources` and `tables`).
+    /// Explicitly configured table names from warehouse configuration (`sources` and `tables`).
     pub fn configured_table_names(&self) -> Vec<String> {
         match self {
             Self::Registry(_) => Vec::new(),
@@ -651,7 +651,7 @@ impl WarehouseStore {
         }
     }
 
-    /// Returns whether `table` was explicitly declared in `warehouse.json`.
+    /// Returns whether `table` was explicitly declared in warehouse configuration.
     pub fn is_explicitly_configured(&self, table: &str) -> bool {
         match self {
             Self::Registry(_) => false,

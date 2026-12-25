@@ -33,7 +33,9 @@ use std::sync::Mutex;
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::Ordering;
 
+use goose_iceberg_catalog::CasObjectStore;
 use goose_iceberg_catalog::CatalogError;
+use goose_iceberg_catalog::CommitOptions;
 use goose_iceberg_catalog::MANAGED_BY_GOOSEFLOW;
 use goose_iceberg_catalog::MANAGED_BY_PROPERTY;
 use goose_iceberg_catalog::ObjectIO;
@@ -43,6 +45,7 @@ use goose_iceberg_catalog::s3_cas::Namespace;
 use goose_iceberg_catalog::s3_cas::TableIdent;
 use goose_iceberg_spec::Entry;
 use goose_iceberg_spec::Field;
+use goose_iceberg_spec::IcebergType;
 use goose_iceberg_spec::Snapshot;
 use goose_iceberg_spec::TableMetadata;
 use goose_iceberg_spec::manifest;
@@ -421,6 +424,8 @@ struct MockS3State {
     objects: BTreeMap<String, (String, Vec<u8>)>,
     next_etag: u64,
     put_requests: u64,
+    get_keys: Vec<String>,
+    head_keys: Vec<String>,
 }
 
 struct MockS3Server {
@@ -687,7 +692,8 @@ fn handle_mock_s3_conn(
 
     match method.as_str() {
         "HEAD" => {
-            let guard = state.lock().unwrap();
+            let mut guard = state.lock().unwrap();
+            guard.head_keys.push(key.clone());
             if let Some((etag, data)) = guard.objects.get(&key) {
                 write!(
                     stream,
@@ -700,7 +706,8 @@ fn handle_mock_s3_conn(
             }
         }
         "GET" => {
-            let guard = state.lock().unwrap();
+            let mut guard = state.lock().unwrap();
+            guard.get_keys.push(key.clone());
             if let Some((etag, data)) = guard.objects.get(&key) {
                 if let Some(range) = headers.get("range").and_then(|r| r.strip_prefix("bytes=")) {
                     let (start_s, end_s) = range.split_once('-').unwrap_or(("0", ""));
@@ -953,5 +960,261 @@ fn view_tick_binds_metadata_in_order_and_fences_writes() -> Result<()> {
         "{err}"
     );
     assert_eq!(puts(), before);
+    Ok(())
+}
+
+#[test]
+fn s3_cas_commit_from_loaded_o1_validation_get_many_and_nested_iceberg_types() -> Result<()> {
+    let s3 = MockS3Server::start();
+    let warehouse = "s3://lake/warehouse";
+    let io = Arc::new(
+        OpendalObjectIO::s3(
+            warehouse,
+            S3Builder::default()
+                .region("us-east-1")
+                .endpoint(&s3.endpoint())
+                .disable_config_load()
+                .disable_ec2_metadata()
+                .access_key_id("test-ak")
+                .secret_access_key("test-sk"),
+        )
+        .unwrap(),
+    );
+    let catalog = S3CasCatalog::new(warehouse, io.clone()).unwrap();
+    let ns = Namespace::single("public").unwrap();
+    catalog.create_namespace(&ns, BTreeMap::new()).unwrap();
+
+    // 1. Nested IcebergType schema (struct, list, map, nested double) round-trips cleanly.
+    let ident = TableIdent::new(ns.clone(), "nested_events").unwrap();
+    let loc = catalog.default_table_location(&ident).unwrap();
+    let initial = TableMetadata::new(
+        3,
+        "22222222-3333-4444-8555-666666666666",
+        &loc,
+        1_700_000_000_000,
+        &[
+            Field::new(1, "id", "long", true),
+            Field::new(
+                2,
+                "payload",
+                IcebergType::Struct {
+                    fields: vec![
+                        Field::new(
+                            3,
+                            "tags",
+                            IcebergType::List {
+                                element_id: 4,
+                                element: Box::new(IcebergType::from("string")),
+                                element_required: false,
+                            },
+                            false,
+                        ),
+                        Field::new(
+                            5,
+                            "scores",
+                            IcebergType::Map {
+                                key_id: 6,
+                                key: Box::new(IcebergType::from("string")),
+                                value_id: 7,
+                                value: Box::new(IcebergType::from("double")),
+                                value_required: false,
+                            },
+                            false,
+                        ),
+                    ],
+                },
+                false,
+            ),
+        ],
+    )
+    .unwrap();
+    let _created = catalog.create_table(&ident, &initial).unwrap();
+    let mut loaded = catalog.load_table(&ident).unwrap();
+
+    // 2. Append 5 sequential snapshots retaining prior manifests so Tier 2 O(1) delta validation
+    //    applies; verify snapshot 5 does not re-read historical manifests snap-1..=snap-4.
+    let mut prior_manifests = Vec::new();
+    let origin = WriteOrigin::managed(MANAGED_BY_GOOSEFLOW);
+    let options = CommitOptions::new().with_write_origin(origin);
+    for step in 1..=5i64 {
+        let prior = &loaded.metadata;
+        let seq = prior.json()["last-sequence-number"].as_u64().unwrap() + 1;
+        let base = format!("{loc}/metadata/snap-{step}");
+        let mut snap = Snapshot {
+            snapshot_id: 1000 + step,
+            parent_snapshot_id: prior.current().map(|s| s.snapshot_id),
+            sequence_number: seq,
+            timestamp_ms: 1_700_000_000_000 + step * 1_000,
+            manifest_list: format!("{base}.list"),
+            schema_id: Some(prior.schema_id()),
+            summary: BTreeMap::from([
+                ("operation".to_owned(), "append".to_owned()),
+                ("added-records".to_owned(), "10".to_owned()),
+                ("total-records".to_owned(), (step * 10).to_string()),
+            ]),
+            first_row_id: None,
+            added_rows: None,
+        };
+        let data = Entry {
+            path: format!("{loc}/data/part-{step}.parquet"),
+            size: 32,
+            snapshot: snap.snapshot_id,
+            count: 10,
+            sequence: seq,
+            file_sequence: seq,
+            ..Entry::default()
+        };
+        let (m, manifest_bytes) =
+            manifest::encode_manifest(prior, &snap, format!("{base}.avro"), &[data], &[], [3; 16])
+                .unwrap();
+        io.put(&m.manifest_path, &manifest_bytes).unwrap();
+        let mut list = prior_manifests.clone();
+        list.push(m);
+        manifest::allocate_list(prior, &mut snap, &mut list).unwrap();
+        io.put(
+            &snap.manifest_list,
+            &manifest::encode_list(&snap, &list, [5; 16]).unwrap(),
+        )
+        .unwrap();
+        let next = prior.with_snapshot(&snap).unwrap();
+
+        s3.state.lock().unwrap().get_keys.clear();
+        loaded = catalog
+            .commit_table_from_loaded(&ident, &loaded, &next, &options)
+            .unwrap();
+        let gets = s3.state.lock().unwrap().get_keys.clone();
+        if step == 5 {
+            assert!(
+                !gets.iter().any(|k| k.contains("snap-1.avro")
+                    || k.contains("snap-2.avro")
+                    || k.contains("snap-3.avro")
+                    || k.contains("snap-4.avro")),
+                "expected O(1) incremental validation without reading older manifests, got: {gets:?}"
+            );
+            assert!(
+                gets.iter().any(|k| k.ends_with("snap-5.avro")),
+                "expected new manifest to be validated, got: {gets:?}"
+            );
+        }
+        prior_manifests = list;
+    }
+
+    let s3_wh = S3CasWarehouse::from_catalog(catalog, ns, Some("lake".to_owned()), BTreeMap::new());
+    assert_eq!(
+        s3_wh.schema_column_names("lake.public.nested_events")?,
+        vec!["id", "payload"]
+    );
+    let meta = s3_wh
+        .load_table_metadata("lake.public.nested_events")?
+        .expect("nested table metadata");
+    let state = catalog_state_from_iceberg_metadata(&meta);
+    assert!(
+        state.has_float_columns,
+        "nested double inside struct->map must flag has_float_columns"
+    );
+
+    // 3. Watermark metadata commit via commit_table_from_loaded performs exactly 2 GETs (pointer +
+    //    current metadata from load_table) with zero redundant reload or manifest GETs.
+    s3.state.lock().unwrap().get_keys.clear();
+    let marks = BTreeMap::from([("lake.public.orders".to_owned(), 77)]);
+    s3_wh.advance_watermark_metadata(
+        "lake.public.nested_events",
+        1005,
+        &marks,
+        &marks,
+        "nested-query-hash",
+    )?;
+    let wm_gets = s3.state.lock().unwrap().get_keys.clone();
+    assert_eq!(
+        wm_gets.len(),
+        2,
+        "expected only 1 pointer GET + 1 metadata GET on watermark commit, got: {wm_gets:?}"
+    );
+    assert!(
+        !wm_gets
+            .iter()
+            .any(|k| k.ends_with(".list") || k.ends_with(".avro")),
+        "watermark commit must not read manifest lists or manifests, got: {wm_gets:?}"
+    );
+
+    // 4. OpendalObjectIO::get_many preserves order/duplicates and CasObjectStore::exists uses HEAD.
+    let p1 = format!("{loc}/metadata/snap-1.avro");
+    let p2 = format!("{loc}/metadata/snap-2.avro");
+    let batch = io
+        .get_many(&[p2.as_str(), p1.as_str(), p2.as_str()])
+        .unwrap();
+    assert_eq!(batch.len(), 3);
+    assert_eq!(batch[0], batch[2]);
+    assert_eq!(batch[1], io.get(&p1).unwrap());
+    assert!(
+        io.get_many(&[p1.as_str(), &format!("{loc}/metadata/missing.avro")])
+            .is_err()
+    );
+
+    s3.state.lock().unwrap().get_keys.clear();
+    s3.state.lock().unwrap().head_keys.clear();
+    assert!(CasObjectStore::exists(io.as_ref(), &p1).unwrap());
+    assert!(!CasObjectStore::exists(io.as_ref(), &format!("{loc}/metadata/missing.avro")).unwrap());
+    assert!(
+        s3.state.lock().unwrap().get_keys.is_empty(),
+        "exists must use HEAD rather than GET"
+    );
+    assert_eq!(s3.state.lock().unwrap().head_keys.len(), 2);
+
+    // 5. LocalStore::exists and LocalStore::get_many (via S3CasWarehouse::local) preserve order and
+    //    deduplicate paths.
+    let local_dir = tempfile::tempdir().unwrap();
+    let local_wh = S3CasWarehouse::local(local_dir.path(), "lake", "public")?;
+    let local_ns = Namespace::single("public").unwrap();
+    local_wh
+        .catalog()
+        .create_namespace(&local_ns, BTreeMap::new())
+        .unwrap();
+    let local_ident = TableIdent::new(local_ns, "local_tbl").unwrap();
+    let local_loc = local_wh
+        .catalog()
+        .default_table_location(&local_ident)
+        .unwrap();
+    assert!(!local_wh.catalog().table_exists(&local_ident).unwrap());
+    // Directories at a pointer path must not report as existing file objects.
+    let dir_ident = TableIdent::new(Namespace::single("public").unwrap(), "dir_collision").unwrap();
+    let dir_pointer = local_dir
+        .path()
+        .join("_catalog/tables/public/dir_collision.json");
+    std::fs::create_dir_all(&dir_pointer).unwrap();
+    assert!(!local_wh.catalog().table_exists(&dir_ident).unwrap());
+    let local_meta = TableMetadata::new(
+        3,
+        "33333333-4444-4555-8666-777777777777",
+        &local_loc,
+        1_700_000_000_000,
+        &[Field::new(1, "id", "long", true)],
+    )
+    .unwrap();
+    local_wh
+        .catalog()
+        .create_table(&local_ident, &local_meta)
+        .unwrap();
+    assert!(local_wh.catalog().table_exists(&local_ident).unwrap());
+    let local_handle = local_wh
+        .catalog()
+        .table_handle(local_ident, &local_loc)
+        .unwrap();
+    let lp1 = format!("{local_loc}/data/a.bin");
+    let lp2 = format!("{local_loc}/data/b.bin");
+    local_handle.put(&lp1, b"alpha").unwrap();
+    local_handle.put(&lp2, b"beta").unwrap();
+    assert_eq!(
+        local_handle
+            .get_many(&[lp2.as_str(), lp1.as_str(), lp2.as_str()])
+            .unwrap(),
+        vec![b"beta".to_vec(), b"alpha".to_vec(), b"beta".to_vec()]
+    );
+    assert!(local_handle.get_many(&[]).unwrap().is_empty());
+    assert!(
+        local_handle
+            .get_many(&[lp1.as_str(), &format!("{local_loc}/data/missing.bin")])
+            .is_err()
+    );
     Ok(())
 }

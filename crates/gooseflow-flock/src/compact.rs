@@ -192,19 +192,32 @@ fn encode_literal_key(lit: &Literal) -> Vec<u8> {
             out.push(1);
             out.push(u8::from(*b));
         }
-        Literal::Int(v) | Literal::Date(v) => {
+        Literal::Int(v) => {
             out.push(2);
             out.extend_from_slice(&v.to_le_bytes());
         }
-        Literal::Long(v)
-        | Literal::Time(v)
-        | Literal::Timestamp(v)
-        | Literal::TimestampNanos(v) => {
+        Literal::Date(v) => {
             out.push(3);
             out.extend_from_slice(&v.to_le_bytes());
         }
-        Literal::Float(v) => {
+        Literal::Long(v) => {
             out.push(4);
+            out.extend_from_slice(&v.to_le_bytes());
+        }
+        Literal::Time(v) => {
+            out.push(5);
+            out.extend_from_slice(&v.to_le_bytes());
+        }
+        Literal::Timestamp(v) => {
+            out.push(6);
+            out.extend_from_slice(&v.to_le_bytes());
+        }
+        Literal::TimestampNanos(v) => {
+            out.push(7);
+            out.extend_from_slice(&v.to_le_bytes());
+        }
+        Literal::Float(v) => {
+            out.push(8);
             let bits = if v.is_nan() {
                 f32::NAN.to_bits()
             } else {
@@ -213,7 +226,7 @@ fn encode_literal_key(lit: &Literal) -> Vec<u8> {
             out.extend_from_slice(&bits.to_le_bytes());
         }
         Literal::Double(v) => {
-            out.push(5);
+            out.push(9);
             let bits = if v.is_nan() {
                 f64::NAN.to_bits()
             } else {
@@ -222,19 +235,23 @@ fn encode_literal_key(lit: &Literal) -> Vec<u8> {
             out.extend_from_slice(&bits.to_le_bytes());
         }
         Literal::String(s) => {
-            out.push(6);
+            out.push(10);
             out.extend_from_slice(s.as_bytes());
         }
-        Literal::Binary(b) | Literal::Fixed(b) => {
-            out.push(7);
+        Literal::Binary(b) => {
+            out.push(11);
+            out.extend_from_slice(b);
+        }
+        Literal::Fixed(b) => {
+            out.push(12);
             out.extend_from_slice(b);
         }
         Literal::Uuid(u) => {
-            out.push(8);
+            out.push(13);
             out.extend_from_slice(u);
         }
         Literal::Decimal(d) => {
-            out.push(9);
+            out.push(14);
             out.extend_from_slice(&d.to_le_bytes());
         }
     }
@@ -272,52 +289,70 @@ fn load_head_manifests(
     })?;
     let prior_manifests = manifest::decode_list(head, &list_bytes)
         .map_err(|e| FlockError::new(format!("decoding manifest list: {e:#}")))?;
-    let live_manifests: Vec<manifest::ManifestFile> = prior_manifests
-        .into_iter()
-        .filter(|mf| mf.added_files_count > 0 || mf.existing_files_count > 0)
-        .collect();
-    for mf in &live_manifests {
+    let mut seen_paths = BTreeSet::new();
+    let mut unique_paths = Vec::new();
+    for mf in &prior_manifests {
         store
             .validate_object_path(&mf.manifest_path)
             .map_err(|e| FlockError::new(format!("invalid manifest path: {e:#}")))?;
+        if seen_paths.insert(mf.manifest_path.as_str()) {
+            unique_paths.push(mf.manifest_path.as_str());
+        }
     }
-    let path_refs: Vec<&str> = live_manifests
-        .iter()
-        .map(|mf| mf.manifest_path.as_str())
-        .collect();
-    let fetched = if path_refs.is_empty() {
+    let fetched = if unique_paths.is_empty() {
         Vec::new()
     } else {
         store
-            .get_many(&path_refs)
-            .map_err(|e| FlockError::new(format!("fetching live manifests: {e:#}")))?
+            .get_many(&unique_paths)
+            .map_err(|e| FlockError::new(format!("fetching snapshot manifests: {e:#}")))?
     };
     ensure!(
-        fetched.len() == live_manifests.len(),
+        fetched.len() == unique_paths.len(),
         FlockError::new("manifest batch fetch count mismatch")
     );
-    let mut decoded_manifests = Vec::with_capacity(live_manifests.len());
-    let mut all_entries = Vec::new();
-    for (mf, bytes) in live_manifests.into_iter().zip(fetched) {
-        let decoded = manifest::decode_manifest_one(table, head, &mf, &bytes).map_err(|e| {
+    let mut objects = BTreeMap::new();
+    for (path, bytes) in unique_paths.into_iter().zip(fetched) {
+        objects.insert(path.to_owned(), bytes);
+    }
+    for mf in &prior_manifests {
+        let bytes = objects
+            .get(&mf.manifest_path)
+            .ok_or_raise(|| FlockError::new("missing fetched manifest"))?;
+        ensure!(
+            bytes.len() as u64 == mf.manifest_length,
+            FlockError::new(format!("wrong manifest length for `{}`", mf.manifest_path))
+        );
+    }
+    // Run full cross-manifest validation (duplicate live files/DVs, v3 first_row_id overlap,
+    // list order, and `gooseflow.manifests-crc32`) over the single-pass fetched manifest map.
+    let validated = manifest::decode_with_writers(table, head, &list_bytes, &objects)
+        .map_err(|e| FlockError::new(format!("validating snapshot manifests: {e:#}")))?;
+    for entry in &validated.entries {
+        store
+            .validate_object_path(&entry.path)
+            .map_err(|e| FlockError::new(format!("invalid entry path: {e:#}")))?;
+        if let Some(target) = &entry.reference {
+            store
+                .validate_object_path(target)
+                .map_err(|e| FlockError::new(format!("invalid delete reference path: {e:#}")))?;
+        }
+    }
+    let mut decoded_manifests = Vec::new();
+    for mf in prior_manifests {
+        if mf.added_files_count == 0 && mf.existing_files_count == 0 {
+            continue;
+        }
+        let bytes = objects
+            .get(&mf.manifest_path)
+            .ok_or_raise(|| FlockError::new("missing fetched manifest"))?;
+        let decoded = manifest::decode_manifest_one(table, head, &mf, bytes).map_err(|e| {
             FlockError::new(format!("decoding manifest `{}`: {e:#}", mf.manifest_path))
         })?;
-        for entry in &decoded.entries {
-            store
-                .validate_object_path(&entry.path)
-                .map_err(|e| FlockError::new(format!("invalid entry path: {e:#}")))?;
-            if let Some(target) = &entry.reference {
-                store.validate_object_path(target).map_err(|e| {
-                    FlockError::new(format!("invalid delete reference path: {e:#}"))
-                })?;
-            }
-        }
-        all_entries.extend(decoded.entries.iter().cloned());
         decoded_manifests.push((mf, decoded.entries));
     }
     Ok(HeadManifests {
         manifests: decoded_manifests,
-        entries: all_entries,
+        entries: validated.entries,
     })
 }
 
@@ -685,6 +720,7 @@ fn build_replace_summary(
     let mut total_data_files = 0u64;
     let mut total_delete_files = 0u64;
     let mut small_data_files = 0u64;
+    let mut non_puffin_delete_files = 0u64;
     let mut puffin_paths = BTreeSet::<&str>::new();
 
     for e in live {
@@ -699,7 +735,12 @@ fn build_replace_summary(
             total_pos_deletes = total_pos_deletes.saturating_add(e.count);
             if e.length.is_some() {
                 puffin_paths.insert(e.path.as_str());
+            } else {
+                non_puffin_delete_files = non_puffin_delete_files.saturating_add(1);
             }
+        } else if e.content == 2 {
+            total_delete_files = total_delete_files.saturating_add(1);
+            non_puffin_delete_files = non_puffin_delete_files.saturating_add(1);
         }
     }
     let ratio_micros = if total_records == 0 || total_pos_deletes == 0 {
@@ -740,9 +781,9 @@ fn build_replace_summary(
         ),
         (HEALTH_DELETE_ROW_RATIO_PROP.to_owned(), ratio_str),
     ]);
-    // Emit `goose.puffin_dv_files` only on v3 tables where live deletes are Puffin DVs so v2
-    // position/equality delete files are never masked by `"0"`.
-    if metadata.format() >= 3 && (total_delete_files == 0 || !puffin_paths.is_empty()) {
+    // Emit `goose.puffin_dv_files` only on v3 tables with zero non-Puffin delete files so legacy
+    // v2 position/equality delete files (including on v2->v3 upgraded tables) are never masked.
+    if metadata.format() >= 3 && non_puffin_delete_files == 0 {
         summary.insert(
             HEALTH_PUFFIN_DV_FILES_PROP.to_owned(),
             puffin_paths.len().to_string(),
@@ -1104,6 +1145,11 @@ impl S3CasWarehouse {
                             "in-place compaction row multiset hash mismatch before upload"
                         )
                     );
+                    if deadline.is_some_and(|dl| Instant::now() >= dl) {
+                        bail!(FlockError::new(format!(
+                            "in-place MAINTAIN compaction deadline expired before data upload for `{table}` ({ident})"
+                        )));
+                    }
                     store.put(&out_path, &written.bytes).map_err(|e| {
                         FlockError::new(format!("uploading compacted Parquet `{out_path}`: {e:#}"))
                     })?;
@@ -1237,6 +1283,11 @@ impl S3CasWarehouse {
             // in `load_head_manifests` without re-fetching from object storage.
             let mut staged_paths = Vec::new();
             let stage_result: Result<TableMetadata> = (|| {
+                if deadline.is_some_and(|dl| Instant::now() >= dl) {
+                    bail!(FlockError::new(format!(
+                        "in-place MAINTAIN compaction deadline expired before staging manifests for `{table}` ({ident})"
+                    )));
+                }
                 let mut retained_manifests = Vec::new();
                 let mut alloc_manifests = Vec::new();
                 let mut touched_data_by_spec = BTreeMap::<i32, (Vec<Entry>, Vec<Entry>)>::new();

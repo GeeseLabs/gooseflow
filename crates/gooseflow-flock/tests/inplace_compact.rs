@@ -1804,3 +1804,403 @@ fn compaction_v3_timestamp_ns_and_timestamptz_ns_pass_multiset_hash() {
         "commit_table_lineage must prune metadata-log to previous-versions-max"
     );
 }
+
+#[test]
+fn load_head_manifests_rejects_duplicate_live_file_across_manifests() {
+    let dir = tempfile::tempdir().unwrap();
+    let wh = S3CasWarehouse::local(dir.path(), "lake", "public").unwrap();
+    let ns = Namespace::single("public").unwrap();
+    wh.catalog().create_namespace(&ns, BTreeMap::new()).unwrap();
+    let ident = TableIdent::new(ns, "dup_live").unwrap();
+    let loc = wh.catalog().default_table_location(&ident).unwrap();
+    let init = TableMetadata::new(
+        2,
+        "99999999-aaaa-4bbb-8ccc-dddddddddddd",
+        &loc,
+        1_000,
+        &[Field::new(1, "id", "long", true)],
+    )
+    .unwrap();
+    wh.catalog().create_table(&ident, &init).unwrap();
+    let opts = CommitOptions::new().with_write_origin(WriteOrigin::Override);
+    let io = wh.catalog().store();
+    let (e1, _) = append_values(wh.catalog(), &ident, &opts, 1, &[10, 20], "dup");
+
+    // Craft a corrupted snapshot listing the exact same live data file in TWO manifests.
+    let loaded = wh.catalog().load_table(&ident).unwrap();
+    let snap2 = Snapshot {
+        snapshot_id: 2,
+        parent_snapshot_id: Some(1),
+        sequence_number: 2,
+        timestamp_ms: 4_000,
+        manifest_list: format!("{loc}/metadata/dup-list.avro"),
+        summary: Summary::from([
+            ("operation".to_owned(), "append".to_owned()),
+            ("total-records".to_owned(), "4".to_owned()),
+            ("total-position-deletes".to_owned(), "0".to_owned()),
+            ("total-equality-deletes".to_owned(), "0".to_owned()),
+            ("total-delete-files".to_owned(), "0".to_owned()),
+        ]),
+        schema_id: Some(0),
+        first_row_id: None,
+        added_rows: None,
+    };
+    let (m1, b1) = manifest::encode_manifest(
+        &loaded.metadata,
+        &snap2,
+        format!("{loc}/metadata/dup-m1.avro"),
+        std::slice::from_ref(&e1),
+        &[],
+        [0x91; 16],
+    )
+    .unwrap();
+    let (m2, b2) = manifest::encode_manifest(
+        &loaded.metadata,
+        &snap2,
+        format!("{loc}/metadata/dup-m2.avro"),
+        std::slice::from_ref(&e1),
+        &[],
+        [0x92; 16],
+    )
+    .unwrap();
+    io.put(&m1.manifest_path, &b1).unwrap();
+    io.put(&m2.manifest_path, &b2).unwrap();
+    io.put(
+        &snap2.manifest_list,
+        &manifest::encode_list(&snap2, &[m1, m2], [0x93; 16]).unwrap(),
+    )
+    .unwrap();
+    let next = loaded.metadata.with_snapshot(&snap2).unwrap();
+    // Simulate a buggy external Iceberg writer publishing the corrupted snapshot directly
+    // to metadata storage (bypassing `S3CasCatalog`'s write-side validation).
+    io.delete(&loaded.pointer.metadata_location).unwrap();
+    io.put(
+        &loaded.pointer.metadata_location,
+        &serde_json::to_vec(next.json()).unwrap(),
+    )
+    .unwrap();
+
+    let err = wh
+        .compact_in_place_maintain(
+            "lake.public.dup_live",
+            &AutoOptimizePolicy::default(),
+            10_000,
+            Some(&WriteOrigin::Override),
+            1,
+        )
+        .unwrap_err();
+    assert!(
+        err.to_string().contains("duplicate live file")
+            || err.to_string().contains("inconsistent live file"),
+        "expected duplicate/inconsistent live file rejection, got: {err:#}"
+    );
+}
+
+#[test]
+fn compaction_omits_puffin_dv_files_on_v3_table_with_mixed_legacy_v2_position_deletes() {
+    use gooseflow_flock::HEALTH_PUFFIN_DV_FILES_PROP;
+
+    let dir = tempfile::tempdir().unwrap();
+    let wh = S3CasWarehouse::local(dir.path(), "lake", "public").unwrap();
+    let ns = Namespace::single("public").unwrap();
+    wh.catalog().create_namespace(&ns, BTreeMap::new()).unwrap();
+    let ident = TableIdent::new(ns, "v3_mixed_del").unwrap();
+    let loc = wh.catalog().default_table_location(&ident).unwrap();
+    let fields = vec![
+        Field::new(1, "id", "long", true),
+        Field::new(2, "grp", "long", true),
+    ];
+    let mut init_json = TableMetadata::new(
+        2,
+        "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee",
+        &loc,
+        1_000,
+        &fields,
+    )
+    .unwrap()
+    .json()
+    .clone();
+    init_json["partition-specs"] = json!([{
+        "spec-id": 0,
+        "fields": [{"source-id": 2, "field-id": 1000, "name": "grp", "transform": "identity"}]
+    }]);
+    init_json["last-partition-id"] = json!(1000);
+    wh.catalog()
+        .create_table(&ident, &TableMetadata::validate(init_json).unwrap())
+        .unwrap();
+    let opts = CommitOptions::new().with_write_origin(WriteOrigin::Override);
+    let io = wh.catalog().store();
+
+    // Helper to write a 2-column (id, grp) file.
+    let write_part = |name: &str, ids: &[i64], grp: i64| -> (String, u64, u64) {
+        use arrow_array::Int64Array;
+        use arrow_array::RecordBatch;
+        use goose_iceberg_arrow::ParquetCompression;
+        use goose_iceberg_arrow::arrow_schema;
+        use goose_iceberg_arrow::write_data_file;
+        let schema = arrow_schema(&fields).unwrap();
+        let batch = RecordBatch::try_new(
+            schema,
+            vec![
+                Arc::new(Int64Array::from(ids.to_vec())),
+                Arc::new(Int64Array::from(vec![grp; ids.len()])),
+            ],
+        )
+        .unwrap();
+        let written = write_data_file(&fields, &[batch], ParquetCompression::Zstd).unwrap();
+        let path = format!("{loc}/data/{name}.parquet");
+        io.put(&path, &written.bytes).unwrap();
+        (path, written.file_size_in_bytes, written.record_count)
+    };
+
+    let (p_a1, s_a1, c_a1) = write_part("a1", &[1, 2], 1);
+    let (p_a2, s_a2, c_a2) = write_part("a2", &[3, 4], 1);
+    let (p_b1, _s_b1, c_b1) = write_part("b1", &[10, 20, 30], 2);
+    let (p_b2, _s_b2, c_b2) = write_part("b2", &[40, 50], 2);
+
+    // Snapshot 1 (v2): write b1+b2 in grp=2 (kept above memory budget so grp=2 stays live).
+    let loaded = wh.catalog().load_table(&ident).unwrap();
+    let part1 = BTreeMap::from([("grp".to_owned(), Literal::Long(1))]);
+    let part2 = BTreeMap::from([("grp".to_owned(), Literal::Long(2))]);
+    let e_b1 = Entry {
+        content: 0,
+        path: p_b1.clone(),
+        size: 4 * 1024 * 1024,
+        count: c_b1,
+        snapshot: 1,
+        sequence: 1,
+        file_sequence: 1,
+        partition: part2.clone(),
+        ..Entry::default()
+    };
+    let e_b2 = Entry {
+        content: 0,
+        path: p_b2.clone(),
+        size: 4 * 1024 * 1024,
+        count: c_b2,
+        snapshot: 1,
+        sequence: 1,
+        file_sequence: 1,
+        partition: part2.clone(),
+        ..Entry::default()
+    };
+    let snap1 = Snapshot {
+        snapshot_id: 1,
+        parent_snapshot_id: None,
+        sequence_number: 1,
+        timestamp_ms: 2_000,
+        manifest_list: format!("{loc}/metadata/m-s1-list.avro"),
+        summary: Summary::from([
+            ("operation".to_owned(), "append".to_owned()),
+            ("total-records".to_owned(), "5".to_owned()),
+            ("total-position-deletes".to_owned(), "0".to_owned()),
+            ("total-equality-deletes".to_owned(), "0".to_owned()),
+            ("total-delete-files".to_owned(), "0".to_owned()),
+        ]),
+        schema_id: Some(0),
+        first_row_id: None,
+        added_rows: None,
+    };
+    let (m_d1, b_d1) = manifest::encode_manifest(
+        &loaded.metadata,
+        &snap1,
+        format!("{loc}/metadata/m-s1-d.avro"),
+        &[e_b1, e_b2],
+        &[],
+        [0xa1; 16],
+    )
+    .unwrap();
+    io.put(&m_d1.manifest_path, &b_d1).unwrap();
+    let l1 = vec![m_d1];
+    io.put(
+        &snap1.manifest_list,
+        &manifest::encode_list(&snap1, &l1, [0xa2; 16]).unwrap(),
+    )
+    .unwrap();
+    let next1 = loaded.metadata.with_snapshot(&snap1).unwrap();
+    wh.catalog()
+        .commit_table_from_loaded(&ident, &loaded, &next1, &opts)
+        .unwrap();
+
+    // Snapshot 2 (v2): attach a legacy v2 position delete (length=None) on b1.
+    let loaded2 = wh.catalog().load_table(&ident).unwrap();
+    let v2_mask = Vectors::from([(p_b1.clone(), [0u64].into_iter().collect())]);
+    let v2_del_bytes = position_deletes(&v2_mask).unwrap();
+    let v2_del_path = format!("{loc}/data/legacy-v2-del.parquet");
+    io.put(&v2_del_path, &v2_del_bytes).unwrap();
+    let v2_del = Entry {
+        content: 1,
+        path: v2_del_path,
+        reference: Some(p_b1),
+        size: v2_del_bytes.len() as u64,
+        count: 1,
+        snapshot: 2,
+        sequence: 2,
+        file_sequence: 2,
+        partition: part2.clone(),
+        ..Entry::default()
+    };
+    let snap2 = Snapshot {
+        snapshot_id: 2,
+        parent_snapshot_id: Some(1),
+        sequence_number: 2,
+        timestamp_ms: 3_000,
+        manifest_list: format!("{loc}/metadata/m-s2-list.avro"),
+        summary: Summary::from([
+            ("operation".to_owned(), "delete".to_owned()),
+            ("total-records".to_owned(), "5".to_owned()),
+            ("total-position-deletes".to_owned(), "1".to_owned()),
+            ("total-equality-deletes".to_owned(), "0".to_owned()),
+            ("total-delete-files".to_owned(), "1".to_owned()),
+        ]),
+        schema_id: Some(0),
+        first_row_id: None,
+        added_rows: None,
+    };
+    let (m_v2_del, b_v2_del) = manifest::encode_manifest(
+        &loaded2.metadata,
+        &snap2,
+        format!("{loc}/metadata/m-s2-del.avro"),
+        &[v2_del],
+        &[],
+        [0xa3; 16],
+    )
+    .unwrap();
+    io.put(&m_v2_del.manifest_path, &b_v2_del).unwrap();
+    let mut l2 = l1;
+    l2.push(m_v2_del);
+    io.put(
+        &snap2.manifest_list,
+        &manifest::encode_list(&snap2, &l2, [0xa4; 16]).unwrap(),
+    )
+    .unwrap();
+    let next2 = loaded2.metadata.with_snapshot(&snap2).unwrap();
+    wh.catalog()
+        .commit_table_from_loaded(&ident, &loaded2, &next2, &opts)
+        .unwrap();
+
+    // Upgrade table format 2 -> 3, then commit Snapshot 3 (v3) adding small files a1+a2 in grp=1
+    // (with v3 row-ID allocation) AND a v3 Puffin DV on b2 in grp=2.
+    let loaded3 = wh.catalog().load_table(&ident).unwrap();
+    let mut upgraded_json = loaded3.metadata.json().clone();
+    upgraded_json["format-version"] = json!(3);
+    upgraded_json["next-row-id"] = json!(0);
+    let upgraded_meta = TableMetadata::validate(upgraded_json).unwrap();
+    let e_a1 = Entry {
+        content: 0,
+        path: p_a1,
+        size: s_a1,
+        count: c_a1,
+        snapshot: 3,
+        sequence: 3,
+        file_sequence: 3,
+        partition: part1.clone(),
+        ..Entry::default()
+    };
+    let e_a2 = Entry {
+        content: 0,
+        path: p_a2,
+        size: s_a2,
+        count: c_a2,
+        snapshot: 3,
+        sequence: 3,
+        file_sequence: 3,
+        partition: part1,
+        ..Entry::default()
+    };
+    let bitmap: Roaring64Bitmap = [0u64].into_iter().collect();
+    let written_dv = write_puffin_dv_for_file(&p_b2, &bitmap, 3, 3).unwrap();
+    let dv_path = format!("{loc}/data/mixed-dv.puffin");
+    io.put(&dv_path, &written_dv.bytes).unwrap();
+    let mut dv_entry = written_dv.entry;
+    dv_entry.path = dv_path;
+    dv_entry.snapshot = 3;
+    dv_entry.sequence = 3;
+    dv_entry.file_sequence = 3;
+    dv_entry.partition = part2;
+    let mut snap3 = Snapshot {
+        snapshot_id: 3,
+        parent_snapshot_id: Some(2),
+        sequence_number: 3,
+        timestamp_ms: 4_000,
+        manifest_list: format!("{loc}/metadata/m-s3-list.avro"),
+        summary: Summary::from([
+            ("operation".to_owned(), "append".to_owned()),
+            ("total-records".to_owned(), "9".to_owned()),
+            ("total-position-deletes".to_owned(), "2".to_owned()),
+            ("total-equality-deletes".to_owned(), "0".to_owned()),
+            ("total-delete-files".to_owned(), "2".to_owned()),
+        ]),
+        schema_id: Some(0),
+        first_row_id: None,
+        added_rows: None,
+    };
+    let (m_d3, b_d3) = manifest::encode_manifest(
+        &upgraded_meta,
+        &snap3,
+        format!("{loc}/metadata/m-s3-d.avro"),
+        &[e_a1, e_a2],
+        &[],
+        [0xa5; 16],
+    )
+    .unwrap();
+    io.put(&m_d3.manifest_path, &b_d3).unwrap();
+    let (m_dv3, b_dv3) = manifest::encode_manifest(
+        &upgraded_meta,
+        &snap3,
+        format!("{loc}/metadata/m-s3-dv.avro"),
+        &[dv_entry],
+        &[],
+        [0xa6; 16],
+    )
+    .unwrap();
+    io.put(&m_dv3.manifest_path, &b_dv3).unwrap();
+    let mut l3 = l2;
+    l3.push(m_d3);
+    l3.push(m_dv3);
+    manifest::allocate_list(&upgraded_meta, &mut snap3, &mut l3).unwrap();
+    io.put(
+        &snap3.manifest_list,
+        &manifest::encode_list(&snap3, &l3, [0xa7; 16]).unwrap(),
+    )
+    .unwrap();
+    let next3 = upgraded_meta.with_snapshot(&snap3).unwrap();
+    wh.catalog()
+        .commit_table_from_loaded(&ident, &loaded3, &next3, &opts)
+        .unwrap();
+
+    // Compact grp=1 (a1+a2); grp=2's mixed legacy v2 position delete + Puffin DV stay live.
+    // The resulting snapshot MUST omit `goose.puffin_dv_files` so legacy v2 deletes are not masked.
+    let policy = AutoOptimizePolicy {
+        small_file_threshold: 2,
+        in_place_memory_budget_bytes: 2 * 1024 * 1024,
+        ..Default::default()
+    };
+    let out = wh
+        .compact_in_place_maintain(
+            "lake.public.v3_mixed_del",
+            &policy,
+            10_000,
+            Some(&WriteOrigin::Override),
+            1,
+        )
+        .unwrap();
+    assert!(matches!(
+        out,
+        InPlaceCompactOutcome::Compacted {
+            replaced_data_files: 2,
+            ..
+        }
+    ));
+    let final_loaded = wh.catalog().load_table(&ident).unwrap();
+    let head = final_loaded.metadata.current().unwrap();
+    assert_eq!(
+        head.summary.get("total-delete-files").map(String::as_str),
+        Some("2")
+    );
+    assert!(
+        !head.summary.contains_key(HEALTH_PUFFIN_DV_FILES_PROP),
+        "mixed legacy v2 + Puffin DV table must omit goose.puffin_dv_files, got {:?}",
+        head.summary
+    );
+}

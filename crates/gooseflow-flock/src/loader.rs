@@ -1364,7 +1364,8 @@ impl GoosefileCatalogSpec {
             | Self::Directory { read_only, .. }
             | Self::IcebergRest { read_only, .. }
             | Self::Plugin { read_only, .. } => *read_only,
-            Self::Remote { .. } | Self::Sample { .. } => None,
+            Self::Sample { .. } => Some(true),
+            Self::Remote { .. } => None,
         }
     }
 }

@@ -1,5 +1,5 @@
 -- Declarative cascading Flow Table DAG example.
--- Run with `gooseflow validate|plan|up|control|status examples/models.sql`.
+-- Run with `gooseflow validate|plan|up|status examples/models.sql --workspace examples/Goosefile.toml`.
 
 CREATE FLOW TABLE clean_orders
   FRESHNESS = DOWNSTREAM

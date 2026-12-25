@@ -6,7 +6,7 @@ This directory contains runnable examples for both the Flock Client CLI (`goosef
 
 ```bash
 # Validate the cascading Flow Table DAG and IVM operator classification
-gooseflow validate examples/models.sql --workspace examples/Goosefile
+gooseflow validate examples/models.sql --workspace examples/Goosefile.toml
 
 # Run the offline discrete-event capacity and freshness simulator
 gooseflow simulate examples/scenario.json

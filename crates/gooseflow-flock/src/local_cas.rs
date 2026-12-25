@@ -12,6 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use std::collections::BTreeMap;
 use std::fs;
 use std::hash::DefaultHasher;
 use std::hash::Hash;
@@ -25,6 +26,7 @@ use std::sync::Mutex;
 use anyhow::Result;
 use anyhow::ensure;
 use goose_iceberg_catalog::ObjectIO;
+use goose_iceberg_catalog::S3CasError;
 use goose_iceberg_catalog::s3_cas::CasObjectStore;
 use goose_iceberg_catalog::s3_cas::ConditionalWrite;
 use goose_iceberg_catalog::s3_cas::VersionedObject;
@@ -126,6 +128,24 @@ impl ObjectIO for LocalStore {
     fn get(&self, key: &str) -> Result<Vec<u8>> {
         Ok(fs::read(self.resolve(key)?)?)
     }
+    fn get_many(&self, paths: &[&str]) -> Result<Vec<Vec<u8>>> {
+        if paths.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut groups = BTreeMap::<PathBuf, Vec<usize>>::new();
+        for (index, &key) in paths.iter().enumerate() {
+            groups.entry(self.resolve(key)?).or_default().push(index);
+        }
+        let mut results = vec![Vec::new(); paths.len()];
+        for (path, indices) in groups {
+            let bytes = fs::read(&path)?;
+            for &index in &indices[1..] {
+                results[index] = bytes.clone();
+            }
+            results[indices[0]] = bytes;
+        }
+        Ok(results)
+    }
     fn put(&self, key: &str, data: &[u8]) -> Result<()> {
         if self.put_if_not_exists(key, data)? == ConditionalWrite::PreconditionFailed {
             ensure!(self.get(key)? == data, "immutable object collision")
@@ -134,6 +154,14 @@ impl ObjectIO for LocalStore {
     }
 }
 impl CasObjectStore for LocalStore {
+    fn exists(&self, key: &str) -> std::result::Result<bool, S3CasError> {
+        let path = self.resolve(key).map_err(S3CasError::from)?;
+        match fs::symlink_metadata(&path) {
+            Ok(meta) => Ok(meta.is_file()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+            Err(e) => Err(S3CasError::from(anyhow::Error::from(e))),
+        }
+    }
     fn get_with_etag(&self, key: &str) -> Result<Option<VersionedObject>> {
         match fs::read(self.resolve(key)?) {
             Ok(bytes) => Ok(Some(VersionedObject {

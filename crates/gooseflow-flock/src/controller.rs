@@ -462,7 +462,10 @@ impl<E: FlockExecutor> FlockController<E> {
                     .get("gooseflow.refresh_mode")
                     .map(String::as_str)
                 {
-                    Some(m) if m.eq_ignore_ascii_case("full") => {
+                    Some(m)
+                        if m.eq_ignore_ascii_case("full")
+                            || m.eq_ignore_ascii_case("partition_recompute") =>
+                    {
                         UpstreamTransition::FullReplacement
                     }
                     Some(m) if m.eq_ignore_ascii_case("noop") => UpstreamTransition::CompactionOnly,

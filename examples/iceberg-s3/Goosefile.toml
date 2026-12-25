@@ -27,4 +27,4 @@ type = "iceberg-s3"
 uri = "s3://warehouse/postberg"
 
 [defaults]
-use = "lake.public"
+catalog = "lake.public"

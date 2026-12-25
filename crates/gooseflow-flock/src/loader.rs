@@ -271,7 +271,9 @@ fn classify_snapshot_summary(
     let transition = match op {
         "overwrite" => UpstreamTransition::FullReplacement,
         "replace" => {
-            if gf_mode.is_some_and(|m| m.eq_ignore_ascii_case("FULL")) {
+            if gf_mode.is_some_and(|m| {
+                m.eq_ignore_ascii_case("FULL") || m.eq_ignore_ascii_case("PARTITION_RECOMPUTE")
+            }) {
                 UpstreamTransition::FullReplacement
             } else {
                 UpstreamTransition::CompactionOnly
@@ -476,11 +478,16 @@ pub fn catalog_state_from_iceberg_metadata(metadata: &Value) -> TableCatalogStat
             state.query_hash = prop_qh.clone();
         }
         if state.last_transition == UpstreamTransition::CompactionOnly
-            && prop_mode
-                .as_deref()
-                .is_some_and(|m| m.eq_ignore_ascii_case("FULL"))
+            && prop_mode.as_deref().is_some_and(|m| {
+                m.eq_ignore_ascii_case("FULL") || m.eq_ignore_ascii_case("PARTITION_RECOMPUTE")
+            })
         {
             state.last_transition = UpstreamTransition::FullReplacement;
+            if let Some(last) = state.snapshot_history.last_mut()
+                && last.snapshot_id == cur_id
+            {
+                last.transition = UpstreamTransition::FullReplacement;
+            }
         }
     }
 
@@ -842,7 +849,7 @@ impl Default for GoosefileSpec {
 #[derive(Clone, Debug, Default, PartialEq, Eq, serde::Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct GoosefileDefaults {
-    #[serde(rename = "use", alias = "database")]
+    #[serde(rename = "catalog", alias = "use", alias = "database")]
     pub database: Option<String>,
     pub timezone: Option<String>,
     pub stage_execution_mode: Option<String>,
@@ -1655,7 +1662,7 @@ fn select_goosefile_warehouse_catalog(
         many => {
             let names: Vec<&str> = many.iter().map(|(k, _)| *k).collect();
             bail!(FlockError::new(format!(
-                "Goosefile defines multiple warehouse catalogs ({}); set `[defaults].use = \"<alias>\"` (or `\"<alias>.<namespace>\"`) to select one",
+                "Goosefile defines multiple warehouse catalogs ({}); set `[defaults].catalog = \"<alias>\"` (or `\"<alias>.<namespace>\"`) to select one",
                 names.join(", ")
             )));
         }

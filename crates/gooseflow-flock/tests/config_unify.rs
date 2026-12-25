@@ -757,3 +757,22 @@ bearer_token="from-config"
     );
     Ok(())
 }
+
+#[test]
+fn goosefile_defaults_accepts_catalog_use_database_and_rejects_duplicates() {
+    for key in ["catalog", "use", "database"] {
+        let spec = parse_goosefile_spec(&format!(
+            "[defaults]\n{key} = \"lake.analytics\"\n[catalogs.lake]\ntype = \"iceberg\"\nuri = \"./wh\"\nread_only = false\n"
+        ))
+        .unwrap();
+        assert_eq!(spec.defaults.database.as_deref(), Some("lake.analytics"));
+        assert_eq!(
+            spec.qualify("orders", true).unwrap(),
+            "lake.analytics.orders"
+        );
+    }
+    let dup = parse_goosefile_spec(
+        "[defaults]\ncatalog = \"lake\"\nuse = \"lake\"\n[catalogs.lake]\ntype = \"iceberg\"\nuri = \"./wh\"\n",
+    );
+    assert!(dup.is_err(), "duplicate catalog + use must be rejected");
+}

@@ -35,14 +35,23 @@ use goose_iceberg_spec::TableMetadata;
 use goose_iceberg_spec::manifest;
 use goose_iceberg_spec::puffin::Roaring64Bitmap;
 use gooseflow_flock::AutoOptimizePolicy;
+use gooseflow_flock::CascadeMode;
+use gooseflow_flock::CascadeOrchestrator;
 use gooseflow_flock::DEFAULT_MAX_AFFECTED_PARTITIONS;
+use gooseflow_flock::FlockControlOptions;
+use gooseflow_flock::FlockController;
 use gooseflow_flock::FreshnessSpec;
+use gooseflow_flock::InMemoryFlockExecutor;
 use gooseflow_flock::InPlaceCompactOutcome;
 use gooseflow_flock::PartitionAlignment;
 use gooseflow_flock::PartitionScope;
 use gooseflow_flock::S3CasWarehouse;
+use gooseflow_flock::TenantPriorityMap;
+use gooseflow_flock::WakeTier;
+use gooseflow_flock::WarehouseStore;
 use gooseflow_flock::analyze_partition_alignment;
 use gooseflow_flock::build_partition_scoped_recompute_sql;
+use gooseflow_flock::catalog_state_from_iceberg_metadata;
 use gooseflow_flock::parse_models_sql;
 use gooseflow_flock::sql_ast::TableRewrite;
 use gooseflow_flock::sql_ast::extract_sources_from_query;
@@ -104,15 +113,16 @@ fn append_partition_rows(
     let ids: Vec<i64> = rows.iter().map(|(id, _)| *id).collect();
     let regs: Vec<Option<&str>> = rows.iter().map(|_| region).collect();
     let amts: Vec<i64> = rows.iter().map(|(_, amt)| *amt).collect();
-    let batch = arrow_array::RecordBatch::try_new(
-        arrow_schema(fields).unwrap(),
-        vec![
-            Arc::new(arrow_array::Int64Array::from(ids)),
-            Arc::new(arrow_array::StringArray::from(regs)),
-            Arc::new(arrow_array::Int64Array::from(amts)),
-        ],
-    )
-    .unwrap();
+    let mut cols: Vec<arrow_array::ArrayRef> = vec![
+        Arc::new(arrow_array::Int64Array::from(ids)),
+        Arc::new(arrow_array::StringArray::from(regs)),
+        Arc::new(arrow_array::Int64Array::from(amts)),
+    ];
+    if fields.len() == 4 {
+        let notes: Vec<Option<&str>> = rows.iter().map(|_| Some("v2")).collect();
+        cols.push(Arc::new(arrow_array::StringArray::from(notes)));
+    }
+    let batch = arrow_array::RecordBatch::try_new(arrow_schema(fields).unwrap(), cols).unwrap();
     let written = write_data_file(fields, &[batch], ParquetCompression::Zstd).unwrap();
     let path = format!("{loc}/data/{tag}-{snap_id}.parquet");
     io.put(&path, &written.bytes).unwrap();
@@ -1011,4 +1021,298 @@ fn diff_affected_partitions_handles_date_long_min_bool_renamed_part_field_and_eq
         )
         .unwrap();
     assert!(matches!(eq_rep.scope, PartitionScope::FullTable { .. }));
+}
+
+#[test]
+fn flock_controller_uses_affected_partitions_for_non_monotonic_queries_and_falls_back_safely() {
+    let dir = tempfile::tempdir().unwrap();
+    let wh = S3CasWarehouse::local(dir.path(), "lake", "public").unwrap();
+    let ns = Namespace::single("public").unwrap();
+    wh.catalog().create_namespace(&ns, BTreeMap::new()).unwrap();
+    let (ident, _, _) = create_partitioned_table(&wh, &ns, "orders", "identity");
+
+    let e_us = append_partition_rows(
+        wh.catalog(),
+        &ident,
+        1,
+        Some("us"),
+        &[(1, 100), (2, 200)],
+        "us1",
+    );
+    append_partition_rows(wh.catalog(), &ident, 2, Some("eu"), &[(3, 50)], "eu1");
+
+    // Pre-create target Iceberg table schemas so `schema_column_names` resolves target columns.
+    for (tbl, cols) in [
+        (
+            "region_stats",
+            vec![
+                Field::new(1, "region", "string", false),
+                Field::new(2, "min_amt", "long", false),
+                Field::new(3, "max_amt", "long", false),
+                Field::new(4, "uniq_ids", "long", false),
+            ],
+        ),
+        ("global_max", vec![Field::new(1, "hi", "long", false)]),
+    ] {
+        let t_ident = TableIdent::new(ns.clone(), tbl).unwrap();
+        let t_loc = wh.catalog().default_table_location(&t_ident).unwrap();
+        let t_meta = TableMetadata::new(
+            3,
+            "cccc1111-dddd-4eee-8fff-000000000000",
+            &t_loc,
+            1_000,
+            &cols,
+        )
+        .unwrap();
+        wh.catalog().create_table(&t_ident, &t_meta).unwrap();
+    }
+
+    let models = parse_models_sql(
+        "CREATE FLOW TABLE lake.public.region_stats FRESHNESS = '1s' AS
+           SELECT region, MIN(amt) AS min_amt, MAX(amt) AS max_amt, COUNT(DISTINCT id) AS uniq_ids
+           FROM lake.public.orders WHERE amt > 0 GROUP BY region HAVING MAX(amt) >= 50;
+         CREATE FLOW TABLE lake.public.global_max FRESHNESS = '1s' AS
+           SELECT MAX(amt) AS hi FROM lake.public.orders;",
+    )
+    .unwrap();
+
+    let exec = InMemoryFlockExecutor::default();
+    let controller = FlockController::new(CascadeOrchestrator {
+        executor: exec,
+        tenant_map: TenantPriorityMap::default(),
+        workspace_dsl: None,
+    })
+    .with_warehouse_store(WarehouseStore::S3Cas(Arc::new(wh.clone())));
+
+    let load_orders = || {
+        let m = wh
+            .load_table_metadata("lake.public.orders")
+            .unwrap()
+            .unwrap();
+        catalog_state_from_iceberg_metadata(&m)
+    };
+    let mut state = BTreeMap::from([("lake.public.orders".to_owned(), load_orders())]);
+
+    // Tick 1: initial materialization -> both Full.
+    let r1 = controller
+        .run_tick(
+            1,
+            &["lake.public.orders"],
+            &models,
+            &mut state,
+            10_000,
+            &FlockControlOptions {
+                force_refresh: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    assert_eq!(r1.wake_tier, WakeTier::L3FullRecompute);
+    assert_eq!(r1.executed[0].mode, CascadeMode::Full);
+    assert_eq!(r1.executed[1].mode, CascadeMode::Full);
+
+    // Tick 2: Iceberg v3 Puffin DV deleting row 0 in partition 'us' ONLY!
+    attach_partition_dv(wh.catalog(), &ident, 3, &e_us, &[0], "dv-us-only");
+    state.insert("lake.public.orders".to_owned(), load_orders());
+    let r2 = controller
+        .run_tick(
+            2,
+            &["lake.public.orders"],
+            &models,
+            &mut state,
+            20_000,
+            &FlockControlOptions {
+                force_refresh: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    // region_stats upgrades to AffectedPartitions, while unaligned global_max stays Full!
+    let r2_region = r2
+        .executed
+        .iter()
+        .find(|w| w.table == "lake.public.region_stats")
+        .unwrap();
+    let r2_global = r2
+        .executed
+        .iter()
+        .find(|w| w.table == "lake.public.global_max")
+        .unwrap();
+    assert_eq!(r2_region.mode, CascadeMode::AffectedPartitions);
+    assert_eq!(
+        r2_region
+            .lineage
+            .as_ref()
+            .unwrap()
+            .properties
+            .get("gooseflow.refresh_mode")
+            .map(String::as_str),
+        Some("partition_recompute")
+    );
+    assert_eq!(r2_global.mode, CascadeMode::Full);
+    let submitted = controller.orchestrator.executor.submitted.lock().unwrap();
+    let region_sql = submitted
+        .iter()
+        .rev()
+        .find(|r| r.sql.contains("region_stats"))
+        .unwrap()
+        .sql
+        .clone();
+    drop(submitted);
+    assert!(
+        region_sql.contains("WHERE (region IS NULL OR region NOT IN ('us'))"),
+        "{region_sql}"
+    );
+    assert!(
+        region_sql
+            .contains("(SELECT * FROM lake.public.orders VERSION AS OF 3 WHERE region IN ('us'))"),
+        "{region_sql}"
+    );
+    assert!(
+        region_sql.contains("'summary.gooseflow.refresh_mode' = 'partition_recompute'"),
+        "{region_sql}"
+    );
+
+    // Verify WakeTier::L2Incremental when only partition-aligned model runs, AND verify P1-1:
+    // AffectedPartitions and Full/recompute on the EXACT same snapshot cut emit DISTINCT
+    // idempotency keys (preventing `goose serve` 409 Conflict deadlocks on recovery retries!).
+    let base_pair = || {
+        BTreeMap::from([
+            ("lake.public.orders".to_owned(), load_orders()),
+            (
+                "lake.public.region_stats".to_owned(),
+                gooseflow_flock::TableCatalogState {
+                    current_snapshot_id: state["lake.public.region_stats"].current_snapshot_id,
+                    upstream_watermarks: BTreeMap::from([("lake.public.orders".to_owned(), 2)]),
+                    query_hash: state["lake.public.region_stats"].query_hash.clone(),
+                    ..Default::default()
+                },
+            ),
+        ])
+    };
+    let r2_only = controller
+        .run_tick(
+            20,
+            &["lake.public.orders"],
+            &models[..1],
+            &mut base_pair(),
+            25_000,
+            &FlockControlOptions {
+                force_refresh: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    assert_eq!(r2_only.wake_tier, WakeTier::L2Incremental);
+    assert_eq!(r2_only.executed[0].mode, CascadeMode::AffectedPartitions);
+    let part_key = r2_only.executed[0]
+        .lineage
+        .as_ref()
+        .unwrap()
+        .properties
+        .get("gooseflow.idempotency_key")
+        .unwrap()
+        .clone();
+
+    let mut forced_state = base_pair();
+    forced_state
+        .get_mut("lake.public.region_stats")
+        .unwrap()
+        .force_full_recompute = true;
+    let r2_forced = controller
+        .run_tick(
+            21,
+            &["lake.public.orders"],
+            &models[..1],
+            &mut forced_state,
+            26_000,
+            &FlockControlOptions {
+                force_refresh: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    assert_eq!(r2_forced.executed[0].mode, CascadeMode::Full);
+    let forced_key = r2_forced.executed[0]
+        .lineage
+        .as_ref()
+        .unwrap()
+        .properties
+        .get("gooseflow.idempotency_key")
+        .unwrap()
+        .clone();
+    assert_ne!(
+        part_key, forced_key,
+        "AffectedPartitions and Full recompute on identical snapshot cut must use distinct idempotency keys"
+    );
+
+    // P1-2: table-property `gooseflow.refresh_mode = "partition_recompute"` on a `replace`
+    // snapshot must promote `snapshot_history.last().transition` to `FullReplacement` so
+    // downstream Flow Tables never skip it as `CompactionOnly`.
+    let prop_meta = json!({
+        "format-version": 3,
+        "current-snapshot-id": 20,
+        "properties": {
+            "gooseflow.lineage_snapshot_id": "20",
+            "gooseflow.refresh_mode": "partition_recompute",
+            "gooseflow.upstream_watermarks": "orders=3",
+            "gooseflow.root_cut": "orders=3",
+            "gooseflow.query_hash": "abcd"
+        },
+        "snapshots": [
+            {"snapshot-id": 10, "timestamp-ms": 1000, "summary": {"operation": "append"}},
+            {"snapshot-id": 20, "parent-snapshot-id": 10, "timestamp-ms": 2000, "summary": {"operation": "replace"}}
+        ]
+    });
+    let prop_state = catalog_state_from_iceberg_metadata(&prop_meta);
+    assert_eq!(
+        prop_state.last_transition,
+        gooseflow_flock::UpstreamTransition::FullReplacement
+    );
+    assert_eq!(
+        prop_state.snapshot_history.last().unwrap().transition,
+        gooseflow_flock::UpstreamTransition::FullReplacement
+    );
+
+    // Tick 3: schema evolution on source table forces safe Full fallback even for region_stats!
+    let loaded_src = wh.catalog().load_table(&ident).unwrap();
+    let mut evolved = loaded_src.metadata.json().clone();
+    evolved["schemas"].as_array_mut().unwrap().push(json!({
+        "type": "struct",
+        "schema-id": 1,
+        "fields": [
+            {"id": 1, "name": "id", "required": true, "type": "long"},
+            {"id": 2, "name": "region", "required": false, "type": "string"},
+            {"id": 3, "name": "amt", "required": true, "type": "long"},
+            {"id": 4, "name": "note", "required": false, "type": "string"}
+        ]
+    }));
+    evolved["current-schema-id"] = json!(1);
+    evolved["last-column-id"] = json!(4);
+    evolved["last-updated-ms"] = json!(90_000);
+    wh.catalog()
+        .commit_table_from_loaded(
+            &ident,
+            &loaded_src,
+            &TableMetadata::validate(evolved).unwrap(),
+            &CommitOptions::new().with_write_origin(WriteOrigin::Override),
+        )
+        .unwrap();
+    append_partition_rows(wh.catalog(), &ident, 4, Some("us"), &[(9, 999)], "us2");
+    state.insert("lake.public.orders".to_owned(), load_orders());
+    let r3 = controller
+        .run_tick(
+            3,
+            &["lake.public.orders"],
+            &models[..1],
+            &mut state,
+            30_000,
+            &FlockControlOptions {
+                force_refresh: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    assert_eq!(r3.wake_tier, WakeTier::L3FullRecompute);
+    assert_eq!(r3.executed[0].mode, CascadeMode::Full);
 }

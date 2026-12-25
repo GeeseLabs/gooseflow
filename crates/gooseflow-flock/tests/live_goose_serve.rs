@@ -28,10 +28,29 @@ use std::path::PathBuf;
 use std::process::Child;
 use std::process::Command;
 use std::process::Stdio;
+use std::sync::Arc;
 use std::thread;
 use std::time::Duration;
 use std::time::Instant;
 
+use goose_iceberg_arrow::ParquetCompression;
+use goose_iceberg_arrow::arrow_schema;
+use goose_iceberg_arrow::write_data_file;
+use goose_iceberg_arrow::write_puffin_dv_for_file;
+use goose_iceberg_catalog::CommitOptions;
+use goose_iceberg_catalog::WriteOrigin;
+use goose_iceberg_catalog::entries;
+use goose_iceberg_catalog::s3_cas::Namespace;
+use goose_iceberg_catalog::s3_cas::TableIdent;
+use goose_iceberg_spec::Entry;
+use goose_iceberg_spec::Field;
+use goose_iceberg_spec::Literal;
+use goose_iceberg_spec::Snapshot;
+use goose_iceberg_spec::Summary;
+use goose_iceberg_spec::TableMetadata;
+use goose_iceberg_spec::manifest;
+use goose_iceberg_spec::puffin::Roaring64Bitmap;
+use gooseflow_flock::AutoOptimizePolicy;
 use gooseflow_flock::CascadeMode;
 use gooseflow_flock::CascadeOrchestrator;
 use gooseflow_flock::FlockClientConfig;
@@ -41,11 +60,15 @@ use gooseflow_flock::FlockExecutor;
 use gooseflow_flock::FlockJobRequest;
 use gooseflow_flock::FlockJobState;
 use gooseflow_flock::HttpFlockClient;
+use gooseflow_flock::InPlaceCompactOutcome;
 use gooseflow_flock::Result;
+use gooseflow_flock::S3CasWarehouse;
 use gooseflow_flock::TableCatalogState;
 use gooseflow_flock::TenantPriorityMap;
+use gooseflow_flock::WakeTier;
 use gooseflow_flock::catalog_state_from_iceberg_metadata;
 use gooseflow_flock::parse_models_sql;
+use serde_json::json;
 
 struct LiveGooseServer {
     child: Child,
@@ -549,5 +572,427 @@ fn live_goose_serve_examples_cli_end_to_end() -> Result<()> {
     ]);
     let sim = run_gf(&["simulate", scenario.to_str().unwrap()]);
     assert!(sim.is_object());
+    Ok(())
+}
+
+fn assert_multiset_parity(client: &HttpFlockClient, table: &str, oracle_sql: &str) {
+    let extra_in_table = run_sql_on_server(
+        client,
+        &format!("(SELECT * FROM {table}) EXCEPT ALL ({oracle_sql})"),
+    );
+    let missing_in_table = run_sql_on_server(
+        client,
+        &format!("({oracle_sql}) EXCEPT ALL (SELECT * FROM {table})"),
+    );
+    assert_eq!(
+        (extra_in_table, missing_in_table),
+        (0, 0),
+        "multiset parity mismatch for `{table}` vs `{oracle_sql}`"
+    );
+}
+
+/// Live differential bit-exact parity oracle over real `goose serve`:
+/// verifies non-monotonic Flow Tables (`MIN`/`MAX`/`COUNT(DISTINCT)`/`HAVING` + `ROW_NUMBER()
+/// OVER (PARTITION BY region ...)`) upgrade to `CascadeMode::AffectedPartitions` on
+/// single-partition appends and Iceberg v3 Puffin Deletion Vectors (preserving untouched partitions
+/// AND `NULL` partitions), skip compaction-only `MAINTAIN` replace snapshots with 0 compute jobs,
+/// and safely degrade to `CascadeMode::Full` upon schema evolution — matching full-recompute SQL
+/// oracles bit-for-bit at every step.
+#[test]
+fn live_goose_serve_affected_partition_recompute_bit_exact_parity() -> Result<()> {
+    let Some(goose_bin) = goose_bin_or_skip() else {
+        return Ok(());
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let wh_dir = dir.path().join("warehouse");
+    let srv = spawn_live_goose_serve(&goose_bin, &wh_dir);
+    let client = HttpFlockClient::new({
+        let mut cfg = FlockClientConfig::new(srv.endpoint.clone());
+        cfg.bearer_token = Some("local-test-token".into());
+        cfg
+    })?;
+
+    // Seed identity-partitioned Iceberg v3 table `orders_part` directly via S3CasWarehouse.
+    let s3 = S3CasWarehouse::local(&wh_dir, "lake", "default").unwrap();
+    let ns = Namespace::single("default").unwrap();
+    let _ = s3.catalog().create_namespace(&ns, BTreeMap::new());
+    let ident = TableIdent::new(ns, "orders_part").unwrap();
+    let loc = s3.catalog().default_table_location(&ident).unwrap();
+    let fields = vec![
+        Field::new(1, "id", "long", true),
+        Field::new(2, "region", "string", false),
+        Field::new(3, "amt", "long", true),
+    ];
+    let mut init = TableMetadata::new(
+        3,
+        "dddd1111-eeee-4fff-8000-111111111111",
+        &loc,
+        1_000,
+        &fields,
+    )
+    .unwrap()
+    .json()
+    .clone();
+    init["partition-specs"] = json!([{
+        "spec-id": 0,
+        "fields": [{"source-id": 2, "field-id": 1000, "name": "region", "transform": "identity"}]
+    }]);
+    init["default-spec-id"] = json!(0);
+    init["last-partition-id"] = json!(1000);
+    s3.catalog()
+        .create_table(&ident, &TableMetadata::validate(init).unwrap())
+        .unwrap();
+
+    let opts = CommitOptions::new().with_write_origin(WriteOrigin::Override);
+    let io = s3.catalog().store();
+    let append_part = |snap_id: i64, region: Option<&str>, rows: &[(i64, i64)], tag: &str| {
+        let loaded = s3.catalog().load_table(&ident).unwrap();
+        let seq = loaded.metadata.json()["last-sequence-number"]
+            .as_u64()
+            .unwrap()
+            + 1;
+        let cur_fields = loaded.metadata.fields();
+        let ids: Vec<i64> = rows.iter().map(|(i, _)| *i).collect();
+        let regs: Vec<Option<&str>> = rows.iter().map(|_| region).collect();
+        let amts: Vec<i64> = rows.iter().map(|(_, a)| *a).collect();
+        let mut cols: Vec<arrow_array::ArrayRef> = vec![
+            Arc::new(arrow_array::Int64Array::from(ids)),
+            Arc::new(arrow_array::StringArray::from(regs)),
+            Arc::new(arrow_array::Int64Array::from(amts)),
+        ];
+        if cur_fields.len() == 4 {
+            let notes: Vec<Option<&str>> = rows.iter().map(|_| Some("v2")).collect();
+            cols.push(Arc::new(arrow_array::StringArray::from(notes)));
+        }
+        let batch =
+            arrow_array::RecordBatch::try_new(arrow_schema(cur_fields).unwrap(), cols).unwrap();
+        let written = write_data_file(cur_fields, &[batch], ParquetCompression::Zstd).unwrap();
+        let path = format!("{loc}/data/{tag}-{snap_id}.parquet");
+        io.put(&path, &written.bytes).unwrap();
+        let entry = Entry {
+            content: 0,
+            path,
+            spec_id: 0,
+            partition: BTreeMap::from([(
+                "region".to_owned(),
+                region.map_or(Literal::Null, |r| Literal::String(r.to_owned())),
+            )]),
+            size: written.file_size_in_bytes,
+            count: written.record_count,
+            snapshot: snap_id,
+            sequence: seq,
+            file_sequence: seq,
+            ..Entry::default()
+        };
+        let mut prior_mfs = Vec::new();
+        let mut total_rec = entry.count;
+        let mut total_pos = 0u64;
+        if let Some(head) = loaded.metadata.current() {
+            prior_mfs = manifest::decode_list(head, &io.get(&head.manifest_list).unwrap()).unwrap();
+            for e in entries(io.as_ref(), &loaded.metadata, head).unwrap() {
+                if e.content == 0 {
+                    total_rec += e.count;
+                } else {
+                    total_pos += e.count;
+                }
+            }
+        }
+        let mut snap = Snapshot {
+            snapshot_id: snap_id,
+            parent_snapshot_id: loaded.metadata.current().map(|x| x.snapshot_id),
+            sequence_number: seq,
+            timestamp_ms: 10_000 + snap_id * 1_000,
+            manifest_list: format!("{loc}/metadata/app-{snap_id}-{seq}.avro"),
+            summary: Summary::from([
+                ("operation".to_owned(), "append".to_owned()),
+                ("total-records".to_owned(), total_rec.to_string()),
+                ("total-position-deletes".to_owned(), total_pos.to_string()),
+                ("total-equality-deletes".to_owned(), "0".to_owned()),
+            ]),
+            schema_id: Some(loaded.metadata.schema_id()),
+            first_row_id: None,
+            added_rows: None,
+        };
+        let (mf, mfb) = manifest::encode_manifest(
+            &loaded.metadata,
+            &snap,
+            format!("{loc}/metadata/app-{snap_id}-{seq}-d.avro"),
+            std::slice::from_ref(&entry),
+            &[],
+            [snap_id as u8; 16],
+        )
+        .unwrap();
+        io.put(&mf.manifest_path, &mfb).unwrap();
+        let mut alloc = vec![mf];
+        manifest::allocate_list(&loaded.metadata, &mut snap, &mut alloc).unwrap();
+        prior_mfs.extend(alloc);
+        io.put(
+            &snap.manifest_list,
+            &manifest::encode_list(&snap, &prior_mfs, [0x22; 16]).unwrap(),
+        )
+        .unwrap();
+        let next = loaded.metadata.with_snapshot(&snap).unwrap();
+        s3.catalog()
+            .commit_table_from_loaded(&ident, &loaded, &next, &opts)
+            .unwrap();
+        entry
+    };
+
+    // Initial partitions: 'us', 'eu', 'ap', AND NULL (verifies IS NULL OR NOT IN preservation!).
+    let e_us = append_part(1, Some("us"), &[(1, 100), (2, 200)], "us1");
+    let _e_eu = append_part(2, Some("eu"), &[(3, 150), (4, 300)], "eu1");
+    let e_ap = append_part(3, Some("ap"), &[(5, 80)], "ap1");
+    let _e_null = append_part(4, None, &[(6, 120)], "null1");
+
+    let minmax_oracle = "SELECT region, MIN(amt) AS min_amt, MAX(amt) AS max_amt, COUNT(DISTINCT id) AS uniq_ids FROM orders_part WHERE amt > 0 GROUP BY region HAVING MAX(amt) >= 50";
+    let ranked_oracle = "SELECT region, id, amt, ROW_NUMBER() OVER (PARTITION BY region ORDER BY amt DESC, id ASC) AS rn FROM orders_part";
+    let models = parse_models_sql(&format!(
+        "CREATE FLOW TABLE region_minmax FRESHNESS = '1s' AS {minmax_oracle};
+         CREATE FLOW TABLE region_ranked FRESHNESS = '1s' AS {ranked_oracle};"
+    ))?;
+
+    let store = gooseflow_flock::loader::load_warehouse_store_from_goosefile(
+        &dir.path().join("Goosefile.toml"),
+    )?;
+    let controller = FlockController::new(CascadeOrchestrator {
+        executor: HttpFlockClient::new({
+            let mut cfg = FlockClientConfig::new(srv.endpoint.clone());
+            cfg.bearer_token = Some("local-test-token".into());
+            cfg
+        })?,
+        tenant_map: TenantPriorityMap::default(),
+        workspace_dsl: None,
+    })
+    .with_warehouse_store(store);
+
+    let mut state = BTreeMap::from([(
+        "orders_part".to_owned(),
+        load_live_state(&wh_dir, "orders_part"),
+    )]);
+
+    // Tick 1: initial Full materialization.
+    let r1 = controller.run_tick(
+        1,
+        &["orders_part"],
+        &models,
+        &mut state,
+        10_000,
+        &FlockControlOptions {
+            force_refresh: true,
+            ..Default::default()
+        },
+    )?;
+    assert_eq!(r1.executed[0].mode, CascadeMode::Full);
+    assert_eq!(r1.executed[1].mode, CascadeMode::Full);
+    assert_multiset_parity(&client, "region_minmax", minmax_oracle);
+    assert_multiset_parity(&client, "region_ranked", ranked_oracle);
+
+    // Tick 2: append to 'us' ONLY -> BOTH upgrade to AffectedPartitions (L2Incremental)!
+    let e_us2 = append_part(5, Some("us"), &[(7, 500)], "us2");
+    state.insert(
+        "orders_part".to_owned(),
+        load_live_state(&wh_dir, "orders_part"),
+    );
+    let r2 = controller.run_tick(
+        2,
+        &["orders_part"],
+        &models,
+        &mut state,
+        20_000,
+        &FlockControlOptions {
+            force_refresh: true,
+            ..Default::default()
+        },
+    )?;
+    assert_eq!(r2.wake_tier, WakeTier::L2Incremental);
+    assert_eq!(r2.executed[0].mode, CascadeMode::AffectedPartitions);
+    assert_eq!(r2.executed[1].mode, CascadeMode::AffectedPartitions);
+    assert_multiset_parity(&client, "region_minmax", minmax_oracle);
+    assert_multiset_parity(&client, "region_ranked", ranked_oracle);
+
+    // Tick 3: Iceberg v3 Puffin DVs deleting current MAX (id=7 in 'us') AND all rows of 'ap'!
+    {
+        let loaded = s3.catalog().load_table(&ident).unwrap();
+        let head = loaded.metadata.current().unwrap();
+        let seq = loaded.metadata.json()["last-sequence-number"]
+            .as_u64()
+            .unwrap()
+            + 1;
+        let dv_us = write_puffin_dv_for_file(
+            &e_us2.path,
+            &[0u64].into_iter().collect::<Roaring64Bitmap>(),
+            6,
+            seq as i64,
+        )
+        .unwrap();
+        let dv_us_path = format!("{loc}/data/dv-us-6.puffin");
+        io.put(&dv_us_path, &dv_us.bytes).unwrap();
+        let mut d_us = dv_us.entry;
+        d_us.path = dv_us_path;
+        d_us.spec_id = 0;
+        d_us.partition = e_us.partition.clone();
+        d_us.snapshot = 6;
+        d_us.sequence = seq;
+        d_us.file_sequence = seq;
+
+        let dv_ap = write_puffin_dv_for_file(
+            &e_ap.path,
+            &[0u64].into_iter().collect::<Roaring64Bitmap>(),
+            6,
+            seq as i64,
+        )
+        .unwrap();
+        let dv_ap_path = format!("{loc}/data/dv-ap-6.puffin");
+        io.put(&dv_ap_path, &dv_ap.bytes).unwrap();
+        let mut d_ap = dv_ap.entry;
+        d_ap.path = dv_ap_path;
+        d_ap.spec_id = 0;
+        d_ap.partition = e_ap.partition.clone();
+        d_ap.snapshot = 6;
+        d_ap.sequence = seq;
+        d_ap.file_sequence = seq;
+
+        let total_rec: u64 = entries(io.as_ref(), &loaded.metadata, head)
+            .unwrap()
+            .into_iter()
+            .filter(|e| e.content == 0)
+            .map(|e| e.count)
+            .sum();
+        let mut snap = Snapshot {
+            snapshot_id: 6,
+            parent_snapshot_id: Some(head.snapshot_id),
+            sequence_number: seq,
+            timestamp_ms: 25_000,
+            manifest_list: format!("{loc}/metadata/dv-6.avro"),
+            summary: Summary::from([
+                ("operation".to_owned(), "delete".to_owned()),
+                ("total-records".to_owned(), total_rec.to_string()),
+                ("total-position-deletes".to_owned(), "2".to_owned()),
+                ("total-equality-deletes".to_owned(), "0".to_owned()),
+                ("total-delete-files".to_owned(), "2".to_owned()),
+            ]),
+            schema_id: Some(0),
+            first_row_id: None,
+            added_rows: None,
+        };
+        let (mf_p, b_p) = manifest::encode_manifest(
+            &loaded.metadata,
+            &snap,
+            format!("{loc}/metadata/dv-6-p.avro"),
+            &[d_us, d_ap],
+            &[],
+            [0x61; 16],
+        )
+        .unwrap();
+        io.put(&mf_p.manifest_path, &b_p).unwrap();
+        let mut empty_alloc = Vec::new();
+        manifest::allocate_list(&loaded.metadata, &mut snap, &mut empty_alloc).unwrap();
+        let mut list = manifest::decode_list(head, &io.get(&head.manifest_list).unwrap()).unwrap();
+        list.push(mf_p);
+        io.put(
+            &snap.manifest_list,
+            &manifest::encode_list(&snap, &list, [0x62; 16]).unwrap(),
+        )
+        .unwrap();
+        let next = loaded.metadata.with_snapshot(&snap).unwrap();
+        s3.catalog()
+            .commit_table_from_loaded(&ident, &loaded, &next, &opts)
+            .unwrap();
+    }
+    state.insert(
+        "orders_part".to_owned(),
+        load_live_state(&wh_dir, "orders_part"),
+    );
+    let r3 = controller.run_tick(
+        3,
+        &["orders_part"],
+        &models,
+        &mut state,
+        30_000,
+        &FlockControlOptions {
+            force_refresh: true,
+            ..Default::default()
+        },
+    )?;
+    assert_eq!(r3.wake_tier, WakeTier::L2Incremental);
+    assert_eq!(r3.executed[0].mode, CascadeMode::AffectedPartitions);
+    assert_eq!(r3.executed[1].mode, CascadeMode::AffectedPartitions);
+    assert_multiset_parity(&client, "region_minmax", minmax_oracle);
+    assert_multiset_parity(&client, "region_ranked", ranked_oracle);
+
+    // Tick 4: in-place MAINTAIN compaction folds the Puffin DV -> NoOp (0 compute jobs)!
+    let comp = s3.compact_in_place_maintain(
+        "orders_part",
+        &AutoOptimizePolicy::default(),
+        40_000,
+        Some(&WriteOrigin::Override),
+        2,
+    )?;
+    assert!(matches!(comp, InPlaceCompactOutcome::Compacted { .. }));
+    state.insert(
+        "orders_part".to_owned(),
+        load_live_state(&wh_dir, "orders_part"),
+    );
+    let r4 = controller.run_tick(
+        4,
+        &["orders_part"],
+        &models,
+        &mut state,
+        50_000,
+        &FlockControlOptions {
+            force_refresh: true,
+            ..Default::default()
+        },
+    )?;
+    assert_eq!(r4.wake_tier, WakeTier::L1MetadataOnly);
+    assert!(r4.executed.is_empty());
+
+    // Tick 5: schema evolution on source -> safe automatic Full degradation + bit-exact parity!
+    {
+        let loaded = s3.catalog().load_table(&ident).unwrap();
+        let mut evo = loaded.metadata.json().clone();
+        evo["schemas"].as_array_mut().unwrap().push(json!({
+            "type": "struct",
+            "schema-id": 1,
+            "fields": [
+                {"id": 1, "name": "id", "required": true, "type": "long"},
+                {"id": 2, "name": "region", "required": false, "type": "string"},
+                {"id": 3, "name": "amt", "required": true, "type": "long"},
+                {"id": 4, "name": "note", "required": false, "type": "string"}
+            ]
+        }));
+        evo["current-schema-id"] = json!(1);
+        evo["last-column-id"] = json!(4);
+        evo["last-updated-ms"] = json!(60_000);
+        s3.catalog()
+            .commit_table_from_loaded(
+                &ident,
+                &loaded,
+                &TableMetadata::validate(evo).unwrap(),
+                &opts,
+            )
+            .unwrap();
+    }
+    let _e_evo = append_part(70_000, Some("eu"), &[(8, 999)], "eu-evo");
+    state.insert(
+        "orders_part".to_owned(),
+        load_live_state(&wh_dir, "orders_part"),
+    );
+    let r5 = controller.run_tick(
+        5,
+        &["orders_part"],
+        &models,
+        &mut state,
+        80_000,
+        &FlockControlOptions {
+            force_refresh: true,
+            ..Default::default()
+        },
+    )?;
+    assert_eq!(r5.wake_tier, WakeTier::L3FullRecompute);
+    assert_eq!(r5.executed[0].mode, CascadeMode::Full);
+    assert_eq!(r5.executed[1].mode, CascadeMode::Full);
+    assert_multiset_parity(&client, "region_minmax", minmax_oracle);
+    assert_multiset_parity(&client, "region_ranked", ranked_oracle);
     Ok(())
 }

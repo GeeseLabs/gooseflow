@@ -1306,6 +1306,282 @@ mod client_tests {
         // Small tables (< 10k rows) stay IncrementalDelta even at 30% churn
         assert_eq!(plan_for(30, true, 100), CascadeMode::IncrementalDelta);
     }
+
+    #[test]
+    fn two_snapshot_diff_projects_explicit_columns_and_guards_historical_schema()
+    -> gooseflow_flock::Result<()> {
+        use std::collections::BTreeSet;
+        let models = parse_models_sql(
+            "CREATE FLOW TABLE dst FRESHNESS='1s' AS SELECT k, SUM(v) AS s FROM src GROUP BY k;",
+        )?;
+        let qh = models[0].query_hash();
+        let active = vec![
+            (3, "extra".to_owned(), "\"int\"".to_owned(), false),
+            (2, "v".to_owned(), "\"long\"".to_owned(), false),
+            (1, "k".to_owned(), "\"int\"".to_owned(), false),
+        ];
+        // Compatible historical schema: columns reordered + old unreferenced column `obsolete`.
+        let hist_compat = vec![
+            (1, "k".to_owned(), "\"int\"".to_owned(), false),
+            (2, "v".to_owned(), "\"long\"".to_owned(), false),
+            (9, "obsolete".to_owned(), "\"string\"".to_owned(), false),
+        ];
+        let mut cat = BTreeMap::from([
+            (
+                "src".to_owned(),
+                TableCatalogState {
+                    current_snapshot_id: Some(2),
+                    last_transition: UpstreamTransition::FullReplacement,
+                    estimated_change_pct: 5,
+                    schema_id: Some(1),
+                    active_fields: active.clone(),
+                    schema_columns: vec!["extra".into(), "v".into(), "k".into()],
+                    all_snapshot_ids: BTreeSet::from([1, 2]),
+                    schemas_by_id: BTreeMap::from([(0, hist_compat), (1, active.clone())]),
+                    snapshot_schemas: BTreeMap::from([(1, 0), (2, 1)]),
+                    ..Default::default()
+                },
+            ),
+            (
+                "dst".to_owned(),
+                TableCatalogState {
+                    current_snapshot_id: Some(10),
+                    upstream_watermarks: BTreeMap::from([("src".to_owned(), 1)]),
+                    query_hash: Some(qh.clone()),
+                    ..Default::default()
+                },
+            ),
+        ]);
+        // Match effective_query_hash used by build_cascade_plan so query_changed is false.
+        let eff_qh = effective_query_hash(&models[0], &cat)?;
+        cat.get_mut("dst").unwrap().query_hash = Some(eff_qh.clone());
+
+        let plan = build_cascade_plan(&["src"], &models, &cat)?;
+        assert_eq!(
+            plan.waves[0].mode.mode,
+            CascadeMode::IncrementalSnapshotDiff
+        );
+        let sql = &plan.waves[0].sql;
+        assert!(
+            !sql.contains("SELECT *, CAST("),
+            "two-snapshot UNION ALL must never use positional SELECT *: {sql}"
+        );
+        assert!(
+            sql.contains("SELECT v, k, CAST(1 AS BIGINT)")
+                && sql.contains("SELECT v, k, CAST(-1 AS BIGINT)"),
+            "expected explicit projected column list in identical order: {sql}"
+        );
+
+        // Incompatible historical schema: referenced column `v` had different Iceberg field id.
+        let hist_incompat = vec![
+            (1, "k".to_owned(), "\"int\"".to_owned(), false),
+            (99, "v".to_owned(), "\"long\"".to_owned(), false),
+        ];
+        cat.get_mut("src")
+            .unwrap()
+            .schemas_by_id
+            .insert(0, hist_incompat);
+        let degraded = build_cascade_plan(&["src"], &models, &cat)?;
+        assert_eq!(degraded.waves[0].mode.mode, CascadeMode::Full);
+
+        // Strict INCREMENTAL must fail closed on incompatible historical schema evolution.
+        let strict_models = parse_models_sql(
+            "CREATE FLOW TABLE dst REFRESH_MODE = INCREMENTAL FRESHNESS='1s' AS SELECT k, SUM(v) AS s FROM src GROUP BY k;",
+        )?;
+        let strict_qh = effective_query_hash(&strict_models[0], &cat)?;
+        cat.get_mut("dst").unwrap().query_hash = Some(strict_qh);
+        let err = build_cascade_plan(&["src"], &strict_models, &cat).unwrap_err();
+        assert!(
+            err.to_string().contains("changed projected column schema"),
+            "unexpected error: {err}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn group_by_shadowing_alias_prefers_input_column_and_disables_lossy_algebraic_merge()
+    -> gooseflow_flock::Result<()> {
+        use std::collections::BTreeSet;
+        for query in [
+            "CREATE FLOW TABLE dst FRESHNESS='1s' AS SELECT ABS(k) AS k, SUM(v) AS s FROM src GROUP BY k;",
+            "CREATE FLOW TABLE dst FRESHNESS='1s' AS SELECT amt / 10 AS amt, SUM(amt) AS s FROM src GROUP BY amt;",
+        ] {
+            let models = parse_models_sql(query)?;
+            let cols = if query.contains("amt") {
+                vec!["amt".to_owned()]
+            } else {
+                vec!["k".to_owned(), "v".to_owned()]
+            };
+            let cat = BTreeMap::from([
+                (
+                    "src".to_owned(),
+                    TableCatalogState {
+                        current_snapshot_id: Some(2),
+                        last_transition: UpstreamTransition::IncrementalDelta,
+                        estimated_change_pct: 5,
+                        schema_columns: cols.clone(),
+                        all_snapshot_ids: BTreeSet::from([1, 2]),
+                        snapshot_history: vec![
+                            SnapshotSummaryEntry {
+                                snapshot_id: 1,
+                                parent_snapshot_id: None,
+                                transition: UpstreamTransition::IncrementalDelta,
+                                estimated_change_pct: 100,
+                                is_pure_append: true,
+                                total_records: 10,
+                            },
+                            SnapshotSummaryEntry {
+                                snapshot_id: 2,
+                                parent_snapshot_id: Some(1),
+                                transition: UpstreamTransition::IncrementalDelta,
+                                estimated_change_pct: 5,
+                                is_pure_append: true,
+                                total_records: 20,
+                            },
+                        ],
+                        ..Default::default()
+                    },
+                ),
+                (
+                    "dst".to_owned(),
+                    TableCatalogState {
+                        current_snapshot_id: Some(9),
+                        upstream_watermarks: BTreeMap::from([("src".to_owned(), 1)]),
+                        schema_columns: vec![cols[0].clone(), "s".into()],
+                        query_hash: Some(models[0].query_hash()),
+                        ..Default::default()
+                    },
+                ),
+            ]);
+            let plan = build_cascade_plan(&["src"], &models, &cat)?;
+            let wave = &plan.waves[0];
+            assert_eq!(wave.mode.mode, CascadeMode::IncrementalDelta);
+            assert!(
+                wave.algebraic_publish_sql.is_none(),
+                "non-injective shadowed GROUP BY output alias must not use algebraic FULL OUTER JOIN merge"
+            );
+            let expected_key = format!("src.{}", cols[0]);
+            assert!(
+                wave.sql.contains(&format!("GROUP BY {expected_key}")),
+                "expected qualified input column in GROUP BY, got:\n{}",
+                wave.sql
+            );
+            assert!(
+                !wave.sql.contains("GROUP BY ABS(k)") && !wave.sql.contains("GROUP BY amt / 10"),
+                "GROUP BY must never rewrite shadowing alias into output expression:\n{}",
+                wave.sql
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn expired_watermark_degrades_auto_to_full_and_rejects_strict_incremental()
+    -> gooseflow_flock::Result<()> {
+        use std::collections::BTreeSet;
+
+        use gooseflow_flock::catalog_state_from_iceberg_metadata;
+        let auto_models = parse_models_sql(
+            "CREATE FLOW TABLE dst FRESHNESS='1s' AS SELECT id, v FROM src WHERE v > 0;",
+        )?;
+        let strict_models = parse_models_sql(
+            "CREATE FLOW TABLE dst REFRESH_MODE = INCREMENTAL FRESHNESS='1s' AS SELECT id, v FROM src WHERE v > 0;",
+        )?;
+        let mut cat = BTreeMap::from([
+            (
+                "src".to_owned(),
+                TableCatalogState {
+                    current_snapshot_id: Some(20),
+                    last_transition: UpstreamTransition::IncrementalDelta,
+                    estimated_change_pct: 2,
+                    schema_columns: vec!["id".into(), "v".into()],
+                    // Watermark snapshot 10 has been expired from metadata.
+                    all_snapshot_ids: BTreeSet::from([15, 20]),
+                    ..Default::default()
+                },
+            ),
+            (
+                "dst".to_owned(),
+                TableCatalogState {
+                    current_snapshot_id: Some(9),
+                    upstream_watermarks: BTreeMap::from([("src".to_owned(), 10)]),
+                    query_hash: Some(auto_models[0].query_hash()),
+                    ..Default::default()
+                },
+            ),
+        ]);
+        let auto_plan = build_cascade_plan(&["src"], &auto_models, &cat)?;
+        assert_eq!(auto_plan.waves[0].mode.mode, CascadeMode::Full);
+        assert!(
+            auto_plan.waves[0].mode.reason.contains("expired"),
+            "unexpected reason: {}",
+            auto_plan.waves[0].mode.reason
+        );
+
+        cat.get_mut("dst").unwrap().query_hash = Some(strict_models[0].query_hash());
+        let err = build_cascade_plan(&["src"], &strict_models, &cat).unwrap_err();
+        assert!(
+            err.to_string().contains("expired"),
+            "strict INCREMENTAL must reject expired watermark: {err}"
+        );
+
+        // Ancestor compaction recovery overlays property-backed lineage anchored to a
+        // summary-carrying ancestor so watermark 51 does not regress back to 50.
+        let meta = serde_json::json!({
+            "format-version": 2,
+            "table-uuid": "00000000-0000-0000-0000-000000000001",
+            "location": "memory://lake/dst",
+            "last-sequence-number": 2,
+            "last-updated-ms": 2000,
+            "last-column-id": 1,
+            "current-schema-id": 0,
+            "schemas": [{"type": "struct", "schema-id": 0, "fields": [{"id": 1, "name": "id", "required": true, "type": "long"}]}],
+            "default-spec-id": 0,
+            "partition-specs": [{"spec-id": 0, "fields": []}],
+            "last-partition-id": 999,
+            "default-sort-order-id": 0,
+            "sort-orders": [{"order-id": 0, "fields": []}],
+            "properties": {
+                "gooseflow.lineage_snapshot_id": "100",
+                "gooseflow.upstream_watermarks": "src=51",
+                "gooseflow.root_cut": "src=51",
+                "gooseflow.query_hash": "qh_v1"
+            },
+            "current-snapshot-id": 101,
+            "snapshots": [
+                {
+                    "snapshot-id": 100,
+                    "sequence-number": 1,
+                    "timestamp-ms": 1000,
+                    "manifest-list": "memory://lake/dst/m100.avro",
+                    "summary": {
+                        "operation": "overwrite",
+                        "total-records": "10",
+                        "gooseflow.upstream_watermarks": "src=50",
+                        "gooseflow.root_cut": "src=50",
+                        "gooseflow.query_hash": "qh_v1"
+                    },
+                    "schema-id": 0
+                },
+                {
+                    "snapshot-id": 101,
+                    "parent-snapshot-id": 100,
+                    "sequence-number": 2,
+                    "timestamp-ms": 2000,
+                    "manifest-list": "memory://lake/dst/m101.avro",
+                    "summary": {
+                        "operation": "replace",
+                        "total-records": "10"
+                    },
+                    "schema-id": 0
+                }
+            ]
+        });
+        let st = catalog_state_from_iceberg_metadata(&meta);
+        assert_eq!(st.upstream_watermarks.get("src"), Some(&51));
+        assert_eq!(st.all_snapshot_ids, BTreeSet::from([100, 101]));
+        Ok(())
+    }
 }
 
 mod sql_model_tests {

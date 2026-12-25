@@ -424,23 +424,29 @@ pub(crate) fn classify_unconsumed_interval(
 
     let mut has_full = false;
     let mut max_pct = 0u8;
-    let mut all_pure_append_or_compaction = true;
+    let mut all_pure_append = true;
     let mut saw_pure_append = false;
     for s in unconsumed {
         if s.transition == UpstreamTransition::FullReplacement {
             has_full = true;
-            all_pure_append_or_compaction = false;
+            all_pure_append = false;
         }
-        if s.transition != UpstreamTransition::CompactionOnly {
+        if s.transition == UpstreamTransition::CompactionOnly {
+            // A mixed `[append, replace]` interval is not physically append-only:
+            // `iceberg_diff(from, to)` emits `-1` retractions for compacted files
+            // alongside `+1` rows for replacement files, which would double-count
+            // under strictly-positive `pure_append_publish` or algebraic pure-append SQL.
+            all_pure_append = false;
+        } else {
             max_pct = max_pct.max(s.estimated_change_pct);
             if s.is_pure_append {
                 saw_pure_append = true;
             } else {
-                all_pure_append_or_compaction = false;
+                all_pure_append = false;
             }
         }
     }
-    let is_pure_append = !has_full && all_pure_append_or_compaction && saw_pure_append;
+    let is_pure_append = !has_full && all_pure_append && saw_pure_append;
     if has_full {
         (UpstreamTransition::FullReplacement, max_pct, false, true)
     } else {
@@ -785,9 +791,7 @@ pub fn build_cascade_plan(
                         max_upstream_change_pct = max_upstream_change_pct.max(hist_pct);
                         transition = UpstreamTransition::FullReplacement;
                         parent_is_pure_append = false;
-                    } else if hist_transition != UpstreamTransition::CompactionOnly
-                        && !hist_pure_append
-                    {
+                    } else if !hist_pure_append {
                         parent_is_pure_append = false;
                     }
                 }

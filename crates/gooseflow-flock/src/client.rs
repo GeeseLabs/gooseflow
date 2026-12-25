@@ -95,9 +95,125 @@ pub struct JobLimits {
     pub max_scan_bytes: Option<u64>,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum OriginKind {
+    Adhoc,
+    Managed,
+    Override,
+}
+
+#[derive(Clone, Debug)]
 pub struct ManagedOrigin {
     pub managed: String,
+    kind: OriginKind,
+}
+
+impl PartialEq for ManagedOrigin {
+    fn eq(&self, other: &Self) -> bool {
+        match (self.kind, other.kind) {
+            (OriginKind::Adhoc, OriginKind::Adhoc)
+            | (OriginKind::Override, OriginKind::Override) => true,
+            (OriginKind::Managed, OriginKind::Managed) => self.managed == other.managed,
+            _ => false,
+        }
+    }
+}
+
+impl Eq for ManagedOrigin {}
+
+impl ManagedOrigin {
+    /// Constructs an unmanaged ad-hoc writer origin (`"adhoc"`).
+    pub fn adhoc() -> Self {
+        Self {
+            managed: String::new(),
+            kind: OriginKind::Adhoc,
+        }
+    }
+
+    /// Constructs a managed writer origin (`{"managed": "<owner>"}`).
+    pub fn managed(owner: impl Into<String>) -> Self {
+        Self {
+            managed: owner.into(),
+            kind: OriginKind::Managed,
+        }
+    }
+
+    /// Constructs an operator override origin (`"override"`).
+    pub fn override_origin() -> Self {
+        Self {
+            managed: String::new(),
+            kind: OriginKind::Override,
+        }
+    }
+
+    /// Returns `true` when this origin represents an unmanaged ad-hoc write.
+    pub fn is_adhoc(&self) -> bool {
+        self.kind == OriginKind::Adhoc
+    }
+
+    /// Returns `true` when this origin authorizes cross-manager override writes.
+    pub fn is_override(&self) -> bool {
+        self.kind == OriginKind::Override
+    }
+
+    /// Returns the managed component name for [`Self::managed`] origins,
+    /// or `None` for `"adhoc"` and `"override"`.
+    pub fn managed_owner(&self) -> Option<&str> {
+        (self.kind == OriginKind::Managed).then_some(self.managed.as_str())
+    }
+
+    /// Converts an Iceberg catalog [`goose_iceberg_catalog::WriteOrigin`] to the Flock wire format.
+    pub fn from_write_origin(origin: &goose_iceberg_catalog::WriteOrigin) -> Self {
+        match origin {
+            goose_iceberg_catalog::WriteOrigin::Adhoc => Self::adhoc(),
+            goose_iceberg_catalog::WriteOrigin::Managed(owner) => Self::managed(owner),
+            goose_iceberg_catalog::WriteOrigin::Override => Self::override_origin(),
+        }
+    }
+}
+
+impl Serialize for ManagedOrigin {
+    fn serialize<S: serde::Serializer>(
+        &self,
+        serializer: S,
+    ) -> std::result::Result<S::Ok, S::Error> {
+        match self.kind {
+            OriginKind::Adhoc => serializer.serialize_str("adhoc"),
+            OriginKind::Override => serializer.serialize_str("override"),
+            OriginKind::Managed => {
+                use serde::ser::SerializeMap;
+                let mut map = serializer.serialize_map(Some(1))?;
+                map.serialize_entry("managed", &self.managed)?;
+                map.end()
+            }
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for ManagedOrigin {
+    fn deserialize<D: serde::Deserializer<'de>>(
+        deserializer: D,
+    ) -> std::result::Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct ManagedMap {
+            managed: String,
+        }
+        #[derive(Deserialize)]
+        #[serde(untagged)]
+        enum WireOrigin {
+            Str(String),
+            Map(ManagedMap),
+        }
+        match WireOrigin::deserialize(deserializer)? {
+            WireOrigin::Str(s) if s == "adhoc" => Ok(Self::adhoc()),
+            WireOrigin::Str(s) if s == "override" => Ok(Self::override_origin()),
+            WireOrigin::Str(s) => Err(serde::de::Error::custom(format!(
+                "unsupported write_origin string `{s}`"
+            ))),
+            WireOrigin::Map(m) => Ok(Self::managed(m.managed)),
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -123,9 +239,9 @@ pub struct FlockJobRequest {
 }
 
 pub(crate) fn gooseflow_origin() -> Option<ManagedOrigin> {
-    Some(ManagedOrigin {
-        managed: goose_iceberg_catalog::MANAGED_BY_GOOSEFLOW.to_owned(),
-    })
+    Some(ManagedOrigin::managed(
+        goose_iceberg_catalog::MANAGED_BY_GOOSEFLOW,
+    ))
 }
 
 impl Default for FlockJobRequest {

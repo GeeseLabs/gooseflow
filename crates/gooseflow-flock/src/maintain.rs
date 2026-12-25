@@ -402,6 +402,19 @@ pub fn dispatch_recluster(
     sql: &str,
     limits: JobLimits,
 ) -> Result<FlockJobRecord> {
+    dispatch_recluster_with_origin(executor, table, sql, limits, None)
+}
+
+/// Validates and dispatches a heavy `OPTIMIZE TABLE` job over Flock `/api/v1/jobs`,
+/// propagating an explicit [`WriteOrigin`] (e.g. [`WriteOrigin::Override`] for authorized
+/// cross-manager `MAINTAIN` on Postberg-owned tables).
+pub fn dispatch_recluster_with_origin(
+    executor: &impl FlockExecutor,
+    table: &str,
+    sql: &str,
+    limits: JobLimits,
+    origin: Option<&WriteOrigin>,
+) -> Result<FlockJobRecord> {
     ensure!(
         !sql.chars()
             .any(|c| c.is_control() || matches!(c, '\u{2028}' | '\u{2029}'))
@@ -436,7 +449,11 @@ pub fn dispatch_recluster(
             "OPTIMIZE target `{rest}` does not match authorized table `{norm_table}`"
         ))
     );
+    let write_origin = origin.map_or_else(crate::client::gooseflow_origin, |o| {
+        Some(crate::client::ManagedOrigin::from_write_origin(o))
+    });
     let job = executor.submit_and_wait(&FlockJobRequest {
+        write_origin,
         sql: format!("OPTIMIZE TABLE {expected_quoted}"),
         limits,
         ..Default::default()

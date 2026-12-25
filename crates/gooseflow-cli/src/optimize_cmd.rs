@@ -29,7 +29,7 @@ use gooseflow_flock::JobLimits;
 use gooseflow_flock::Result;
 use gooseflow_flock::WriteOrigin;
 use gooseflow_flock::current_utc_ms;
-use gooseflow_flock::dispatch_recluster;
+use gooseflow_flock::dispatch_recluster_with_origin;
 use gooseflow_flock::error::OptionExt;
 use gooseflow_flock::error::ResultExt;
 use gooseflow_flock::error::bail;
@@ -406,7 +406,13 @@ pub fn execute_optimize_run(req: &OptimizeRunRequest) -> Result<OptimizeRunRepor
                     let http = client
                         .as_ref()
                         .ok_or_raise(|| FlockError::new("missing Flock HTTP client"))?;
-                    let job = dispatch_recluster(http, &table, sql, JobLimits::default())?;
+                    let job = dispatch_recluster_with_origin(
+                        http,
+                        &table,
+                        sql,
+                        JobLimits::default(),
+                        origin.as_ref(),
+                    )?;
                     delegated_job_id = Some(job.job_id);
                     if !expirable_snapshot_ids.is_empty() {
                         let s3 = warehouse

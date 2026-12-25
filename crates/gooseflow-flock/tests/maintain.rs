@@ -231,6 +231,16 @@ fn maintain_contract_allows_real_v3_replace_and_blocks_all_bypasses() {
         Some(d2),
     );
     verify_maintain_transition(&loaded1.metadata, &dv_fold).unwrap();
+    let mut wrong_removed = dv_fold.json().clone();
+    wrong_removed["snapshots"][1]["summary"]["removed-position-deletes"] = json!("1");
+    assert!(
+        verify_maintain_transition(
+            &loaded1.metadata,
+            &TableMetadata::validate(wrong_removed).unwrap()
+        )
+        .is_err(),
+        "inconsistent removed-position-deletes (20 - 1 + 0 != 0) must be rejected"
+    );
     wh.catalog()
         .commit_table_from_loaded(&ident, &loaded1, &dv_fold, &CommitOptions::new())
         .unwrap();

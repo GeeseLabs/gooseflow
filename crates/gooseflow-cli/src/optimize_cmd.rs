@@ -351,13 +351,9 @@ pub fn execute_optimize_run(req: &OptimizeRunRequest) -> Result<OptimizeRunRepor
                     let s3 = warehouse
                         .s3_cas_warehouse(&table, true)?
                         .ok_or_raise(|| FlockError::new("missing iceberg-s3 warehouse"))?;
-                    let compact_out = s3.compact_in_place_maintain(
-                        &table,
-                        &req.policy,
-                        now_ms,
-                        origin.as_ref(),
-                        req.max_retries,
-                    )?;
+                    // Expire eligible snapshots BEFORE in-place compaction so stale historical
+                    // manifests are pruned in O(1) before compaction reads metadata, then
+                    // expire any prior head superseded by a newly committed compaction snapshot.
                     if !expirable_snapshot_ids.is_empty()
                         && let ExpireMaintainOutcome::Expired {
                             removed_snapshot_ids,
@@ -370,7 +366,28 @@ pub fn execute_optimize_run(req: &OptimizeRunRequest) -> Result<OptimizeRunRepor
                             req.max_retries,
                         )?
                     {
-                        expired_snapshots = removed_snapshot_ids;
+                        expired_snapshots.extend(removed_snapshot_ids);
+                    }
+                    let compact_out = s3.compact_in_place_maintain(
+                        &table,
+                        &req.policy,
+                        now_ms,
+                        origin.as_ref(),
+                        req.max_retries,
+                    )?;
+                    if matches!(compact_out, InPlaceCompactOutcome::Compacted { .. })
+                        && let ExpireMaintainOutcome::Expired {
+                            removed_snapshot_ids,
+                            ..
+                        } = s3.expire_snapshots_maintain(
+                            &table,
+                            &req.policy,
+                            now_ms,
+                            origin.as_ref(),
+                            req.max_retries,
+                        )?
+                    {
+                        expired_snapshots.extend(removed_snapshot_ids);
                     }
                     let action = match &compact_out {
                         InPlaceCompactOutcome::Compacted { .. } => {

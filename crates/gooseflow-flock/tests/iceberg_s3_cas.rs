@@ -1084,12 +1084,19 @@ fn s3_cas_commit_from_loaded_o1_validation_get_many_and_nested_iceberg_types() -
             .unwrap();
         let gets = s3.state.lock().unwrap().get_keys.clone();
         if step == 5 {
+            // Tier-2b O(M_cur + ΔM) validation (goose-iceberg#15 Round-3 circuit breaker):
+            // reads parent + new manifest lists and each of the 5 live manifests once without
+            // replaying historical manifest lists (`snap-1..3.list`).
+            assert_eq!(
+                gets.len(),
+                7,
+                "expected Tier-2b 2 lists + 5 live manifests on commit #5, got: {gets:?}"
+            );
             assert!(
-                !gets.iter().any(|k| k.contains("snap-1.avro")
-                    || k.contains("snap-2.avro")
-                    || k.contains("snap-3.avro")
-                    || k.contains("snap-4.avro")),
-                "expected O(1) incremental validation without reading older manifests, got: {gets:?}"
+                !gets.iter().any(|k| k.contains("snap-1.list")
+                    || k.contains("snap-2.list")
+                    || k.contains("snap-3.list")),
+                "expected zero historical manifest-list replays, got: {gets:?}"
             );
             assert!(
                 gets.iter().any(|k| k.ends_with("snap-5.avro")),

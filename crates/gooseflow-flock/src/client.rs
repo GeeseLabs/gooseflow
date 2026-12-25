@@ -488,6 +488,7 @@ impl HttpFlockClient {
         let mut header_end: Option<usize> = None;
         let mut content_length: Option<usize> = None;
         let mut is_chunked = false;
+        let mut chunk_decoder: Option<ChunkDecoder> = None;
         let mut coordinator = None;
         loop {
             let n = stream
@@ -495,6 +496,12 @@ impl HttpFlockClient {
                 .or_raise(|| FlockError::new("reading Flock HTTP response"))?;
             if n == 0 {
                 break;
+            }
+            if let Some(decoder) = chunk_decoder.as_mut() {
+                if decoder.push(&buf[..n])? {
+                    break;
+                }
+                continue;
             }
             raw.extend_from_slice(&buf[..n]);
             ensure!(
@@ -535,14 +542,21 @@ impl HttpFlockClient {
                         }
                     }
                 }
+                if is_chunked {
+                    let body_start = pos + 4;
+                    let mut decoder = ChunkDecoder::default();
+                    let done = decoder.push(&raw[body_start..])?;
+                    raw.truncate(body_start);
+                    chunk_decoder = Some(decoder);
+                    if done {
+                        break;
+                    }
+                    continue;
+                }
             }
             if let Some(pos) = header_end {
                 let body_start = pos + 4;
-                if is_chunked {
-                    if decode_chunked_body(&raw[body_start..])?.is_some() {
-                        break;
-                    }
-                } else if let Some(cl) = content_length
+                if let Some(cl) = content_length
                     && raw.len() >= body_start + cl
                 {
                     break;
@@ -564,7 +578,8 @@ impl HttpFlockClient {
             .or_raise(|| FlockError::new(format!("invalid HTTP status code in `{status_line}`")))?;
         let body_start = split + 4;
         let resp_body = if is_chunked {
-            decode_chunked_body(&raw[body_start..])?
+            chunk_decoder
+                .and_then(ChunkDecoder::into_complete)
                 .ok_or_raise(|| FlockError::new("truncated chunked HTTP response from Flock"))?
         } else if let Some(cl) = content_length {
             let available = raw.len().saturating_sub(body_start);
@@ -582,49 +597,124 @@ impl HttpFlockClient {
     }
 }
 
-/// Decodes an HTTP/1.1 `Transfer-Encoding: chunked` body.
-/// Returns `Ok(None)` if more bytes are needed before the terminal `0\r\n` chunk
-/// and trailers complete, `Ok(Some(decoded))` once complete, or `Err` on malformed framing.
-fn decode_chunked_body(buf: &[u8]) -> Result<Option<Vec<u8>>> {
-    let mut out = Vec::new();
-    let mut pos = 0usize;
-    loop {
-        let Some(crlf_rel) = buf[pos..].windows(2).position(|w| w == b"\r\n") else {
-            return Ok(None);
-        };
-        let line = std::str::from_utf8(&buf[pos..pos + crlf_rel])
-            .or_raise(|| FlockError::new("invalid UTF-8 in chunk size line"))?;
-        let size_hex = line.split(';').next().unwrap_or("").trim();
-        let chunk_len = usize::from_str_radix(size_hex, 16)
-            .or_raise(|| FlockError::new(format!("invalid HTTP chunk size `{size_hex}`")))?;
-        pos += crlf_rel + 2;
-        if chunk_len == 0 {
-            // Skip optional trailer headers until empty `\r\n` line.
-            loop {
-                let Some(trailer_crlf) = buf[pos..].windows(2).position(|w| w == b"\r\n") else {
-                    return Ok(None);
-                };
-                pos += trailer_crlf + 2;
-                if trailer_crlf == 0 {
-                    return Ok(Some(out));
+#[derive(Debug, Default)]
+enum ChunkDecodeState {
+    #[default]
+    SizeLine,
+    Data(usize),
+    DataCrLf,
+    TrailerLine,
+    Done,
+}
+
+/// Incremental `O(B)` HTTP/1.1 `Transfer-Encoding: chunked` streaming decoder.
+/// Consumes each received byte at most once without reparsing prior chunks.
+#[derive(Debug, Default)]
+struct ChunkDecoder {
+    state: ChunkDecodeState,
+    line_buf: Vec<u8>,
+    pending_crlf: Vec<u8>,
+    out: Vec<u8>,
+}
+
+const MAX_CHUNK_LINE_BYTES: usize = 8 * 1024;
+
+impl ChunkDecoder {
+    fn push(&mut self, mut input: &[u8]) -> Result<bool> {
+        while !input.is_empty() {
+            match self.state {
+                ChunkDecodeState::Done => return Ok(true),
+                ChunkDecodeState::SizeLine => {
+                    if let Some(consumed) = Self::take_line(&mut self.line_buf, input)? {
+                        input = &input[consumed..];
+                        let line = std::str::from_utf8(&self.line_buf)
+                            .or_raise(|| FlockError::new("invalid UTF-8 in chunk size line"))?;
+                        let size_hex = line.split(';').next().unwrap_or("").trim();
+                        let chunk_len = usize::from_str_radix(size_hex, 16).or_raise(|| {
+                            FlockError::new(format!("invalid HTTP chunk size `{size_hex}`"))
+                        })?;
+                        self.line_buf.clear();
+                        if chunk_len == 0 {
+                            self.state = ChunkDecodeState::TrailerLine;
+                        } else {
+                            ensure!(
+                                self.out.len().saturating_add(chunk_len) <= MAX_RESPONSE_BYTES,
+                                FlockError::new(format!(
+                                    "decoded chunked Flock response exceeded {MAX_RESPONSE_BYTES} byte cap"
+                                ))
+                            );
+                            self.state = ChunkDecodeState::Data(chunk_len);
+                        }
+                    } else {
+                        return Ok(false);
+                    }
+                }
+                ChunkDecodeState::Data(remaining) => {
+                    let take = remaining.min(input.len());
+                    self.out.extend_from_slice(&input[..take]);
+                    ensure!(
+                        self.out.len() <= MAX_RESPONSE_BYTES,
+                        FlockError::new(format!(
+                            "decoded chunked Flock response exceeded {MAX_RESPONSE_BYTES} byte cap"
+                        ))
+                    );
+                    input = &input[take..];
+                    if take == remaining {
+                        self.pending_crlf.clear();
+                        self.state = ChunkDecodeState::DataCrLf;
+                    } else {
+                        self.state = ChunkDecodeState::Data(remaining - take);
+                    }
+                }
+                ChunkDecodeState::DataCrLf => {
+                    let need = 2 - self.pending_crlf.len();
+                    let take = need.min(input.len());
+                    self.pending_crlf.extend_from_slice(&input[..take]);
+                    input = &input[take..];
+                    if self.pending_crlf.len() == 2 {
+                        ensure!(
+                            self.pending_crlf == b"\r\n",
+                            FlockError::new("missing CRLF after HTTP chunk payload")
+                        );
+                        self.pending_crlf.clear();
+                        self.state = ChunkDecodeState::SizeLine;
+                    }
+                }
+                ChunkDecodeState::TrailerLine => {
+                    if let Some(consumed) = Self::take_line(&mut self.line_buf, input)? {
+                        input = &input[consumed..];
+                        let is_empty = self.line_buf.is_empty();
+                        self.line_buf.clear();
+                        if is_empty {
+                            self.state = ChunkDecodeState::Done;
+                            return Ok(true);
+                        }
+                    } else {
+                        return Ok(false);
+                    }
                 }
             }
         }
-        if buf.len() < pos + chunk_len + 2 {
-            return Ok(None);
+        Ok(matches!(self.state, ChunkDecodeState::Done))
+    }
+
+    fn take_line(line_buf: &mut Vec<u8>, input: &[u8]) -> Result<Option<usize>> {
+        for (idx, &b) in input.iter().enumerate() {
+            line_buf.push(b);
+            ensure!(
+                line_buf.len() <= MAX_CHUNK_LINE_BYTES,
+                FlockError::new("HTTP chunk header or trailer line exceeded size limit")
+            );
+            if line_buf.ends_with(b"\r\n") {
+                line_buf.truncate(line_buf.len() - 2);
+                return Ok(Some(idx + 1));
+            }
         }
-        ensure!(
-            &buf[pos + chunk_len..pos + chunk_len + 2] == b"\r\n",
-            FlockError::new("missing CRLF after HTTP chunk payload")
-        );
-        out.extend_from_slice(&buf[pos..pos + chunk_len]);
-        ensure!(
-            out.len() <= MAX_RESPONSE_BYTES,
-            FlockError::new(format!(
-                "decoded chunked Flock response exceeded {MAX_RESPONSE_BYTES} byte cap"
-            ))
-        );
-        pos += chunk_len + 2;
+        Ok(None)
+    }
+
+    fn into_complete(self) -> Option<Vec<u8>> {
+        matches!(self.state, ChunkDecodeState::Done).then_some(self.out)
     }
 }
 
@@ -829,5 +919,47 @@ impl FlockExecutor for InMemoryFlockExecutor {
             error: None,
             error_code: None,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn streaming_chunk_decoder_handles_byte_fragmentation_trailers_and_linear_scale() {
+        let payload = b"hello world from streaming chunk decoder!";
+        let wire = format!(
+            "{:x};ext=1\r\n{}\r\n{:x}\r\n{}\r\n0\r\nX-Trailer: ok\r\n\r\n",
+            11,
+            std::str::from_utf8(&payload[..11]).unwrap(),
+            payload.len() - 11,
+            std::str::from_utf8(&payload[11..]).unwrap()
+        );
+        // Feed 1 byte at a time to exercise every state transition boundary.
+        let mut dec = ChunkDecoder::default();
+        let bytes = wire.as_bytes();
+        for (i, byte) in bytes.iter().enumerate() {
+            let done = dec.push(&[*byte]).unwrap();
+            assert_eq!(done, i + 1 == bytes.len());
+        }
+        assert_eq!(dec.into_complete().as_deref(), Some(&payload[..]));
+
+        // Linear-time stress check: 2 MiB across 512 x 4 KiB chunks completes instantaneously.
+        let mut large_dec = ChunkDecoder::default();
+        let chunk_data = vec![b'x'; 4096];
+        let mut chunk_wire = Vec::with_capacity(4120);
+        chunk_wire.extend_from_slice(b"1000\r\n");
+        chunk_wire.extend_from_slice(&chunk_data);
+        chunk_wire.extend_from_slice(b"\r\n");
+        for _ in 0..512 {
+            assert!(!large_dec.push(&chunk_wire).unwrap());
+        }
+        assert!(large_dec.push(b"0\r\n\r\n").unwrap());
+        assert_eq!(large_dec.into_complete().unwrap().len(), 512 * 4096);
+
+        // Missing CRLF after payload must fail closed.
+        let mut bad = ChunkDecoder::default();
+        assert!(bad.push(b"3\r\nabcXX0\r\n\r\n").is_err());
     }
 }

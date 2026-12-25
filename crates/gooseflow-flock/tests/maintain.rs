@@ -465,3 +465,97 @@ fn dispatch_recluster_blocks_injections_comments_and_target_mismatches() {
     assert_eq!(job.state, gooseflow_flock::FlockJobState::Succeeded);
     assert_eq!(exec.submitted.lock().unwrap().len(), 1);
 }
+
+#[test]
+fn expire_preserves_live_snapshot_log_after_rollback_and_lineage_prunes_metadata_log() {
+    let dir = tempfile::tempdir().unwrap();
+    let wh = S3CasWarehouse::local(dir.path(), "lake", "public").unwrap();
+    let ns = Namespace::single("public").unwrap();
+    wh.catalog().create_namespace(&ns, BTreeMap::new()).unwrap();
+    let ident = TableIdent::new(ns, "rolled").unwrap();
+    let loc = wh.catalog().default_table_location(&ident).unwrap();
+
+    let mut init_json = TableMetadata::new(
+        3,
+        "22222222-3333-4444-8555-666666666666",
+        &loc,
+        1_000,
+        &[Field::new(1, "id", "long", true)],
+    )
+    .unwrap()
+    .json()
+    .clone();
+    init_json["properties"]["write.metadata.previous-versions-max"] = json!("2");
+    wh.catalog()
+        .create_table(&ident, &TableMetadata::validate(init_json).unwrap())
+        .unwrap();
+
+    let opts = CommitOptions::new();
+    let mut loaded = wh.catalog().load_table(&ident).unwrap();
+    for step in 1..=3i64 {
+        let next = with_snap(
+            wh.catalog().store().as_ref(),
+            &loaded.metadata,
+            step,
+            "append",
+            step * 10_000,
+            10,
+            (&(step * 10).to_string(), "0"),
+            None,
+        );
+        loaded = wh
+            .catalog()
+            .commit_table_from_loaded(&ident, &loaded, &next, &opts)
+            .unwrap();
+    }
+    // Simulate a rolled-back orphan snapshot 4 followed by rollback entry back to snapshot 3:
+    // snapshot-log is [1, 2, 3, 4, 3]. Expiring orphan 4 (old) while keeping [2, 3] MUST retain
+    // `[2, 3, 3]` rather than wiping `2, 3` via `rposition + drain`.
+    let with_orphan = with_snap(
+        wh.catalog().store().as_ref(),
+        &loaded.metadata,
+        4,
+        "append",
+        5_000,
+        10,
+        ("40", "0"),
+        None,
+    );
+    let mut rolled_json = with_orphan.json().clone();
+    rolled_json["current-snapshot-id"] = json!(3);
+    rolled_json["refs"] = json!({"main": {"snapshot-id": 3, "type": "branch"}});
+    rolled_json["snapshot-log"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"timestamp-ms": 35_000, "snapshot-id": 3}));
+    let rolled_meta = TableMetadata::validate(rolled_json).unwrap();
+    wh.catalog()
+        .commit_table_from_loaded(&ident, &loaded, &rolled_meta, &opts)
+        .unwrap();
+
+    let policy = AutoOptimizePolicy {
+        min_snapshots_to_keep: 2,
+        max_snapshot_age_ms: 10_000,
+        ..Default::default()
+    };
+    let out = wh
+        .expire_snapshots_maintain("lake.public.rolled", &policy, 100_000, None, 1)
+        .unwrap();
+    assert!(matches!(
+        out,
+        ExpireMaintainOutcome::Expired { removed_snapshot_ids, .. }
+            if removed_snapshot_ids == vec![1, 4]
+    ));
+    let after = wh.catalog().load_table(&ident).unwrap();
+    let log_ids: Vec<i64> = after.metadata.json()["snapshot-log"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|e| e["snapshot-id"].as_i64().unwrap())
+        .collect();
+    assert_eq!(
+        log_ids,
+        vec![2, 3, 3],
+        "rollback snapshot-log must retain live snapshot 2 & 3 entries before expired orphan 4"
+    );
+}

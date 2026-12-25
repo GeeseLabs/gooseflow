@@ -29,7 +29,7 @@ use gooseflow_flock::JobLimits;
 use gooseflow_flock::Result;
 use gooseflow_flock::WriteOrigin;
 use gooseflow_flock::current_utc_ms;
-use gooseflow_flock::dispatch_recluster_with_origin;
+use gooseflow_flock::dispatch_recluster_with_options;
 use gooseflow_flock::error::OptionExt;
 use gooseflow_flock::error::ResultExt;
 use gooseflow_flock::error::bail;
@@ -41,7 +41,9 @@ use gooseflow_flock::loader::goosefile_compute_connection;
 use gooseflow_flock::loader::parse_workspace;
 use gooseflow_flock::loader::resolve_flock_connection;
 use gooseflow_flock::loader::warehouse_from_spec;
+use gooseflow_flock::optimize_idempotency_key;
 use gooseflow_flock::plan_auto_optimize;
+use gooseflow_flock::sql_ast::quote_sql_relation;
 use gooseflow_flock::verify_metadata_write_ownership;
 use serde::Deserialize;
 use serde::Serialize;
@@ -106,6 +108,10 @@ pub struct OptimizeRunRequest {
     pub timeout_ms: Option<u64>,
     #[serde(default)]
     pub now_ms: Option<i64>,
+    /// Optional wall-clock invocation deadline (e.g. from AWS Lambda
+    /// `Lambda-Runtime-Deadline-Ms`).
+    #[serde(skip)]
+    pub deadline: Option<Instant>,
 }
 
 impl Default for OptimizeRunRequest {
@@ -124,6 +130,7 @@ impl Default for OptimizeRunRequest {
             tenant: None,
             timeout_ms: None,
             now_ms: None,
+            deadline: None,
         }
     }
 }
@@ -202,6 +209,12 @@ pub fn execute_optimize_run(req: &OptimizeRunRequest) -> Result<OptimizeRunRepor
             FlockError::new("--tenant cannot be empty")
         );
     }
+    if let Some(dl) = req.deadline {
+        ensure!(
+            Instant::now() < dl,
+            FlockError::new("Auto-Optimize deadline expired before execution")
+        );
+    }
     let now_ms = req.now_ms.unwrap_or_else(current_utc_ms);
     ensure!(
         now_ms >= 0,
@@ -226,6 +239,7 @@ pub fn execute_optimize_run(req: &OptimizeRunRequest) -> Result<OptimizeRunRepor
     // Phase 1: Metadata-only preflight across all tables before issuing any mutation.
     let mut planned = Vec::with_capacity(raw_tables.len());
     let mut needs_client = false;
+    let mut may_delegate = false;
     for raw_table in raw_tables {
         let started = Instant::now();
         let table = spec.qualify(&raw_table, false)?;
@@ -260,6 +274,7 @@ pub fn execute_optimize_run(req: &OptimizeRunRequest) -> Result<OptimizeRunRepor
                             "table `{table}` requires an iceberg-s3 catalog for in-place MAINTAIN"
                         ))
                     })?;
+                    may_delegate = true;
                 }
                 if matches!(decision, AutoOptimizeDecision::DelegateRecluster { .. }) {
                     let _ = warehouse.s3_cas_warehouse(&table, true)?;
@@ -281,9 +296,10 @@ pub fn execute_optimize_run(req: &OptimizeRunRequest) -> Result<OptimizeRunRepor
         });
     }
 
-    let client = if needs_client {
+    let mut deferred_client_err: Option<String> = None;
+    let client = if needs_client || may_delegate {
         let compute_conn = goosefile_compute_connection(&spec);
-        let resolved = resolve_flock_connection(&FlockConnectionRequest {
+        let resolve_res = resolve_flock_connection(&FlockConnectionRequest {
             explicit_endpoint: req.endpoint.as_deref(),
             explicit_connection: req.connection.as_deref(),
             goosefile_compute: compute_conn.as_deref(),
@@ -291,18 +307,41 @@ pub fn execute_optimize_run(req: &OptimizeRunRequest) -> Result<OptimizeRunRepor
             explicit_token_env: req.token_env.as_deref(),
             explicit_timeout_ms: req.timeout_ms,
             allow_default_connection: true,
-        })?
-        .ok_or_raise(|| {
-            FlockError::new("recluster delegation requires --endpoint or --connection")
-        })?;
-        let mut cfg = FlockClientConfig::new(resolved.endpoint);
-        if let Some(ms) = resolved.timeout_ms {
-            ensure!(ms > 0, FlockError::new("--timeout-ms must be > 0"));
-            cfg.read_timeout = Duration::from_millis(ms);
+        })
+        .and_then(|resolved_opt| match resolved_opt {
+            Some(resolved) => {
+                let mut cfg = FlockClientConfig::new(resolved.endpoint);
+                if let Some(ms) = resolved.timeout_ms {
+                    ensure!(ms > 0, FlockError::new("--timeout-ms must be > 0"));
+                    cfg.read_timeout = Duration::from_millis(ms);
+                }
+                cfg.bearer_token = resolved.bearer_token;
+                let tenant = req.tenant.as_deref().map(|t| t.trim().to_owned());
+                Ok(Some(
+                    HttpFlockClient::new(cfg)?
+                        .with_tenant(tenant)
+                        .with_deadline(req.deadline),
+                ))
+            }
+            None => Ok(None),
+        });
+        match resolve_res {
+            Ok(Some(http)) => Some(http),
+            Ok(None) if needs_client => {
+                bail!(FlockError::new(
+                    "recluster delegation requires --endpoint or --connection"
+                ))
+            }
+            Ok(None) => None,
+            Err(err) if needs_client => return Err(err),
+            Err(err) => {
+                // Defer connection resolution failures when only in-place maintenance was planned;
+                // pure local compaction must not fail Phase 1 if a shared Goosefile declares a
+                // `[compute]` connection unavailable in a serverless Lambda container.
+                deferred_client_err = Some(format!("{err}"));
+                None
+            }
         }
-        cfg.bearer_token = resolved.bearer_token;
-        let tenant = req.tenant.as_deref().map(|t| t.trim().to_owned());
-        Some(HttpFlockClient::new(cfg)?.with_tenant(tenant))
     } else {
         None
     };
@@ -327,12 +366,13 @@ pub fn execute_optimize_run(req: &OptimizeRunRequest) -> Result<OptimizeRunRepor
                     let s3 = warehouse
                         .s3_cas_warehouse(&table, true)?
                         .ok_or_raise(|| FlockError::new("missing iceberg-s3 warehouse"))?;
-                    match s3.expire_snapshots_maintain(
+                    match s3.expire_snapshots_maintain_until(
                         &table,
                         &req.policy,
                         now_ms,
                         origin.as_ref(),
                         req.max_retries,
+                        req.deadline,
                     )? {
                         ExpireMaintainOutcome::NoOp => "noop".to_owned(),
                         ExpireMaintainOutcome::Expired {
@@ -346,6 +386,7 @@ pub fn execute_optimize_run(req: &OptimizeRunRequest) -> Result<OptimizeRunRepor
                 }
                 AutoOptimizeDecision::InPlaceMaintain {
                     expirable_snapshot_ids,
+                    health,
                     ..
                 } => {
                     let s3 = warehouse
@@ -358,33 +399,44 @@ pub fn execute_optimize_run(req: &OptimizeRunRequest) -> Result<OptimizeRunRepor
                         && let ExpireMaintainOutcome::Expired {
                             removed_snapshot_ids,
                             ..
-                        } = s3.expire_snapshots_maintain(
+                        } = s3.expire_snapshots_maintain_until(
                             &table,
                             &req.policy,
                             now_ms,
                             origin.as_ref(),
                             req.max_retries,
+                            req.deadline,
                         )?
                     {
                         expired_snapshots.extend(removed_snapshot_ids);
                     }
-                    let compact_out = s3.compact_in_place_maintain(
+                    if let Some(dl) = req.deadline {
+                        ensure!(
+                            Instant::now() < dl,
+                            FlockError::new(format!(
+                                "in-place MAINTAIN compaction deadline expired for `{table}`"
+                            ))
+                        );
+                    }
+                    let compact_out = s3.compact_in_place_maintain_until(
                         &table,
                         &req.policy,
                         now_ms,
                         origin.as_ref(),
                         req.max_retries,
+                        req.deadline,
                     )?;
                     if matches!(compact_out, InPlaceCompactOutcome::Compacted { .. })
                         && let ExpireMaintainOutcome::Expired {
                             removed_snapshot_ids,
                             ..
-                        } = s3.expire_snapshots_maintain(
+                        } = s3.expire_snapshots_maintain_until(
                             &table,
                             &req.policy,
                             now_ms,
                             origin.as_ref(),
                             req.max_retries,
+                            req.deadline,
                         )?
                     {
                         expired_snapshots.extend(removed_snapshot_ids);
@@ -397,11 +449,36 @@ pub fn execute_optimize_run(req: &OptimizeRunRequest) -> Result<OptimizeRunRepor
                                 "compacted_in_place_and_expired_snapshots".to_owned()
                             }
                         }
-                        InPlaceCompactOutcome::RequiresDelegation { .. } => {
+                        InPlaceCompactOutcome::RequiresDelegation { reason } => {
+                            let http = client.as_ref().ok_or_raise(|| {
+                                let detail = deferred_client_err
+                                    .as_deref()
+                                    .map(|e| format!(" ({e})"))
+                                    .unwrap_or_default();
+                                FlockError::new(format!(
+                                    "in-place MAINTAIN for `{table}` requires compute delegation ({reason}); configure --endpoint, --connection, or Goosefile compute{detail}"
+                                ))
+                            })?;
+                            let sql = format!("OPTIMIZE TABLE {}", quote_sql_relation(&table));
+                            let idem = optimize_idempotency_key(
+                                &table,
+                                health.current_snapshot_id,
+                                origin.as_ref(),
+                            );
+                            let job = dispatch_recluster_with_options(
+                                http,
+                                &table,
+                                &sql,
+                                JobLimits::default(),
+                                origin.as_ref(),
+                                Some(idem),
+                                req.deadline,
+                            )?;
+                            delegated_job_id = Some(job.job_id);
                             if expired_snapshots.is_empty() {
-                                "requires_delegation".to_owned()
+                                "delegated_recluster".to_owned()
                             } else {
-                                "requires_delegation_and_expired_snapshots".to_owned()
+                                "delegated_recluster_and_expired_snapshots".to_owned()
                             }
                         }
                         InPlaceCompactOutcome::NoOp => {
@@ -418,17 +495,25 @@ pub fn execute_optimize_run(req: &OptimizeRunRequest) -> Result<OptimizeRunRepor
                 AutoOptimizeDecision::DelegateRecluster {
                     sql,
                     expirable_snapshot_ids,
+                    health,
                     ..
                 } => {
                     let http = client
                         .as_ref()
                         .ok_or_raise(|| FlockError::new("missing Flock HTTP client"))?;
-                    let job = dispatch_recluster_with_origin(
+                    let idem = optimize_idempotency_key(
+                        &table,
+                        health.current_snapshot_id,
+                        origin.as_ref(),
+                    );
+                    let job = dispatch_recluster_with_options(
                         http,
                         &table,
                         sql,
                         JobLimits::default(),
                         origin.as_ref(),
+                        Some(idem),
+                        req.deadline,
                     )?;
                     delegated_job_id = Some(job.job_id);
                     if !expirable_snapshot_ids.is_empty() {
@@ -438,12 +523,13 @@ pub fn execute_optimize_run(req: &OptimizeRunRequest) -> Result<OptimizeRunRepor
                         if let ExpireMaintainOutcome::Expired {
                             removed_snapshot_ids,
                             ..
-                        } = s3.expire_snapshots_maintain(
+                        } = s3.expire_snapshots_maintain_until(
                             &table,
                             &req.policy,
                             now_ms,
                             origin.as_ref(),
                             req.max_retries,
+                            req.deadline,
                         )? {
                             expired_snapshots = removed_snapshot_ids;
                         }

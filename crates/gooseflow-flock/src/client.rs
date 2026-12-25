@@ -18,8 +18,10 @@ use std::collections::BTreeMap;
 use std::io::Read;
 use std::io::Write;
 use std::net::TcpStream;
+use std::net::ToSocketAddrs;
 use std::sync::Mutex;
 use std::time::Duration;
+use std::time::Instant;
 
 use serde::Deserialize;
 use serde::Serialize;
@@ -361,14 +363,62 @@ pub trait FlockExecutor {
     fn cancel(&self, job_id: &str, tenant_id: Option<&str>) -> Result<FlockJobRecord>;
 
     fn submit_and_wait(&self, req: &FlockJobRequest) -> Result<FlockJobRecord> {
-        let mut record = self.submit(req)?;
+        self.submit_and_wait_with_deadline(req, None)
+    }
+
+    fn submit_and_wait_with_deadline(
+        &self,
+        req: &FlockJobRequest,
+        deadline: Option<Instant>,
+    ) -> Result<FlockJobRecord> {
+        let mut submit_req = req.clone();
+        if let Some(dl) = deadline {
+            let rem = dl
+                .checked_duration_since(Instant::now())
+                .ok_or_raise(|| FlockError::new("Flock job deadline expired before submission"))?;
+            let rem_ms = u64::try_from(rem.as_millis()).unwrap_or(u64::MAX).max(1);
+            submit_req.wait_ms = Some(submit_req.wait_ms.unwrap_or(2_000).min(rem_ms));
+        }
+        let mut record = self.submit(&submit_req)?;
         let expected_job_id = record.job_id.clone();
-        let wait_ms = req.wait_ms.unwrap_or(2_000).min(5_000);
+        let base_wait_ms = req.wait_ms.unwrap_or(2_000).min(5_000);
         for _ in 0..150 {
             if record.state.is_terminal() {
                 return Ok(record);
             }
-            record = self.poll(&expected_job_id, wait_ms, req.tenant_id.as_deref())?;
+            let poll_wait_ms = if let Some(dl) = deadline {
+                let Some(rem) = dl.checked_duration_since(Instant::now()) else {
+                    let _ = self.cancel(&expected_job_id, req.tenant_id.as_deref());
+                    bail!(FlockError::new(format!(
+                        "Flock job {expected_job_id} exceeded deadline and was cancelled (last={:?})",
+                        record.state
+                    )));
+                };
+                if rem.is_zero() {
+                    let _ = self.cancel(&expected_job_id, req.tenant_id.as_deref());
+                    bail!(FlockError::new(format!(
+                        "Flock job {expected_job_id} exceeded deadline and was cancelled (last={:?})",
+                        record.state
+                    )));
+                }
+                u64::try_from(rem.as_millis())
+                    .unwrap_or(u64::MAX)
+                    .clamp(1, base_wait_ms)
+            } else {
+                base_wait_ms
+            };
+            record = match self.poll(&expected_job_id, poll_wait_ms, req.tenant_id.as_deref()) {
+                Ok(rec) => rec,
+                Err(err)
+                    if deadline.is_some_and(|dl| {
+                        dl.saturating_duration_since(Instant::now()) <= Duration::from_millis(50)
+                    }) =>
+                {
+                    let _ = self.cancel(&expected_job_id, req.tenant_id.as_deref());
+                    return Err(err);
+                }
+                Err(err) => return Err(err),
+            };
             ensure!(
                 record.job_id == expected_job_id,
                 FlockError::new(format!(
@@ -377,8 +427,12 @@ pub trait FlockExecutor {
                 ))
             );
         }
+        if record.state.is_terminal() {
+            return Ok(record);
+        }
+        let _ = self.cancel(&expected_job_id, req.tenant_id.as_deref());
         bail!(FlockError::new(format!(
-            "Flock job {expected_job_id} did not reach terminal state (last={:?})",
+            "Flock job {expected_job_id} did not reach terminal state and was cancelled (last={:?})",
             record.state
         )))
     }
@@ -389,6 +443,7 @@ pub struct HttpFlockClient {
     config: FlockClientConfig,
     authority: String,
     tenant: Option<String>,
+    deadline: Option<Instant>,
     coordinators: Mutex<BTreeMap<String, String>>,
 }
 
@@ -411,12 +466,18 @@ impl HttpFlockClient {
             config,
             authority,
             tenant: None,
+            deadline: None,
             coordinators: Mutex::default(),
         })
     }
 
     pub fn with_tenant(mut self, tenant: Option<String>) -> Self {
         self.tenant = tenant;
+        self
+    }
+
+    pub fn with_deadline(mut self, deadline: Option<Instant>) -> Self {
+        self.deadline = deadline;
         self
     }
 
@@ -432,6 +493,7 @@ impl HttpFlockClient {
         path: &str,
         job: Option<&str>,
         body: Option<&[u8]>,
+        apply_work_deadline: bool,
     ) -> Result<(u16, Vec<u8>, Option<String>)> {
         ensure!(
             !path.contains(['\r', '\n'])
@@ -443,14 +505,70 @@ impl HttpFlockClient {
                     .all(|v| !v.contains(['\r', '\n'])),
             FlockError::new("invalid HTTP parameter")
         );
-        let mut stream = TcpStream::connect(&self.authority).or_raise(|| {
-            FlockError::new(format!("connect to Flock endpoint {}", self.authority))
+        let now = Instant::now();
+        let req_deadline = if apply_work_deadline && let Some(dl) = self.deadline {
+            let rem = dl.checked_duration_since(now).ok_or_raise(|| {
+                FlockError::new("Flock HTTP request deadline expired before connect")
+            })?;
+            ensure!(
+                !rem.is_zero(),
+                FlockError::new("Flock HTTP request deadline expired before connect")
+            );
+            now + rem
+                .min(self.config.read_timeout)
+                .max(Duration::from_millis(1))
+        } else if !apply_work_deadline && self.deadline.is_some() {
+            // Bounded cleanup timeout for cancel requests running inside Lambda's 2s reserve.
+            now + self.config.read_timeout.min(Duration::from_secs(1))
+        } else {
+            now + self.config.read_timeout
+        };
+        let remaining_budget = |phase: &str| -> Result<Duration> {
+            let rem = req_deadline
+                .checked_duration_since(Instant::now())
+                .filter(|d| !d.is_zero())
+                .ok_or_raise(|| {
+                    FlockError::new(format!("Flock HTTP request deadline expired {phase}"))
+                })?;
+            Ok(rem.max(Duration::from_millis(1)))
+        };
+        let addrs: Vec<_> = self
+            .authority
+            .to_socket_addrs()
+            .or_raise(|| FlockError::new(format!("resolving Flock endpoint {}", self.authority)))?
+            .collect();
+        ensure!(
+            !addrs.is_empty(),
+            FlockError::new(format!(
+                "Flock endpoint {} resolved to no socket addresses",
+                self.authority
+            ))
+        );
+        let mut last_err = None;
+        let mut connected = None;
+        for addr in addrs {
+            let step_timeout = remaining_budget("during connect")?;
+            match TcpStream::connect_timeout(&addr, step_timeout) {
+                Ok(s) => {
+                    connected = Some(s);
+                    break;
+                }
+                Err(err) => last_err = Some(err),
+            }
+        }
+        let mut stream = connected.ok_or_else(|| {
+            let detail = last_err.map(|e| format!(": {e}")).unwrap_or_default();
+            FlockError::new(format!(
+                "connect to Flock endpoint {}{detail}",
+                self.authority
+            ))
         })?;
+        let post_connect_timeout = remaining_budget("after connect")?;
         stream
-            .set_read_timeout(Some(self.config.read_timeout))
+            .set_read_timeout(Some(post_connect_timeout))
             .or_raise(|| FlockError::new("configuring Flock socket read timeout"))?;
         stream
-            .set_write_timeout(Some(self.config.read_timeout))
+            .set_write_timeout(Some(post_connect_timeout))
             .or_raise(|| FlockError::new("configuring Flock socket write timeout"))?;
 
         let payload = body.unwrap_or(&[]);
@@ -491,6 +609,10 @@ impl HttpFlockClient {
         let mut chunk_decoder: Option<ChunkDecoder> = None;
         let mut coordinator = None;
         loop {
+            let read_budget = remaining_budget("while reading response")?;
+            stream
+                .set_read_timeout(Some(read_budget))
+                .or_raise(|| FlockError::new("updating Flock socket read timeout"))?;
             let n = stream
                 .read(&mut buf)
                 .or_raise(|| FlockError::new("reading Flock HTTP response"))?;
@@ -732,7 +854,8 @@ impl FlockExecutor for HttpFlockClient {
     fn submit(&self, req: &FlockJobRequest) -> Result<FlockJobRecord> {
         let body =
             serde_json::to_vec(req).or_raise(|| FlockError::new("serializing FlockJobRequest"))?;
-        let (status, resp, route) = self.request("POST", "/api/v1/jobs", None, Some(&body))?;
+        let (status, resp, route) =
+            self.request("POST", "/api/v1/jobs", None, Some(&body), true)?;
         ensure!(
             status == 200 || status == 202,
             FlockError::new(format!(
@@ -754,7 +877,7 @@ impl FlockExecutor for HttpFlockClient {
 
     fn poll(&self, job_id: &str, wait_ms: u64, _tenant_id: Option<&str>) -> Result<FlockJobRecord> {
         let path = format!("/api/v1/jobs/{job_id}?wait_ms={wait_ms}");
-        let (status, resp, _) = self.request("GET", &path, Some(job_id), None)?;
+        let (status, resp, _) = self.request("GET", &path, Some(job_id), None, true)?;
         ensure!(
             status == 200,
             FlockError::new(format!(
@@ -778,7 +901,7 @@ impl FlockExecutor for HttpFlockClient {
 
     fn cancel(&self, job_id: &str, _tenant_id: Option<&str>) -> Result<FlockJobRecord> {
         let path = format!("/api/v1/jobs/{job_id}");
-        let (status, resp, _) = self.request("DELETE", &path, Some(job_id), None)?;
+        let (status, resp, _) = self.request("DELETE", &path, Some(job_id), None, false)?;
         ensure!(
             status == 200,
             FlockError::new(format!(

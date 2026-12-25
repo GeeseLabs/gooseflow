@@ -21,10 +21,13 @@ use std::io::Read;
 use std::io::Write;
 use std::net::SocketAddr;
 use std::net::TcpStream;
+use std::net::ToSocketAddrs;
 use std::time::Duration;
+use std::time::Instant;
 
 use gooseflow_flock::FlockError;
 use gooseflow_flock::Result;
+use gooseflow_flock::current_utc_ms;
 use gooseflow_flock::error::OptionExt;
 use gooseflow_flock::error::ResultExt;
 use gooseflow_flock::error::ensure;
@@ -39,6 +42,41 @@ const MAX_LAMBDA_PAYLOAD_BYTES: usize = 16 << 20;
 const MAX_LAMBDA_HEADER_BYTES: usize = 64 << 10;
 const INITIAL_BODY_CAP: usize = 64 << 10;
 const RUNTIME_API_PREFIX: &str = "/2018-06-01/runtime";
+const LAMBDA_CLEANUP_RESERVE_MS: i64 = 2_000;
+
+/// Per-invocation metadata extracted from AWS Lambda Runtime API response headers.
+#[derive(Clone, Debug)]
+pub struct LambdaInvocationContext {
+    pub request_id: String,
+    pub deadline: Option<Instant>,
+}
+
+fn parse_lambda_deadline(raw: &str, now_ms: i64) -> Result<Instant> {
+    let trimmed = raw.trim();
+    ensure!(
+        !trimmed.is_empty() && trimmed.bytes().all(|b| b.is_ascii_digit()),
+        FlockError::new(format!("invalid Lambda-Runtime-Deadline-Ms `{raw}`"))
+    );
+    let deadline_ms = trimmed
+        .parse::<i64>()
+        .or_raise(|| FlockError::new(format!("Lambda-Runtime-Deadline-Ms overflow `{raw}`")))?;
+    let usable_ms = deadline_ms
+        .saturating_sub(now_ms)
+        .saturating_sub(LAMBDA_CLEANUP_RESERVE_MS);
+    ensure!(
+        usable_ms > 0,
+        FlockError::new(format!(
+            "Lambda invocation deadline {deadline_ms} ms leaves no usable time after {LAMBDA_CLEANUP_RESERVE_MS} ms cleanup reserve"
+        ))
+    );
+    Instant::now()
+        .checked_add(Duration::from_millis(usable_ms as u64))
+        .ok_or_raise(|| {
+            FlockError::new(format!(
+                "Lambda-Runtime-Deadline-Ms `{raw}` overflows monotonic clock"
+            ))
+        })
+}
 
 struct HttpResponse {
     status: u16,
@@ -181,8 +219,36 @@ fn http_request(
     read_timeout: Option<Duration>,
 ) -> Result<HttpResponse> {
     let host = validate_runtime_api_host(runtime_api)?;
-    let mut stream = TcpStream::connect(host)
-        .or_raise(|| FlockError::new(format!("connecting to AWS_LAMBDA_RUNTIME_API `{host}`")))?;
+    let addrs: Vec<_> = host
+        .to_socket_addrs()
+        .or_raise(|| FlockError::new(format!("resolving AWS_LAMBDA_RUNTIME_API `{host}`")))?
+        .collect();
+    ensure!(
+        !addrs.is_empty(),
+        FlockError::new(format!(
+            "AWS_LAMBDA_RUNTIME_API `{host}` resolved to no socket addresses"
+        ))
+    );
+    let connect_cap = read_timeout
+        .unwrap_or(Duration::from_secs(30))
+        .min(Duration::from_secs(30));
+    let mut last_err = None;
+    let mut connected = None;
+    for addr in addrs {
+        match TcpStream::connect_timeout(&addr, connect_cap) {
+            Ok(s) => {
+                connected = Some(s);
+                break;
+            }
+            Err(err) => last_err = Some(err),
+        }
+    }
+    let mut stream = connected.ok_or_else(|| {
+        let detail = last_err.map(|e| format!(": {e}")).unwrap_or_default();
+        FlockError::new(format!(
+            "connecting to AWS_LAMBDA_RUNTIME_API `{host}`{detail}"
+        ))
+    })?;
     stream
         .set_write_timeout(Some(Duration::from_secs(30)))
         .or_raise(|| FlockError::new("setting Lambda write timeout"))?;
@@ -350,47 +416,59 @@ pub fn run_lambda_loop(
     max_invocations: Option<usize>,
     handler: impl Fn(&[u8]) -> Result<Value>,
 ) -> Result<()> {
+    run_lambda_loop_with_context(runtime_api, max_invocations, |_ctx, body| handler(body))
+}
+
+/// Runs the AWS Lambda Custom Runtime invocation loop, passing parsed
+/// [`LambdaInvocationContext`] (request ID and deadline with 2s cleanup reserve) to `handler`.
+pub fn run_lambda_loop_with_context(
+    runtime_api: &str,
+    max_invocations: Option<usize>,
+    handler: impl Fn(&LambdaInvocationContext, &[u8]) -> Result<Value>,
+) -> Result<()> {
     let mut handled = 0usize;
     while max_invocations.is_none_or(|cap| handled < cap) {
-        let next_res = (|| -> Result<(String, Vec<u8>)> {
-            let next = http_request(
-                runtime_api,
-                "GET",
-                &format!("{RUNTIME_API_PREFIX}/invocation/next"),
-                &[],
-                None,
-                None,
-            )?;
-            ensure!(
-                next.status == 200,
-                FlockError::new(format!(
-                    "Lambda invocation/next returned HTTP {}",
-                    next.status
-                ))
-            );
-            let req_id_raw = next
-                .headers
-                .get("lambda-runtime-aws-request-id")
-                .ok_or_raise(|| FlockError::new("missing Lambda-Runtime-Aws-Request-Id header"))?;
-            let req_id = validate_request_id(req_id_raw)?.to_owned();
-            Ok((req_id, next.body))
-        })();
-        let (req_id, body) = match next_res {
-            Ok(v) => v,
-            Err(err) => {
-                if handled == 0 {
-                    let _ = post_lambda_error(
-                        runtime_api,
-                        &format!("{RUNTIME_API_PREFIX}/init/error"),
-                        &err,
-                    );
-                }
-                return Err(err);
+        // Once `/invocation/next` is entered, AWS Lambda treats runtime init as complete and
+        // rejects `/runtime/init/error` with HTTP 403, so errors here return directly.
+        let next = http_request(
+            runtime_api,
+            "GET",
+            &format!("{RUNTIME_API_PREFIX}/invocation/next"),
+            &[],
+            None,
+            None,
+        )?;
+        ensure!(
+            next.status == 200,
+            FlockError::new(format!(
+                "Lambda invocation/next returned HTTP {}",
+                next.status
+            ))
+        );
+        let req_id_raw = next
+            .headers
+            .get("lambda-runtime-aws-request-id")
+            .ok_or_raise(|| FlockError::new("missing Lambda-Runtime-Aws-Request-Id header"))?;
+        let req_id = validate_request_id(req_id_raw)?.to_owned();
+        let error_path = format!("{RUNTIME_API_PREFIX}/invocation/{req_id}/error");
+
+        let deadline_res = next
+            .headers
+            .get("lambda-runtime-deadline-ms")
+            .map(|raw| parse_lambda_deadline(raw, current_utc_ms()))
+            .transpose();
+        let outcome = match deadline_res {
+            Ok(deadline) => {
+                let ctx = LambdaInvocationContext {
+                    request_id: req_id.clone(),
+                    deadline,
+                };
+                handler(&ctx, &next.body)
             }
+            Err(err) => Err(err),
         };
 
-        let error_path = format!("{RUNTIME_API_PREFIX}/invocation/{req_id}/error");
-        match handler(&body) {
+        match outcome {
             Ok(output) => {
                 let bytes = serde_json::to_vec(&output)
                     .or_raise(|| FlockError::new("serializing Lambda invocation response"))?;
@@ -429,10 +507,19 @@ pub fn run_lambda_loop(
 /// Parses an AWS Lambda event payload into an [`OptimizeRunRequest`] and runs
 /// `execute_optimize_run`.
 pub fn handle_lambda_event(raw_event: &[u8]) -> Result<Value> {
+    handle_lambda_event_with_context(None, raw_event)
+}
+
+/// Parses an AWS Lambda event payload with optional [`LambdaInvocationContext`] (request ID +
+/// invocation deadline) and runs `execute_optimize_run`.
+pub fn handle_lambda_event_with_context(
+    ctx: Option<&LambdaInvocationContext>,
+    raw_event: &[u8],
+) -> Result<Value> {
     let trimmed = std::str::from_utf8(raw_event)
         .or_raise(|| FlockError::new("Lambda event payload is not valid UTF-8"))?
         .trim();
-    let req: OptimizeRunRequest = if trimmed.is_empty() {
+    let mut req: OptimizeRunRequest = if trimmed.is_empty() {
         OptimizeRunRequest::default()
     } else {
         let val: Value = serde_json::from_str(trimmed)
@@ -459,6 +546,9 @@ pub fn handle_lambda_event(raw_event: &[u8]) -> Result<Value> {
                 .or_raise(|| FlockError::new("invalid Auto-Optimize Lambda event fields"))?
         }
     };
+    if let Some(c) = ctx {
+        req.deadline = c.deadline;
+    }
     let report = execute_optimize_run(&req)?;
     serde_json::to_value(report).or_raise(|| FlockError::new("serializing optimize report JSON"))
 }
@@ -466,5 +556,7 @@ pub fn handle_lambda_event(raw_event: &[u8]) -> Result<Value> {
 /// Entrypoint for AWS Lambda Custom Runtime (`provided.al2023`).
 pub fn run_lambda_runtime(runtime_api: &str, max_invocations: Option<usize>) -> Result<()> {
     validate_runtime_api_host(runtime_api)?;
-    run_lambda_loop(runtime_api, max_invocations, handle_lambda_event)
+    run_lambda_loop_with_context(runtime_api, max_invocations, |ctx, raw| {
+        handle_lambda_event_with_context(Some(ctx), raw)
+    })
 }

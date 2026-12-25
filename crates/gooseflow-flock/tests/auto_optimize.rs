@@ -279,3 +279,48 @@ fn warehouse_evaluate_health_validates_upfront_and_reads_metadata_only() {
         AutoOptimizeDecision::NoOp { .. }
     ));
 }
+
+#[test]
+fn v2_zero_puffin_watermark_does_not_mask_delete_files_and_recluster_always_delegates() {
+    let policy = AutoOptimizePolicy {
+        small_file_threshold: 10,
+        puffin_dv_file_threshold: 3,
+        delete_row_ratio_bps: 2_000,
+        unclustered_bytes_threshold: 100 << 20,
+        in_place_memory_budget_bytes: 256 << 20,
+        min_snapshots_to_keep: 1,
+        max_snapshot_age_ms: 10_000,
+    };
+    // v2 table where a writer emitted `"goose.puffin_dv_files": "0"` while 5 v2 delete files exist.
+    let v2_meta = base_meta(
+        vec![snap(
+            1,
+            None,
+            1,
+            99_000,
+            json!({
+                "operation": "replace",
+                "total-delete-files": "5",
+                "total-position-deletes": "50",
+                "total-records": "1000",
+                HEALTH_PUFFIN_DV_FILES_PROP: "0",
+                HEALTH_UNCLUSTERED_BYTES_PROP: (150u64 << 20).to_string()
+            }),
+        )],
+        Some(1),
+        1,
+        None,
+    );
+    let h = evaluate_table_health_json(&v2_meta, 100_000, &policy).unwrap();
+    assert_eq!(
+        h.puffin_dv_files, 5,
+        "v2 total-delete-files must not be masked by goose.puffin_dv_files=0"
+    );
+    // Unclustered bytes (150 MiB) >= threshold (100 MiB) MUST delegate even when <= budget (256
+    // MiB) because unsorted in-place binpack never reduces unclustered_bytes.
+    assert!(matches!(
+        plan_auto_optimize("lake.public.orders", &h, &policy).unwrap(),
+        AutoOptimizeDecision::DelegateRecluster { unclustered_bytes, .. }
+            if unclustered_bytes == (150 << 20)
+    ));
+}

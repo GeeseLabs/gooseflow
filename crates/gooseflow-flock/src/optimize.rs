@@ -17,11 +17,14 @@
 use std::collections::BTreeMap;
 
 use goose_iceberg_catalog::S3CasError;
+use goose_iceberg_catalog::WriteOrigin;
 use goose_iceberg_catalog::retention::RetentionPolicy;
 use goose_iceberg_spec::TableMetadata;
 use serde::Deserialize;
 use serde::Serialize;
 use serde_json::Value;
+use sha2::Digest;
+use sha2::Sha256;
 
 use crate::error::FlockError;
 use crate::error::Result;
@@ -271,9 +274,15 @@ pub fn evaluate_table_health(
         small.is_some() || dv.is_some() || unclustered.is_some() || ratio.is_some();
     health.small_data_files = small.unwrap_or(0);
     health.unclustered_bytes = unclustered.unwrap_or(0);
-    health.puffin_dv_files = match dv {
-        Some(n) => n,
-        None => summary_u64(summary, "total-delete-files")?.unwrap_or(0),
+    let total_del = summary_u64(summary, "total-delete-files")?.unwrap_or(0);
+    health.puffin_dv_files = if table.format() < 3 {
+        dv.unwrap_or(0).max(total_del)
+    } else {
+        match dv {
+            Some(0) if total_del > 0 => total_del,
+            Some(n) => n,
+            None => total_del,
+        }
     };
     health.delete_row_ratio_bps = match ratio {
         Some(bps) => bps,
@@ -343,7 +352,7 @@ pub fn plan_auto_optimize(
             health: health.clone(),
         });
     }
-    if needs_recluster && health.unclustered_bytes > policy.in_place_memory_budget_bytes {
+    if needs_recluster {
         return Ok(AutoOptimizeDecision::DelegateRecluster {
             sql: format!("OPTIMIZE TABLE {}", quote_sql_relation(&table)),
             table,
@@ -353,15 +362,11 @@ pub fn plan_auto_optimize(
             health: health.clone(),
         });
     }
-    if needs_small || needs_dv || needs_ratio || needs_recluster {
+    if needs_small || needs_dv || needs_ratio {
         return Ok(AutoOptimizeDecision::InPlaceMaintain {
             table,
             triggers,
-            estimated_bytes: if needs_recluster {
-                health.unclustered_bytes
-            } else {
-                0
-            },
+            estimated_bytes: 0,
             expirable_snapshot_ids: health.expirable_snapshot_ids.clone(),
             health: health.clone(),
         });
@@ -371,6 +376,48 @@ pub fn plan_auto_optimize(
         expire_snapshot_ids: health.expirable_snapshot_ids.clone(),
         health: health.clone(),
     })
+}
+
+/// Derives a collision-resistant, fixed-length (`<= 88` chars) idempotency key for a delegated
+/// `OPTIMIZE TABLE` job from length-prefixed `(table, snapshot_id, origin)`.
+///
+/// The key intentionally excludes per-invocation request IDs so Lambda retries for the same
+/// snapshot deduplicate cleanly without double-running `OPTIMIZE TABLE`.
+pub fn optimize_idempotency_key(
+    table: &str,
+    snapshot_id: Option<i64>,
+    origin: Option<&WriteOrigin>,
+) -> String {
+    let snap = snapshot_id.map_or_else(|| "none".to_owned(), |id| id.to_string());
+    let origin_tag = match origin {
+        None => "default".to_owned(),
+        Some(WriteOrigin::Adhoc) => "adhoc".to_owned(),
+        Some(WriteOrigin::Override) => "override".to_owned(),
+        Some(WriteOrigin::Managed(owner)) => format!("managed:{owner}"),
+    };
+    let mut hasher = Sha256::new();
+    for part in [table.as_bytes(), snap.as_bytes(), origin_tag.as_bytes()] {
+        hasher.update((part.len() as u64).to_le_bytes());
+        hasher.update(part);
+    }
+    let digest = hasher.finalize();
+    let mut hex32 = String::with_capacity(32);
+    for b in &digest[..16] {
+        use std::fmt::Write as _;
+        let _ = write!(&mut hex32, "{b:02x}");
+    }
+    let prefix: String = table
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.') {
+                c
+            } else {
+                '_'
+            }
+        })
+        .take(48)
+        .collect();
+    format!("gf-opt:{prefix}:{hex32}")
 }
 
 impl S3CasWarehouse {

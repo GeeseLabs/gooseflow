@@ -17,6 +17,7 @@
 
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;
+use std::time::Instant;
 
 use goose_iceberg_catalog::CommitOptions;
 use goose_iceberg_catalog::MANAGED_BY_GOOSEFLOW;
@@ -433,6 +434,21 @@ pub fn dispatch_recluster_with_origin(
     limits: JobLimits,
     origin: Option<&WriteOrigin>,
 ) -> Result<FlockJobRecord> {
+    dispatch_recluster_with_options(executor, table, sql, limits, origin, None, None)
+}
+
+/// Validates and dispatches a heavy `OPTIMIZE TABLE` job over Flock `/api/v1/jobs` with
+/// optional [`WriteOrigin`], deterministic `idempotency_key`, and wall-clock `deadline`
+/// (cancelling the remote job on timeout).
+pub fn dispatch_recluster_with_options(
+    executor: &impl FlockExecutor,
+    table: &str,
+    sql: &str,
+    limits: JobLimits,
+    origin: Option<&WriteOrigin>,
+    idempotency_key: Option<String>,
+    deadline: Option<Instant>,
+) -> Result<FlockJobRecord> {
     ensure!(
         !sql.chars()
             .any(|c| c.is_control() || matches!(c, '\u{2028}' | '\u{2029}'))
@@ -470,12 +486,16 @@ pub fn dispatch_recluster_with_origin(
     let write_origin = origin.map_or_else(crate::client::gooseflow_origin, |o| {
         Some(crate::client::ManagedOrigin::from_write_origin(o))
     });
-    let job = executor.submit_and_wait(&FlockJobRequest {
-        write_origin,
-        sql: format!("OPTIMIZE TABLE {expected_quoted}"),
-        limits,
-        ..Default::default()
-    })?;
+    let job = executor.submit_and_wait_with_deadline(
+        &FlockJobRequest {
+            write_origin,
+            sql: format!("OPTIMIZE TABLE {expected_quoted}"),
+            limits,
+            idempotency_key,
+            ..Default::default()
+        },
+        deadline,
+    )?;
     ensure!(
         job.state == FlockJobState::Succeeded,
         FlockError::new(format!(
@@ -507,15 +527,13 @@ fn prune_expired_metadata(
         .flatten()
         .filter_map(|s| s.get("snapshot-id").and_then(Value::as_i64))
         .collect();
-    if let Some(log) = root.get_mut("snapshot-log").and_then(Value::as_array_mut)
-        && let Some(last_bad) = log.iter().rposition(|entry| {
+    if let Some(log) = root.get_mut("snapshot-log").and_then(Value::as_array_mut) {
+        log.retain(|entry| {
             entry
                 .get("snapshot-id")
                 .and_then(Value::as_i64)
-                .is_none_or(|id| !remaining.contains(&id))
-        })
-    {
-        log.drain(..=last_bad);
+                .is_some_and(|id| remaining.contains(&id))
+        });
     }
     for key in ["statistics", "partition-statistics"] {
         if let Some(stats) = root.get_mut(key).and_then(Value::as_array_mut) {
@@ -574,6 +592,20 @@ impl S3CasWarehouse {
         origin: Option<&WriteOrigin>,
         max_retries: usize,
     ) -> Result<ExpireMaintainOutcome> {
+        self.expire_snapshots_maintain_until(table, policy, now_ms, origin, max_retries, None)
+    }
+
+    /// Deadline-bounded variant of [`Self::expire_snapshots_maintain`] that fails closed before
+    /// starting or committing an OCC attempt once `deadline` has elapsed.
+    pub fn expire_snapshots_maintain_until(
+        &self,
+        table: &str,
+        policy: &AutoOptimizePolicy,
+        now_ms: i64,
+        origin: Option<&WriteOrigin>,
+        max_retries: usize,
+        deadline: Option<Instant>,
+    ) -> Result<ExpireMaintainOutcome> {
         policy.validate()?;
         ensure!(
             now_ms >= 0,
@@ -585,6 +617,11 @@ impl S3CasWarehouse {
         let options = CommitOptions::new().with_write_origin(write_origin.clone());
 
         for attempt in 0..=max_retries {
+            if deadline.is_some_and(|dl| Instant::now() >= dl) {
+                bail!(FlockError::new(format!(
+                    "MAINTAIN snapshot expiration deadline expired for `{table}` ({ident})"
+                )));
+            }
             let loaded = self.catalog().load_table(&ident).map_err(|e| {
                 FlockError::new(format!(
                     "loading iceberg-s3 table `{table}` ({ident}) for expiration: {e:#}"
@@ -621,6 +658,11 @@ impl S3CasWarehouse {
                 ))
             })?;
             verify_maintain_transition(&loaded.metadata, &validated)?;
+            if deadline.is_some_and(|dl| Instant::now() >= dl) {
+                bail!(FlockError::new(format!(
+                    "MAINTAIN snapshot expiration deadline expired before commit for `{table}` ({ident})"
+                )));
+            }
 
             match self
                 .catalog()

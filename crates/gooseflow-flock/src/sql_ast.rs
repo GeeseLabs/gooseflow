@@ -366,6 +366,7 @@ pub enum SetExpr {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SelectCore {
     pub distinct: bool,
+    pub distinct_on: Vec<Expr>,
     pub select_list_start: usize,
     pub select_list_end: usize,
     pub items: Vec<SelectItem>,
@@ -407,6 +408,7 @@ pub enum TableFactor {
         alias: Option<String>,
         alias_span: Option<Span>,
         full_span: Span,
+        has_time_travel: bool,
     },
     Subquery {
         query: Box<Query>,
@@ -582,6 +584,14 @@ fn is_reserved_sql_ident_kw(ident: &str) -> bool {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WindowSpec {
+    pub partition_by: Vec<Expr>,
+    pub order_by: Vec<Expr>,
+    /// `true` when `OVER` referenced a named window or frame clauses not fully parsed into AST.
+    pub has_unparsed_clauses: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Expr {
     Ident(Vec<String>),
     Literal,
@@ -597,9 +607,16 @@ pub enum Expr {
     Function {
         name: String,
         args: Vec<FuncArg>,
+        order_by: Vec<Expr>,
         distinct: bool,
         filter: Option<Box<Expr>>,
         over: bool,
+        window_spec: Option<WindowSpec>,
+    },
+    Like {
+        expr: Box<Expr>,
+        pattern: Box<Expr>,
+        escape: Option<Box<Expr>>,
     },
     Case {
         operand: Option<Box<Expr>>,
@@ -782,14 +799,28 @@ impl Expr {
                 left.contains_window() || right.contains_window()
             }
             Self::Function {
-                args, filter, over, ..
+                args,
+                order_by,
+                filter,
+                over,
+                ..
             } => {
                 *over
                     || filter.as_deref().is_some_and(Self::contains_window)
+                    || order_by.iter().any(Self::contains_window)
                     || args.iter().any(|a| match a {
                         FuncArg::Wildcard => false,
                         FuncArg::Expr(e) => e.contains_window(),
                     })
+            }
+            Self::Like {
+                expr,
+                pattern,
+                escape,
+            } => {
+                expr.contains_window()
+                    || pattern.contains_window()
+                    || escape.as_deref().is_some_and(Self::contains_window)
             }
             Self::Case {
                 operand,
@@ -823,12 +854,32 @@ impl Expr {
             Self::BinaryOp { left, right, .. } | Self::IsDistinctFrom { left, right } => {
                 left.contains_subquery() || right.contains_subquery()
             }
-            Self::Function { args, filter, .. } => {
+            Self::Function {
+                args,
+                order_by,
+                filter,
+                window_spec,
+                ..
+            } => {
                 filter.as_deref().is_some_and(Self::contains_subquery)
+                    || order_by.iter().any(Self::contains_subquery)
+                    || window_spec.as_ref().is_some_and(|w| {
+                        w.partition_by.iter().any(Self::contains_subquery)
+                            || w.order_by.iter().any(Self::contains_subquery)
+                    })
                     || args.iter().any(|a| match a {
                         FuncArg::Wildcard => false,
                         FuncArg::Expr(e) => e.contains_subquery(),
                     })
+            }
+            Self::Like {
+                expr,
+                pattern,
+                escape,
+            } => {
+                expr.contains_subquery()
+                    || pattern.contains_subquery()
+                    || escape.as_deref().is_some_and(Self::contains_subquery)
             }
             Self::Case {
                 operand,
@@ -863,14 +914,33 @@ impl Expr {
                 left.contains_volatile() || right.contains_volatile()
             }
             Self::Function {
-                name, args, filter, ..
+                name,
+                args,
+                order_by,
+                filter,
+                window_spec,
+                ..
             } => {
                 is_volatile_function(name)
                     || filter.as_deref().is_some_and(Self::contains_volatile)
+                    || order_by.iter().any(Self::contains_volatile)
+                    || window_spec.as_ref().is_some_and(|w| {
+                        w.partition_by.iter().any(Self::contains_volatile)
+                            || w.order_by.iter().any(Self::contains_volatile)
+                    })
                     || args.iter().any(|a| match a {
                         FuncArg::Wildcard => false,
                         FuncArg::Expr(e) => e.contains_volatile(),
                     })
+            }
+            Self::Like {
+                expr,
+                pattern,
+                escape,
+            } => {
+                expr.contains_volatile()
+                    || pattern.contains_volatile()
+                    || escape.as_deref().is_some_and(Self::contains_volatile)
             }
             Self::Case {
                 operand,
@@ -905,12 +975,32 @@ impl Expr {
             Self::BinaryOp { left, right, .. } | Self::IsDistinctFrom { left, right } => {
                 left.contains_float_expr() || right.contains_float_expr()
             }
-            Self::Function { args, filter, .. } => {
+            Self::Function {
+                args,
+                order_by,
+                filter,
+                window_spec,
+                ..
+            } => {
                 filter.as_deref().is_some_and(Self::contains_float_expr)
+                    || order_by.iter().any(Self::contains_float_expr)
+                    || window_spec.as_ref().is_some_and(|w| {
+                        w.partition_by.iter().any(Self::contains_float_expr)
+                            || w.order_by.iter().any(Self::contains_float_expr)
+                    })
                     || args.iter().any(|a| match a {
                         FuncArg::Wildcard => false,
                         FuncArg::Expr(e) => e.contains_float_expr(),
                     })
+            }
+            Self::Like {
+                expr,
+                pattern,
+                escape,
+            } => {
+                expr.contains_float_expr()
+                    || pattern.contains_float_expr()
+                    || escape.as_deref().is_some_and(Self::contains_float_expr)
             }
             Self::Case {
                 operand,
@@ -949,18 +1039,34 @@ impl Expr {
             Self::Function {
                 name,
                 args,
+                order_by,
                 filter,
                 over,
+                window_spec,
                 ..
             } => {
                 if !*over && is_aggregate_name(name) {
                     return true;
                 }
                 filter.as_deref().is_some_and(Self::contains_any_aggregate)
+                    || order_by.iter().any(Self::contains_any_aggregate)
+                    || window_spec.as_ref().is_some_and(|w| {
+                        w.partition_by.iter().any(Self::contains_any_aggregate)
+                            || w.order_by.iter().any(Self::contains_any_aggregate)
+                    })
                     || args.iter().any(|a| match a {
                         FuncArg::Wildcard => false,
                         FuncArg::Expr(e) => e.contains_any_aggregate(),
                     })
+            }
+            Self::Like {
+                expr,
+                pattern,
+                escape,
+            } => {
+                expr.contains_any_aggregate()
+                    || pattern.contains_any_aggregate()
+                    || escape.as_deref().is_some_and(Self::contains_any_aggregate)
             }
             Self::Case {
                 operand,
@@ -1005,9 +1111,11 @@ impl Expr {
             Self::Function {
                 name,
                 args,
+                order_by,
                 distinct,
                 filter,
                 over,
+                ..
             } => {
                 if *over {
                     return Err(
@@ -1032,6 +1140,16 @@ impl Expr {
                             "{upper}(...) FILTER (...) degrades to FULL refresh"
                         ));
                     }
+                    for e in order_by {
+                        if e.contains_any_aggregate() {
+                            return Err("nested aggregates degrade to FULL refresh".into());
+                        }
+                        if e.contains_subquery() {
+                            return Err(
+                                "subqueries inside aggregates degrade to FULL refresh".into()
+                            );
+                        }
+                    }
                     for arg in args {
                         if let FuncArg::Expr(e) = arg {
                             if e.contains_any_aggregate() {
@@ -1049,10 +1167,25 @@ impl Expr {
                 if let Some(f) = filter {
                     f.check_only_linear_aggregates()?;
                 }
+                for e in order_by {
+                    e.check_only_linear_aggregates()?;
+                }
                 for arg in args {
                     if let FuncArg::Expr(e) = arg {
                         e.check_only_linear_aggregates()?;
                     }
+                }
+                Ok(())
+            }
+            Self::Like {
+                expr,
+                pattern,
+                escape,
+            } => {
+                expr.check_only_linear_aggregates()?;
+                pattern.check_only_linear_aggregates()?;
+                if let Some(esc) = escape {
+                    esc.check_only_linear_aggregates()?;
                 }
                 Ok(())
             }
@@ -1091,7 +1224,7 @@ impl Expr {
         }
     }
 
-    fn output_column_name(&self) -> Option<&str> {
+    pub(crate) fn output_column_name(&self) -> Option<&str> {
         match self {
             Self::Ident(parts) => parts.last().map(String::as_str),
             Self::Nested(inner) => inner.output_column_name(),
@@ -1361,12 +1494,13 @@ impl<'a> Parser<'a> {
         let start = self.cur_start();
         self.expect_kw("SELECT")?;
         let mut distinct = false;
+        let mut distinct_on = Vec::new();
         if self.eat_kw("DISTINCT") {
             distinct = true;
             if self.eat_kw("ON") {
                 self.expect_sym("(")?;
                 loop {
-                    let _ = self.parse_expr()?;
+                    distinct_on.push(self.parse_expr()?);
                     if !self.eat_sym(",") {
                         break;
                     }
@@ -1497,6 +1631,7 @@ impl<'a> Parser<'a> {
         let end = self.prev_end();
         Ok(SelectCore {
             distinct,
+            distinct_on,
             select_list_start,
             select_list_end,
             items,
@@ -1668,10 +1803,12 @@ impl<'a> Parser<'a> {
         let name = parts.join(".");
 
         // Optional `VERSION AS OF <expr>` or `TIMESTAMP AS OF <expr>`
+        let mut has_time_travel = false;
         if (self.is_kw("VERSION") || self.is_kw("TIMESTAMP"))
             && self.peek_at(1).is_some_and(|t| t.is_kw("AS"))
             && self.peek_at(2).is_some_and(|t| t.is_kw("OF"))
         {
+            has_time_travel = true;
             self.pos += 3;
             let _ = self.parse_primary()?;
         }
@@ -1700,6 +1837,7 @@ impl<'a> Parser<'a> {
                 start: name_start,
                 end: full_end,
             },
+            has_time_travel,
         })
     }
 
@@ -1861,14 +1999,16 @@ impl<'a> Parser<'a> {
                 continue;
             }
             if self.eat_kw("LIKE") || self.eat_kw("ILIKE") {
-                let right = self.parse_additive()?;
-                if self.eat_kw("ESCAPE") {
-                    let _ = self.parse_additive()?;
-                }
-                expr = Expr::BinaryOp {
-                    op: BinaryOp::Like,
-                    left: Box::new(expr),
-                    right: Box::new(right),
+                let pattern = self.parse_additive()?;
+                let escape = if self.eat_kw("ESCAPE") {
+                    Some(Box::new(self.parse_additive()?))
+                } else {
+                    None
+                };
+                expr = Expr::Like {
+                    expr: Box::new(expr),
+                    pattern: Box::new(pattern),
+                    escape,
                 };
                 continue;
             }
@@ -2056,9 +2196,11 @@ impl<'a> Parser<'a> {
             return Ok(Expr::Function {
                 name: "EXTRACT".to_owned(),
                 args: vec![FuncArg::Expr(expr)],
+                order_by: Vec::new(),
                 distinct: false,
                 filter: None,
                 over: false,
+                window_spec: None,
             });
         }
         if self.eat_sym("(") {
@@ -2119,6 +2261,7 @@ impl<'a> Parser<'a> {
                 if self.eat_sym("(") {
                     let mut distinct = false;
                     let mut args = Vec::new();
+                    let mut order_by = Vec::new();
                     if !self.is_sym(")") {
                         if self.eat_kw("DISTINCT") {
                             distinct = true;
@@ -2134,8 +2277,15 @@ impl<'a> Parser<'a> {
                             if self.eat_kw("ORDER") {
                                 self.expect_kw("BY")?;
                                 loop {
-                                    let _ = self.parse_expr()?;
+                                    order_by.push(self.parse_expr()?);
                                     let _ = self.eat_kw("ASC") || self.eat_kw("DESC");
+                                    if self.eat_kw("NULLS")
+                                        && !(self.eat_kw("FIRST") || self.eat_kw("LAST"))
+                                    {
+                                        bail!(FlockError::new(
+                                            "expected FIRST or LAST after NULLS"
+                                        ));
+                                    }
                                     if !self.eat_sym(",") {
                                         break;
                                     }
@@ -2157,21 +2307,86 @@ impl<'a> Parser<'a> {
                     }
 
                     let mut over = false;
+                    let mut window_spec = None;
                     if self.eat_kw("OVER") {
                         over = true;
                         if self.eat_sym("(") {
-                            self.skip_balanced_parens_inner()?;
+                            let paren_start = self.pos;
+                            let parsed_spec: Result<WindowSpec> = (|| {
+                                let mut partition_by = Vec::new();
+                                let mut win_order_by = Vec::new();
+                                if self.is_kw("PARTITION")
+                                    && self.peek_at(1).is_some_and(|t| t.is_kw("BY"))
+                                {
+                                    self.pos += 2;
+                                    loop {
+                                        partition_by.push(self.parse_expr()?);
+                                        if !self.eat_sym(",") {
+                                            break;
+                                        }
+                                    }
+                                }
+                                if self.is_kw("ORDER")
+                                    && self.peek_at(1).is_some_and(|t| t.is_kw("BY"))
+                                {
+                                    self.pos += 2;
+                                    loop {
+                                        win_order_by.push(self.parse_expr()?);
+                                        let _ = self.eat_kw("ASC") || self.eat_kw("DESC");
+                                        if self.eat_kw("NULLS")
+                                            && !(self.eat_kw("FIRST") || self.eat_kw("LAST"))
+                                        {
+                                            bail!(FlockError::new(
+                                                "expected FIRST or LAST after NULLS"
+                                            ));
+                                        }
+                                        if !self.eat_sym(",") {
+                                            break;
+                                        }
+                                    }
+                                }
+                                let has_unparsed_clauses = if self.eat_sym(")") {
+                                    false
+                                } else {
+                                    self.skip_balanced_parens_inner()?;
+                                    true
+                                };
+                                Ok(WindowSpec {
+                                    partition_by,
+                                    order_by: win_order_by,
+                                    has_unparsed_clauses,
+                                })
+                            })();
+                            window_spec = Some(match parsed_spec {
+                                Ok(spec) => spec,
+                                Err(_) => {
+                                    self.pos = paren_start;
+                                    self.skip_balanced_parens_inner()?;
+                                    WindowSpec {
+                                        partition_by: Vec::new(),
+                                        order_by: Vec::new(),
+                                        has_unparsed_clauses: true,
+                                    }
+                                }
+                            });
                         } else {
                             let _win_name = self.parse_ident_text()?;
+                            window_spec = Some(WindowSpec {
+                                partition_by: Vec::new(),
+                                order_by: Vec::new(),
+                                has_unparsed_clauses: true,
+                            });
                         }
                     }
 
                     return Ok(Expr::Function {
                         name: first,
                         args,
+                        order_by,
                         distinct,
                         filter,
                         over,
+                        window_spec,
                     });
                 }
 
@@ -2444,6 +2659,9 @@ fn collect_query_sources(
 fn collect_set_expr_sources(expr: &SetExpr, cte_names: &[String], out: &mut Vec<SourceReference>) {
     match expr {
         SetExpr::Select(sel) => {
+            for e in &sel.distinct_on {
+                collect_expr_sources(e, cte_names, out);
+            }
             for item in &sel.items {
                 if let SelectItem::Expr { expr, .. } = item {
                     collect_expr_sources(expr, cte_names, out);
@@ -2490,14 +2708,39 @@ fn collect_expr_sources(expr: &Expr, cte_names: &[String], out: &mut Vec<SourceR
             collect_expr_sources(left, cte_names, out);
             collect_expr_sources(right, cte_names, out);
         }
-        Expr::Function { args, filter, .. } => {
+        Expr::Function {
+            args,
+            order_by,
+            filter,
+            window_spec,
+            ..
+        } => {
             for arg in args {
                 if let FuncArg::Expr(e) = arg {
                     collect_expr_sources(e, cte_names, out);
                 }
             }
+            for e in order_by {
+                collect_expr_sources(e, cte_names, out);
+            }
             if let Some(f) = filter {
                 collect_expr_sources(f, cte_names, out);
+            }
+            if let Some(w) = window_spec {
+                for e in w.partition_by.iter().chain(&w.order_by) {
+                    collect_expr_sources(e, cte_names, out);
+                }
+            }
+        }
+        Expr::Like {
+            expr,
+            pattern,
+            escape,
+        } => {
+            collect_expr_sources(expr, cte_names, out);
+            collect_expr_sources(pattern, cte_names, out);
+            if let Some(esc) = escape {
+                collect_expr_sources(esc, cte_names, out);
             }
         }
         Expr::Case {
@@ -3093,6 +3336,9 @@ fn collect_set_expr_edits(
                     edits.push((sel.select_list_end, sel.select_list_end, expr_sql));
                 }
             }
+            for e in &sel.distinct_on {
+                collect_expr_edits(e, table_rewrites, cte_names, edits);
+            }
             for item in &sel.items {
                 if let SelectItem::Expr { expr, .. } = item {
                     collect_expr_edits(expr, table_rewrites, cte_names, edits);
@@ -3144,14 +3390,39 @@ fn collect_expr_edits(
             collect_expr_edits(left, table_rewrites, cte_names, edits);
             collect_expr_edits(right, table_rewrites, cte_names, edits);
         }
-        Expr::Function { args, filter, .. } => {
+        Expr::Function {
+            args,
+            order_by,
+            filter,
+            window_spec,
+            ..
+        } => {
             for arg in args {
                 if let FuncArg::Expr(e) = arg {
                     collect_expr_edits(e, table_rewrites, cte_names, edits);
                 }
             }
+            for e in order_by {
+                collect_expr_edits(e, table_rewrites, cte_names, edits);
+            }
             if let Some(f) = filter {
                 collect_expr_edits(f, table_rewrites, cte_names, edits);
+            }
+            if let Some(w) = window_spec {
+                for e in w.partition_by.iter().chain(&w.order_by) {
+                    collect_expr_edits(e, table_rewrites, cte_names, edits);
+                }
+            }
+        }
+        Expr::Like {
+            expr,
+            pattern,
+            escape,
+        } => {
+            collect_expr_edits(expr, table_rewrites, cte_names, edits);
+            collect_expr_edits(pattern, table_rewrites, cte_names, edits);
+            if let Some(esc) = escape {
+                collect_expr_edits(esc, table_rewrites, cte_names, edits);
             }
         }
         Expr::Case {
@@ -3416,6 +3687,7 @@ pub fn build_algebraic_pure_append_aggregate_publish_sql(
             distinct: false,
             filter: None,
             over: false,
+            ..
         } = expr
             && args.len() == 1
         {

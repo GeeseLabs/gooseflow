@@ -571,6 +571,10 @@ pub fn parse_flow_table(statement: &str) -> Result<FlowTableModel> {
                 });
             }
             "FRESHNESS" => {
+                ensure!(
+                    freshness.is_none(),
+                    FlockError::new(format!("duplicate FRESHNESS clause on flow table `{name}`"))
+                );
                 pos += 1;
                 expect_token(&tokens, &mut pos, "=")?;
                 let raw = tokens

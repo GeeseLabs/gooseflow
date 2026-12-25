@@ -17,11 +17,14 @@
 use std::collections::BTreeMap;
 
 use goose_iceberg_catalog::S3CasError;
+use goose_iceberg_catalog::WriteOrigin;
 use goose_iceberg_catalog::retention::RetentionPolicy;
 use goose_iceberg_spec::TableMetadata;
 use serde::Deserialize;
 use serde::Serialize;
 use serde_json::Value;
+use sha2::Digest;
+use sha2::Sha256;
 
 use crate::error::FlockError;
 use crate::error::Result;
@@ -373,6 +376,48 @@ pub fn plan_auto_optimize(
         expire_snapshot_ids: health.expirable_snapshot_ids.clone(),
         health: health.clone(),
     })
+}
+
+/// Derives a collision-resistant, fixed-length (`<= 88` chars) idempotency key for a delegated
+/// `OPTIMIZE TABLE` job from length-prefixed `(table, snapshot_id, origin)`.
+///
+/// The key intentionally excludes per-invocation request IDs so Lambda retries for the same
+/// snapshot deduplicate cleanly without double-running `OPTIMIZE TABLE`.
+pub fn optimize_idempotency_key(
+    table: &str,
+    snapshot_id: Option<i64>,
+    origin: Option<&WriteOrigin>,
+) -> String {
+    let snap = snapshot_id.map_or_else(|| "none".to_owned(), |id| id.to_string());
+    let origin_tag = match origin {
+        None => "default".to_owned(),
+        Some(WriteOrigin::Adhoc) => "adhoc".to_owned(),
+        Some(WriteOrigin::Override) => "override".to_owned(),
+        Some(WriteOrigin::Managed(owner)) => format!("managed:{owner}"),
+    };
+    let mut hasher = Sha256::new();
+    for part in [table.as_bytes(), snap.as_bytes(), origin_tag.as_bytes()] {
+        hasher.update((part.len() as u64).to_le_bytes());
+        hasher.update(part);
+    }
+    let digest = hasher.finalize();
+    let mut hex32 = String::with_capacity(32);
+    for b in &digest[..16] {
+        use std::fmt::Write as _;
+        let _ = write!(&mut hex32, "{b:02x}");
+    }
+    let prefix: String = table
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.') {
+                c
+            } else {
+                '_'
+            }
+        })
+        .take(48)
+        .collect();
+    format!("gf-opt:{prefix}:{hex32}")
 }
 
 impl S3CasWarehouse {

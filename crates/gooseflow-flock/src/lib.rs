@@ -116,6 +116,7 @@ pub use optimize::OptimizeTrigger;
 pub use optimize::TableHealth;
 pub use optimize::evaluate_table_health;
 pub use optimize::evaluate_table_health_json;
+pub use optimize::optimize_idempotency_key;
 pub use optimize::parse_ratio_to_bps;
 pub use optimize::plan_auto_optimize;
 pub use partition_diff::DEFAULT_MAX_AFFECTED_PARTITIONS;

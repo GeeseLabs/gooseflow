@@ -41,6 +41,7 @@ use gooseflow_flock::loader::goosefile_compute_connection;
 use gooseflow_flock::loader::parse_workspace;
 use gooseflow_flock::loader::resolve_flock_connection;
 use gooseflow_flock::loader::warehouse_from_spec;
+use gooseflow_flock::optimize_idempotency_key;
 use gooseflow_flock::plan_auto_optimize;
 use gooseflow_flock::sql_ast::quote_sql_relation;
 use gooseflow_flock::verify_metadata_write_ownership;
@@ -111,9 +112,6 @@ pub struct OptimizeRunRequest {
     /// `Lambda-Runtime-Deadline-Ms`).
     #[serde(skip)]
     pub deadline: Option<Instant>,
-    /// Optional caller request ID used to derive deterministic delegation idempotency keys.
-    #[serde(skip)]
-    pub request_id: Option<String>,
 }
 
 impl Default for OptimizeRunRequest {
@@ -133,33 +131,8 @@ impl Default for OptimizeRunRequest {
             timeout_ms: None,
             now_ms: None,
             deadline: None,
-            request_id: None,
         }
     }
-}
-
-fn optimize_idempotency_key(
-    table: &str,
-    snapshot_id: Option<i64>,
-    request_id: Option<&str>,
-) -> String {
-    let snap = snapshot_id.map_or_else(|| "none".to_owned(), |id| id.to_string());
-    let base = match request_id {
-        Some(rid) => format!("gf-opt:{rid}:{table}:{snap}"),
-        None => format!("gf-opt:{table}:{snap}"),
-    };
-    let clean: String = base
-        .chars()
-        .map(|c| {
-            if c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | ':' | '.') {
-                c
-            } else {
-                '_'
-            }
-        })
-        .take(128)
-        .collect();
-    clean
 }
 
 /// Per-table execution summary emitted by `execute_optimize_run`.
@@ -323,9 +296,10 @@ pub fn execute_optimize_run(req: &OptimizeRunRequest) -> Result<OptimizeRunRepor
         });
     }
 
+    let mut deferred_client_err: Option<String> = None;
     let client = if needs_client || may_delegate {
         let compute_conn = goosefile_compute_connection(&spec);
-        let resolved_opt = resolve_flock_connection(&FlockConnectionRequest {
+        let resolve_res = resolve_flock_connection(&FlockConnectionRequest {
             explicit_endpoint: req.endpoint.as_deref(),
             explicit_connection: req.connection.as_deref(),
             goosefile_compute: compute_conn.as_deref(),
@@ -333,8 +307,8 @@ pub fn execute_optimize_run(req: &OptimizeRunRequest) -> Result<OptimizeRunRepor
             explicit_token_env: req.token_env.as_deref(),
             explicit_timeout_ms: req.timeout_ms,
             allow_default_connection: true,
-        })?;
-        match resolved_opt {
+        })
+        .and_then(|resolved_opt| match resolved_opt {
             Some(resolved) => {
                 let mut cfg = FlockClientConfig::new(resolved.endpoint);
                 if let Some(ms) = resolved.timeout_ms {
@@ -343,18 +317,30 @@ pub fn execute_optimize_run(req: &OptimizeRunRequest) -> Result<OptimizeRunRepor
                 }
                 cfg.bearer_token = resolved.bearer_token;
                 let tenant = req.tenant.as_deref().map(|t| t.trim().to_owned());
-                Some(
+                Ok(Some(
                     HttpFlockClient::new(cfg)?
                         .with_tenant(tenant)
                         .with_deadline(req.deadline),
-                )
+                ))
             }
-            None if needs_client => {
+            None => Ok(None),
+        });
+        match resolve_res {
+            Ok(Some(http)) => Some(http),
+            Ok(None) if needs_client => {
                 bail!(FlockError::new(
                     "recluster delegation requires --endpoint or --connection"
                 ))
             }
-            None => None,
+            Ok(None) => None,
+            Err(err) if needs_client => return Err(err),
+            Err(err) => {
+                // Defer connection resolution failures when only in-place maintenance was planned;
+                // pure local compaction must not fail Phase 1 if a shared Goosefile declares a
+                // `[compute]` connection unavailable in a serverless Lambda container.
+                deferred_client_err = Some(format!("{err}"));
+                None
+            }
         }
     } else {
         None
@@ -432,12 +418,13 @@ pub fn execute_optimize_run(req: &OptimizeRunRequest) -> Result<OptimizeRunRepor
                             ))
                         );
                     }
-                    let compact_out = s3.compact_in_place_maintain(
+                    let compact_out = s3.compact_in_place_maintain_until(
                         &table,
                         &req.policy,
                         now_ms,
                         origin.as_ref(),
                         req.max_retries,
+                        req.deadline,
                     )?;
                     if matches!(compact_out, InPlaceCompactOutcome::Compacted { .. })
                         && let ExpireMaintainOutcome::Expired {
@@ -464,15 +451,19 @@ pub fn execute_optimize_run(req: &OptimizeRunRequest) -> Result<OptimizeRunRepor
                         }
                         InPlaceCompactOutcome::RequiresDelegation { reason } => {
                             let http = client.as_ref().ok_or_raise(|| {
+                                let detail = deferred_client_err
+                                    .as_deref()
+                                    .map(|e| format!(" ({e})"))
+                                    .unwrap_or_default();
                                 FlockError::new(format!(
-                                    "in-place MAINTAIN for `{table}` requires compute delegation ({reason}); configure --endpoint, --connection, or Goosefile compute"
+                                    "in-place MAINTAIN for `{table}` requires compute delegation ({reason}); configure --endpoint, --connection, or Goosefile compute{detail}"
                                 ))
                             })?;
                             let sql = format!("OPTIMIZE TABLE {}", quote_sql_relation(&table));
                             let idem = optimize_idempotency_key(
                                 &table,
                                 health.current_snapshot_id,
-                                req.request_id.as_deref(),
+                                origin.as_ref(),
                             );
                             let job = dispatch_recluster_with_options(
                                 http,
@@ -513,7 +504,7 @@ pub fn execute_optimize_run(req: &OptimizeRunRequest) -> Result<OptimizeRunRepor
                     let idem = optimize_idempotency_key(
                         &table,
                         health.current_snapshot_id,
-                        req.request_id.as_deref(),
+                        origin.as_ref(),
                     );
                     let job = dispatch_recluster_with_options(
                         http,

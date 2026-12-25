@@ -18,6 +18,7 @@ use std::collections::BTreeMap;
 use std::io::Read;
 use std::io::Write;
 use std::net::TcpStream;
+use std::net::ToSocketAddrs;
 use std::sync::Mutex;
 use std::time::Duration;
 use std::time::Instant;
@@ -408,7 +409,11 @@ pub trait FlockExecutor {
             };
             record = match self.poll(&expected_job_id, poll_wait_ms, req.tenant_id.as_deref()) {
                 Ok(rec) => rec,
-                Err(err) if deadline.is_some_and(|dl| Instant::now() >= dl) => {
+                Err(err)
+                    if deadline.is_some_and(|dl| {
+                        dl.saturating_duration_since(Instant::now()) <= Duration::from_millis(50)
+                    }) =>
+                {
                     let _ = self.cancel(&expected_job_id, req.tenant_id.as_deref());
                     return Err(err);
                 }
@@ -500,30 +505,70 @@ impl HttpFlockClient {
                     .all(|v| !v.contains(['\r', '\n'])),
             FlockError::new("invalid HTTP parameter")
         );
-        let io_timeout = if apply_work_deadline && let Some(dl) = self.deadline {
-            let rem = dl.checked_duration_since(Instant::now()).ok_or_raise(|| {
+        let now = Instant::now();
+        let req_deadline = if apply_work_deadline && let Some(dl) = self.deadline {
+            let rem = dl.checked_duration_since(now).ok_or_raise(|| {
                 FlockError::new("Flock HTTP request deadline expired before connect")
             })?;
             ensure!(
                 !rem.is_zero(),
                 FlockError::new("Flock HTTP request deadline expired before connect")
             );
-            rem.min(self.config.read_timeout)
+            now + rem
+                .min(self.config.read_timeout)
                 .max(Duration::from_millis(1))
         } else if !apply_work_deadline && self.deadline.is_some() {
             // Bounded cleanup timeout for cancel requests running inside Lambda's 2s reserve.
-            self.config.read_timeout.min(Duration::from_secs(1))
+            now + self.config.read_timeout.min(Duration::from_secs(1))
         } else {
-            self.config.read_timeout
+            now + self.config.read_timeout
         };
-        let mut stream = TcpStream::connect(&self.authority).or_raise(|| {
-            FlockError::new(format!("connect to Flock endpoint {}", self.authority))
+        let remaining_budget = |phase: &str| -> Result<Duration> {
+            let rem = req_deadline
+                .checked_duration_since(Instant::now())
+                .filter(|d| !d.is_zero())
+                .ok_or_raise(|| {
+                    FlockError::new(format!("Flock HTTP request deadline expired {phase}"))
+                })?;
+            Ok(rem.max(Duration::from_millis(1)))
+        };
+        let addrs: Vec<_> = self
+            .authority
+            .to_socket_addrs()
+            .or_raise(|| FlockError::new(format!("resolving Flock endpoint {}", self.authority)))?
+            .collect();
+        ensure!(
+            !addrs.is_empty(),
+            FlockError::new(format!(
+                "Flock endpoint {} resolved to no socket addresses",
+                self.authority
+            ))
+        );
+        let mut last_err = None;
+        let mut connected = None;
+        for addr in addrs {
+            let step_timeout = remaining_budget("during connect")?;
+            match TcpStream::connect_timeout(&addr, step_timeout) {
+                Ok(s) => {
+                    connected = Some(s);
+                    break;
+                }
+                Err(err) => last_err = Some(err),
+            }
+        }
+        let mut stream = connected.ok_or_else(|| {
+            let detail = last_err.map(|e| format!(": {e}")).unwrap_or_default();
+            FlockError::new(format!(
+                "connect to Flock endpoint {}{detail}",
+                self.authority
+            ))
         })?;
+        let post_connect_timeout = remaining_budget("after connect")?;
         stream
-            .set_read_timeout(Some(io_timeout))
+            .set_read_timeout(Some(post_connect_timeout))
             .or_raise(|| FlockError::new("configuring Flock socket read timeout"))?;
         stream
-            .set_write_timeout(Some(io_timeout))
+            .set_write_timeout(Some(post_connect_timeout))
             .or_raise(|| FlockError::new("configuring Flock socket write timeout"))?;
 
         let payload = body.unwrap_or(&[]);
@@ -564,6 +609,10 @@ impl HttpFlockClient {
         let mut chunk_decoder: Option<ChunkDecoder> = None;
         let mut coordinator = None;
         loop {
+            let read_budget = remaining_budget("while reading response")?;
+            stream
+                .set_read_timeout(Some(read_budget))
+                .or_raise(|| FlockError::new("updating Flock socket read timeout"))?;
             let n = stream
                 .read(&mut buf)
                 .or_raise(|| FlockError::new("reading Flock HTTP response"))?;

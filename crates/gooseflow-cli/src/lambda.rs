@@ -21,6 +21,7 @@ use std::io::Read;
 use std::io::Write;
 use std::net::SocketAddr;
 use std::net::TcpStream;
+use std::net::ToSocketAddrs;
 use std::time::Duration;
 use std::time::Instant;
 
@@ -68,7 +69,13 @@ fn parse_lambda_deadline(raw: &str, now_ms: i64) -> Result<Instant> {
             "Lambda invocation deadline {deadline_ms} ms leaves no usable time after {LAMBDA_CLEANUP_RESERVE_MS} ms cleanup reserve"
         ))
     );
-    Ok(Instant::now() + Duration::from_millis(usable_ms as u64))
+    Instant::now()
+        .checked_add(Duration::from_millis(usable_ms as u64))
+        .ok_or_raise(|| {
+            FlockError::new(format!(
+                "Lambda-Runtime-Deadline-Ms `{raw}` overflows monotonic clock"
+            ))
+        })
 }
 
 struct HttpResponse {
@@ -212,8 +219,36 @@ fn http_request(
     read_timeout: Option<Duration>,
 ) -> Result<HttpResponse> {
     let host = validate_runtime_api_host(runtime_api)?;
-    let mut stream = TcpStream::connect(host)
-        .or_raise(|| FlockError::new(format!("connecting to AWS_LAMBDA_RUNTIME_API `{host}`")))?;
+    let addrs: Vec<_> = host
+        .to_socket_addrs()
+        .or_raise(|| FlockError::new(format!("resolving AWS_LAMBDA_RUNTIME_API `{host}`")))?
+        .collect();
+    ensure!(
+        !addrs.is_empty(),
+        FlockError::new(format!(
+            "AWS_LAMBDA_RUNTIME_API `{host}` resolved to no socket addresses"
+        ))
+    );
+    let connect_cap = read_timeout
+        .unwrap_or(Duration::from_secs(30))
+        .min(Duration::from_secs(30));
+    let mut last_err = None;
+    let mut connected = None;
+    for addr in addrs {
+        match TcpStream::connect_timeout(&addr, connect_cap) {
+            Ok(s) => {
+                connected = Some(s);
+                break;
+            }
+            Err(err) => last_err = Some(err),
+        }
+    }
+    let mut stream = connected.ok_or_else(|| {
+        let detail = last_err.map(|e| format!(": {e}")).unwrap_or_default();
+        FlockError::new(format!(
+            "connecting to AWS_LAMBDA_RUNTIME_API `{host}`{detail}"
+        ))
+    })?;
     stream
         .set_write_timeout(Some(Duration::from_secs(30)))
         .or_raise(|| FlockError::new("setting Lambda write timeout"))?;
@@ -512,7 +547,6 @@ pub fn handle_lambda_event_with_context(
         }
     };
     if let Some(c) = ctx {
-        req.request_id = Some(c.request_id.clone());
         req.deadline = c.deadline;
     }
     let report = execute_optimize_run(&req)?;

@@ -993,14 +993,19 @@ fn aws_lambda_enforces_deadline_reserve_and_cancels_slow_flock_job() {
     let flock_listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let flock_addr = flock_listener.local_addr().unwrap();
     let saw_cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let stop_flock = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let saw_idem = Arc::new(Mutex::new(Option::<String>::None));
     let cancel_flag = saw_cancel.clone();
+    let stop_flag = stop_flock.clone();
     let idem_slot = saw_idem.clone();
     let flock_server = thread::spawn(move || {
         for _ in 0..8 {
             let Ok((mut stream, _)) = flock_listener.accept() else {
                 break;
             };
+            if stop_flag.load(std::sync::atomic::Ordering::SeqCst) {
+                break;
+            }
             let mut reader = BufReader::new(stream.try_clone().unwrap());
             let mut line = String::new();
             if reader.read_line(&mut line).unwrap_or(0) == 0 {
@@ -1040,7 +1045,7 @@ fn aws_lambda_enforces_deadline_reserve_and_cancels_slow_flock_job() {
                 let _ = stream.write_all(&resp_body);
                 break;
             } else {
-                thread::sleep(std::time::Duration::from_millis(80));
+                thread::sleep(std::time::Duration::from_millis(300));
                 json!({"job_id": "job-slow-1", "state": "RUNNING"})
             };
             let resp_body = serde_json::to_vec(&resp_val).unwrap();
@@ -1068,14 +1073,14 @@ fn aws_lambda_enforces_deadline_reserve_and_cancels_slow_flock_job() {
     let recorded = Arc::new(Mutex::new(Vec::<(String, Value)>::new()));
     let rec_clone = recorded.clone();
     let lambda_server = thread::spawn(move || {
-        let now = gooseflow_flock::current_utc_ms();
         let cases = [
             // Inside 2s cleanup reserve -> immediate /error without contacting Flock.
-            ("req-short", now + 500, ev_short),
-            // ~250 ms usable time after 2s reserve -> contacts Flock, hits deadline, cancels job.
-            ("req-timeout", now + 2_250, ev_timeout),
+            ("req-short", 500i64, ev_short),
+            // ~900 ms usable time after 2s reserve (computed fresh on accept) -> contacts Flock,
+            // hits deadline during 300ms polls, cancels job cleanly.
+            ("req-timeout", 2_900i64, ev_timeout),
         ];
-        for (req_id, deadline_ms, payload) in cases {
+        for (req_id, offset_ms, payload) in cases {
             let (mut s, _) = lambda_listener.accept().unwrap();
             let mut r = BufReader::new(s.try_clone().unwrap());
             let mut line = String::new();
@@ -1087,6 +1092,7 @@ fn aws_lambda_enforces_deadline_reserve_and_cancels_slow_flock_job() {
                     break;
                 }
             }
+            let deadline_ms = gooseflow_flock::current_utc_ms() + offset_ms;
             let resp = format!(
                 "HTTP/1.1 200 OK\r\nLambda-Runtime-Aws-Request-Id: {req_id}\r\nLambda-Runtime-Deadline-Ms: {deadline_ms}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
                 payload.len(),
@@ -1126,6 +1132,8 @@ fn aws_lambda_enforces_deadline_reserve_and_cancels_slow_flock_job() {
 
     run_lambda_runtime(&lambda_addr.to_string(), Some(2)).unwrap();
     lambda_server.join().unwrap();
+    stop_flock.store(true, std::sync::atomic::Ordering::SeqCst);
+    let _ = std::net::TcpStream::connect(flock_addr);
     flock_server.join().unwrap();
 
     let got = recorded.lock().unwrap();
@@ -1147,7 +1155,206 @@ fn aws_lambda_enforces_deadline_reserve_and_cancels_slow_flock_job() {
             .lock()
             .unwrap()
             .as_deref()
-            .is_some_and(|k| k.starts_with("gf-opt:req-timeout:lake.public.orders:")),
-        "delegated job must bind deterministic idempotency_key"
+            .is_some_and(|k| k.starts_with("gf-opt:lake.public.orders:") && k.len() <= 88),
+        "delegated job must bind fixed-length deterministic idempotency_key without request_id"
     );
+}
+
+#[test]
+fn optimize_idempotency_key_avoids_truncation_normalization_and_retry_drift() {
+    use goose_iceberg_catalog::WriteOrigin;
+    use gooseflow_flock::optimize_idempotency_key;
+
+    let long_prefix = "a".repeat(130);
+    let t1 = format!("lake.public.{long_prefix}_alpha");
+    let t2 = format!("lake.public.{long_prefix}_beta");
+    let k1_s1 = optimize_idempotency_key(&t1, Some(100), None);
+    let k1_s2 = optimize_idempotency_key(&t1, Some(101), None);
+    let k2_s1 = optimize_idempotency_key(&t2, Some(100), None);
+    assert!(k1_s1.len() <= 88 && k1_s2.len() <= 88 && k2_s1.len() <= 88);
+    assert_ne!(k1_s1, k1_s2, "snapshot_id must never be truncated away");
+    assert_ne!(k1_s1, k2_s1, "long table suffix must never collide");
+
+    let k_dollar = optimize_idempotency_key("lake.public.a$b", Some(7), None);
+    let k_under = optimize_idempotency_key("lake.public.a_b", Some(7), None);
+    assert_ne!(k_dollar, k_under, "$ vs _ normalization must not collide");
+
+    let k_default = optimize_idempotency_key("lake.public.orders", Some(7), None);
+    let k_override =
+        optimize_idempotency_key("lake.public.orders", Some(7), Some(&WriteOrigin::Override));
+    assert_ne!(k_default, k_override, "origin must differentiate keys");
+    assert_eq!(
+        k_default,
+        optimize_idempotency_key("lake.public.orders", Some(7), None),
+        "retries for the same (table, snapshot_id, origin) must reuse the exact key"
+    );
+}
+
+#[test]
+fn flock_http_client_enforces_total_deadline_against_slow_drip_server() {
+    use std::time::Duration;
+    use std::time::Instant;
+
+    use gooseflow_flock::FlockClientConfig;
+    use gooseflow_flock::FlockExecutor;
+    use gooseflow_flock::FlockJobRequest;
+    use gooseflow_flock::HttpFlockClient;
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let srv = thread::spawn(move || {
+        if let Ok((mut stream, _)) = listener.accept() {
+            let mut buf = [0u8; 512];
+            let _ = stream.read(&mut buf);
+            let _ = stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 4096\r\n\r\n");
+            // Drip 1 byte every 40ms for 2 seconds; per-read SO_RCVTIMEO alone would never fire.
+            for _ in 0..50 {
+                if stream.write_all(b" ").is_err() {
+                    break;
+                }
+                thread::sleep(Duration::from_millis(40));
+            }
+        }
+    });
+
+    let cfg = FlockClientConfig::new(format!("http://{addr}"));
+    let client = HttpFlockClient::new(cfg)
+        .unwrap()
+        .with_deadline(Some(Instant::now() + Duration::from_millis(220)));
+    let started = Instant::now();
+    let err = client
+        .submit(&FlockJobRequest {
+            sql: "SELECT 1".into(),
+            ..Default::default()
+        })
+        .unwrap_err();
+    assert!(
+        started.elapsed() < Duration::from_secs(1),
+        "slow-drip response must terminate at total deadline; elapsed={:?}, err={err:#}",
+        started.elapsed()
+    );
+    srv.join().unwrap();
+}
+
+#[test]
+fn in_place_maintain_succeeds_when_shared_goosefile_compute_connection_is_unresolvable() {
+    let dir = tempfile::tempdir().unwrap();
+    let wh = S3CasWarehouse::local(dir.path(), "lake", "public").unwrap();
+    let ns = Namespace::single("public").unwrap();
+    wh.catalog().create_namespace(&ns, BTreeMap::new()).unwrap();
+    let ident = TableIdent::new(ns, "local_small").unwrap();
+    let loc = wh.catalog().default_table_location(&ident).unwrap();
+    let fields = vec![Field::new(1, "id", "long", true)];
+    let init = TableMetadata::new(
+        3,
+        "23456789-aaaa-4bbb-8ccc-dddddddddddd",
+        &loc,
+        1_000,
+        &fields,
+    )
+    .unwrap();
+    wh.catalog().create_table(&ident, &init).unwrap();
+    let io = wh.catalog().store();
+    let write_small = |name: &str, vals: Vec<i64>| {
+        let batch = arrow_array::RecordBatch::try_new(
+            arrow_schema(&fields).unwrap(),
+            vec![Arc::new(arrow_array::Int64Array::from(vals))],
+        )
+        .unwrap();
+        let w = write_data_file(&fields, &[batch], ParquetCompression::Zstd).unwrap();
+        let path = format!("{loc}/data/{name}.parquet");
+        io.put(&path, &w.bytes).unwrap();
+        (path, w.file_size_in_bytes, w.record_count)
+    };
+    let (p1, s1, c1) = write_small("s1", vec![1, 2]);
+    let (p2, s2, c2) = write_small("s2", vec![3, 4]);
+    let loaded0 = wh.catalog().load_table(&ident).unwrap();
+    let e1 = Entry {
+        content: 0,
+        path: p1,
+        size: s1,
+        count: c1,
+        snapshot: 1,
+        sequence: 1,
+        file_sequence: 1,
+        ..Entry::default()
+    };
+    let e2 = Entry {
+        content: 0,
+        path: p2,
+        size: s2,
+        count: c2,
+        snapshot: 1,
+        sequence: 1,
+        file_sequence: 1,
+        ..Entry::default()
+    };
+    let mut snap = Snapshot {
+        snapshot_id: 1,
+        parent_snapshot_id: None,
+        sequence_number: 1,
+        timestamp_ms: 10_000,
+        manifest_list: format!("{loc}/metadata/ls1.avro"),
+        summary: Summary::from([
+            ("operation".to_owned(), "append".to_owned()),
+            ("total-records".to_owned(), "4".to_owned()),
+            ("total-position-deletes".to_owned(), "0".to_owned()),
+            ("total-equality-deletes".to_owned(), "0".to_owned()),
+            ("total-delete-files".to_owned(), "0".to_owned()),
+            (HEALTH_SMALL_DATA_FILES_PROP.to_owned(), "2".to_owned()),
+        ]),
+        schema_id: Some(0),
+        first_row_id: None,
+        added_rows: None,
+    };
+    let (mf, mb) = manifest::encode_manifest(
+        &loaded0.metadata,
+        &snap,
+        format!("{loc}/metadata/ls1-d.avro"),
+        &[e1, e2],
+        &[],
+        [9; 16],
+    )
+    .unwrap();
+    io.put(&mf.manifest_path, &mb).unwrap();
+    let mut list = vec![mf];
+    manifest::allocate_list(&loaded0.metadata, &mut snap, &mut list).unwrap();
+    io.put(
+        &snap.manifest_list,
+        &manifest::encode_list(&snap, &list, [10; 16]).unwrap(),
+    )
+    .unwrap();
+    wh.catalog()
+        .commit_table_from_loaded(
+            &ident,
+            &loaded0,
+            &loaded0.metadata.with_snapshot(&snap).unwrap(),
+            &CommitOptions::new(),
+        )
+        .unwrap();
+
+    // Shared Goosefile declares a catalog `compute` connection that does NOT exist in client
+    // config; pure local in-place compaction MUST still succeed without failing in Phase 1.
+    let gf = dir.path().join("Goosefile.toml");
+    std::fs::write(
+        &gf,
+        format!(
+            "[defaults]\ncatalog = \"lake\"\n\n[catalogs.lake]\ntype = \"iceberg\"\nuri = \"{}\"\ncompute = \"nonexistent_prod_cluster\"\nread_only = false\n",
+            dir.path().display()
+        ),
+    )
+    .unwrap();
+
+    let out = run_cli(
+        "optimize",
+        &format!("--workspace={}", gf.display()),
+        &[
+            "--table=lake.public.local_small".into(),
+            "--small-file-threshold=2".into(),
+            "--override-ownership".into(),
+            "--now-ms=20000".into(),
+        ],
+    )
+    .unwrap();
+    assert_eq!(out["tables"][0]["action_taken"], "compacted_in_place");
 }

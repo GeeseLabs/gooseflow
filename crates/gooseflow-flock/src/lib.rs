@@ -27,6 +27,7 @@
 
 pub mod cascade;
 pub mod client;
+pub mod compact;
 pub mod controller;
 pub mod error;
 pub mod loader;
@@ -69,6 +70,7 @@ pub use client::InMemoryFlockExecutor;
 pub use client::JobLimits;
 pub use client::ManagedOrigin;
 pub use client::TenantPriorityMap;
+pub use compact::InPlaceCompactOutcome;
 pub use controller::DeferredWave;
 pub use controller::FlockControlOptions;
 pub use controller::FlockController;

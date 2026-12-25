@@ -23,7 +23,7 @@ allow = [
   "Unicode-3.0",
   "Zlib",
 ]
-# Rustls, its trust roots, and reqsign-aws transitive deps (via goose-iceberg-storage / opendal).
+# Rustls, its trust roots, reqsign-aws (via opendal), and Parquet compression codecs (via goose-iceberg-arrow).
 exceptions = [
   { crate = "aws-lc-rs", allow = [
     "ISC",
@@ -34,6 +34,9 @@ exceptions = [
   ] },
   { crate = "rustls-webpki", allow = [
     "ISC",
+  ] },
+  { crate = "snap", allow = [
+    "BSD-3-Clause",
   ] },
   { crate = "subtle", allow = [
     "BSD-3-Clause",
@@ -46,6 +49,16 @@ exceptions = [
   ] },
   { crate = "webpki-root-certs", allow = [
     "CDLA-Permissive-2.0",
+  ] },
+  { crate = "zstd", allow = [
+    "BSD-3-Clause",
+  ] },
+  { crate = "zstd-safe", allow = [
+    "BSD-3-Clause",
+  ] },
+  { crate = "zstd-sys", allow = [
+    "BSD-2-Clause",
+    "BSD-3-Clause",
   ] },
 ]
 

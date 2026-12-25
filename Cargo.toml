@@ -41,7 +41,9 @@ disallowed_types = "deny"
 
 [workspace.dependencies]
 anyhow = "1"
+arrow-array = "60"
 exn = "0.4.0-rc.1"
+goose-iceberg-arrow = { git = "https://github.com/GeeseLabs/goose-iceberg.git", rev = "109d07b062d616621c9c0cd7f2ec4eb844a31ac9" }
 goose-iceberg-catalog = { git = "https://github.com/GeeseLabs/goose-iceberg.git", rev = "109d07b062d616621c9c0cd7f2ec4eb844a31ac9", default-features = false }
 goose-iceberg-spec = { git = "https://github.com/GeeseLabs/goose-iceberg.git", rev = "109d07b062d616621c9c0cd7f2ec4eb844a31ac9" }
 goose-iceberg-storage = { git = "https://github.com/GeeseLabs/goose-iceberg.git", rev = "109d07b062d616621c9c0cd7f2ec4eb844a31ac9" }

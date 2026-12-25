@@ -351,6 +351,21 @@ pub fn verify_maintain_transition(prior: &TableMetadata, next: &TableMetadata) -
     verify_replace_refs(p_json, n_json, new_id)
 }
 
+/// Verifies `goose.managed_by` write ownership against raw `metadata.json` without extra I/O.
+pub fn verify_metadata_write_ownership(
+    table: &str,
+    meta: &Value,
+    origin: Option<&WriteOrigin>,
+) -> Result<()> {
+    let parsed = TableMetadata::validate(meta.clone())
+        .map_err(|e| FlockError::new(format!("invalid Iceberg metadata for `{table}`: {e:#}")))?;
+    let default_origin = WriteOrigin::managed(MANAGED_BY_GOOSEFLOW);
+    let write_origin = origin.unwrap_or(&default_origin);
+    check_managed_write(table, &table_properties(&parsed), write_origin)
+        .map_err(|e| FlockError::new(format!("MAINTAIN ownership check failed: {e}")))?;
+    Ok(())
+}
+
 /// Dispatches an out-of-budget heavy re-clustering job (`OPTIMIZE TABLE <table_rel>`) to Flock.
 pub fn dispatch_recluster(
     executor: &impl FlockExecutor,
@@ -470,6 +485,21 @@ fn prune_expired_metadata(
 }
 
 impl S3CasWarehouse {
+    /// Verifies that `origin` (defaulting to GooseFlow) is authorized to mutate `table`'s
+    /// Iceberg metadata under `goose.managed_by` ownership fencing.
+    pub fn check_maintain_ownership(
+        &self,
+        table: &str,
+        meta: &TableMetadata,
+        origin: Option<&WriteOrigin>,
+    ) -> Result<()> {
+        let default_origin = WriteOrigin::managed(MANAGED_BY_GOOSEFLOW);
+        let write_origin = origin.unwrap_or(&default_origin);
+        check_managed_write(table, &table_properties(meta), write_origin)
+            .map_err(|e| FlockError::new(format!("MAINTAIN ownership check failed: {e}")))?;
+        Ok(())
+    }
+
     /// Expires unprotected old snapshots using `commit_table_from_loaded` under the strict
     /// `MAINTAIN` contract, automatically rebasing on concurrent OCC conflicts.
     pub fn expire_snapshots_maintain(

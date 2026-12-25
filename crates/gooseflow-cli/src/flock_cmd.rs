@@ -59,6 +59,7 @@ pub const FLOCK_HELP: &str = "Usage:
   gooseflow validate|plan|status MODELS_PATH [OPTIONS]
   gooseflow up MODELS_PATH [--watch] [--dry-run] [OPTIONS]
   gooseflow pause|resume|recompute [MODELS_PATH] TABLE [--reason TEXT] [--cascade]
+  gooseflow optimize [OPTIONS]
   gooseflow simulate SCENARIO.json
   gooseflow --version
 

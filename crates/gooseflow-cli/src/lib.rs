@@ -15,6 +15,8 @@
 //! JSON CLI library for GooseFlow Flock Flow Table cascades and offline capacity simulation.
 
 pub mod flock_cmd;
+pub mod lambda;
+pub mod optimize_cmd;
 
 use gooseflow_flock::FlockError;
 use gooseflow_flock::Result;
@@ -71,12 +73,25 @@ pub fn format_error_chain(err: &gooseflow_flock::error::Exn<FlockError>) -> Stri
 
 pub fn run_main() -> Result<()> {
     let args = std::env::args().skip(1).collect::<Vec<_>>();
+    if args.is_empty()
+        && let Ok(api) = std::env::var("AWS_LAMBDA_RUNTIME_API")
+        && !api.trim().is_empty()
+    {
+        return lambda::run_lambda_runtime(&api, None);
+    }
     if matches!(args.as_slice(), [flag] if flag == "--help" || flag == "-h") {
         println!("{HELP}");
         return Ok(());
     }
     if matches!(args.as_slice(), [flag] if flag == "--version" || flag == "-V") {
         println!("gooseflow {}", env!("CARGO_PKG_VERSION"));
+        return Ok(());
+    }
+    if matches!(args.as_slice(), [cmd] if cmd == "optimize") {
+        let output = optimize_cmd::run_optimize_cli(&[])?;
+        let rendered = serde_json::to_string_pretty(&output)
+            .or_raise(|| FlockError::new("formatting JSON CLI output"))?;
+        println!("{rendered}");
         return Ok(());
     }
     if matches!(args.as_slice(), [cmd] if cmd == "simulate") {
@@ -89,6 +104,12 @@ pub fn run_main() -> Result<()> {
     };
     if cmd == "simulate" && (arg == "--help" || arg == "-h") {
         println!("{SIMULATE_HELP}");
+        return Ok(());
+    }
+    if cmd == "optimize"
+        && (arg == "--help" || arg == "-h" || extra.iter().any(|a| a == "--help" || a == "-h"))
+    {
+        println!("{}", optimize_cmd::OPTIMIZE_HELP);
         return Ok(());
     }
     if arg == "--help" || arg == "-h" || extra.iter().any(|a| a == "--help" || a == "-h") {
@@ -107,6 +128,7 @@ pub fn run_cli(cmd: &str, arg: &str, extra: &[String]) -> Result<Value> {
         "up" | "validate" | "plan" | "status" | "pause" | "resume" | "recompute" => {
             flock_cmd::run_flock_cli(cmd, &[&[arg.to_owned()][..], extra].concat())
         }
+        "optimize" => optimize_cmd::run_optimize_cli(&[&[arg.to_owned()][..], extra].concat()),
         "simulate" => {
             if !extra.is_empty() {
                 bail!(FlockError::new(format!(

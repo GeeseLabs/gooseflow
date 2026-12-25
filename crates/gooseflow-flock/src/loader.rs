@@ -669,6 +669,15 @@ impl WarehouseStore {
         }
     }
 
+    /// Resolves the backing `S3CasWarehouse` for `table`, or `None` for legacy local layouts.
+    pub fn s3_cas_warehouse(&self, table: &str, write: bool) -> Result<Option<&S3CasWarehouse>> {
+        match self {
+            Self::Local(_) => Ok(None),
+            Self::S3Cas(s3) => Ok(Some(s3.as_ref())),
+            Self::Registry(r) => Ok(Some(r.route(table, write)?)),
+        }
+    }
+
     /// Reads the current committed Iceberg table metadata JSON for `table`, or `None` if absent.
     pub fn load_table_metadata(&self, table: &str) -> Result<Option<Value>> {
         match self {

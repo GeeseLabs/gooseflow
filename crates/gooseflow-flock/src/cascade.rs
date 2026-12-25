@@ -2471,14 +2471,13 @@ fn try_build_partition_recompute_sql(
     }
     let PartitionScope::Affected {
         source_column,
-        sql_literals,
+        values,
         ..
     } = report.scope
     else {
         return None;
     };
-    let normalized_sql = model.query_sql.trim().trim_end_matches(';').trim();
-    let parsed = parse_select_query(normalized_sql).ok()?;
+    let (clean_sql, parsed) = crate::sql_ast::slice_select_query_sql(&model.query_sql).ok()?;
     let alignment = analyze_partition_alignment(&parsed, &src.table, &source_column)?;
     // If target metadata evolved out-of-band past `prev_snap`'s schema, degrade to Full so
     // CTAS cleanly resets the target schema instead of failing at SQL column bind time.
@@ -2509,10 +2508,9 @@ fn try_build_partition_recompute_sql(
         &target_cols,
         &src.table,
         to_snap,
-        normalized_sql,
-        &parsed,
+        clean_sql,
         &alignment,
-        &sql_literals,
+        &values,
     )
     .ok()
 }

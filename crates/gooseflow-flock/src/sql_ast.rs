@@ -336,6 +336,8 @@ pub struct Query {
     pub body: SetExpr,
     pub order_by_span: Option<Span>,
     pub has_limit_or_offset: bool,
+    /// Exact byte span of the parsed query tokens (excluding trailing `;` and comments).
+    pub span: Span,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -376,7 +378,9 @@ pub struct SelectCore {
     pub group_by_has_modifiers: bool,
     pub having: Option<Expr>,
     pub has_window_clause: bool,
+    pub window_subqueries: Vec<Query>,
     pub has_qualify_clause: bool,
+    pub qualify: Option<Expr>,
     pub span: Span,
 }
 
@@ -589,6 +593,9 @@ pub struct WindowSpec {
     pub order_by: Vec<Expr>,
     /// `true` when `OVER` referenced a named window or frame clauses not fully parsed into AST.
     pub has_unparsed_clauses: bool,
+    /// Nested `(SELECT ...)` / `(WITH ...)` subqueries discovered inside unparsed `OVER (...)`
+    /// clauses.
+    pub extra_subqueries: Vec<Query>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -698,6 +705,14 @@ const AGGREGATE_FUNCTIONS: &[&str] = &[
     "HLL",
     "ARG_MIN",
     "ARG_MAX",
+    "ARGMIN",
+    "ARGMAX",
+    "ARBITRARY",
+    "FSUM",
+    "MAD",
+    "BITSTRING_AGG",
+    "APPROX_TOP_K",
+    "RESERVOIR_QUANTILE",
     "MIN_BY",
     "MAX_BY",
     "FIRST",
@@ -864,7 +879,8 @@ impl Expr {
                 filter.as_deref().is_some_and(Self::contains_subquery)
                     || order_by.iter().any(Self::contains_subquery)
                     || window_spec.as_ref().is_some_and(|w| {
-                        w.partition_by.iter().any(Self::contains_subquery)
+                        !w.extra_subqueries.is_empty()
+                            || w.partition_by.iter().any(Self::contains_subquery)
                             || w.order_by.iter().any(Self::contains_subquery)
                     })
                     || args.iter().any(|a| match a {
@@ -1040,12 +1056,17 @@ impl Expr {
                 name,
                 args,
                 order_by,
+                distinct,
                 filter,
                 over,
                 window_spec,
-                ..
             } => {
-                if !*over && is_aggregate_name(name) {
+                if !*over
+                    && (is_aggregate_name(name)
+                        || *distinct
+                        || !order_by.is_empty()
+                        || filter.is_some())
+                {
                     return true;
                 }
                 filter.as_deref().is_some_and(Self::contains_any_aggregate)
@@ -1123,7 +1144,8 @@ impl Expr {
                             .into(),
                     );
                 }
-                if is_aggregate_name(name) {
+                if is_aggregate_name(name) || *distinct || !order_by.is_empty() || filter.is_some()
+                {
                     let upper = name.to_ascii_uppercase();
                     if upper != "SUM" && upper != "COUNT" {
                         return Err(format!(
@@ -1337,6 +1359,7 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_query(&mut self) -> Result<Query> {
+        let span_start = self.cur_start();
         let mut ctes = Vec::new();
         let has_with = self.eat_kw("WITH");
         if has_with {
@@ -1435,6 +1458,10 @@ impl<'a> Parser<'a> {
             body,
             order_by_span,
             has_limit_or_offset,
+            span: Span {
+                start: span_start,
+                end: self.prev_end(),
+            },
         })
     }
 
@@ -1609,13 +1636,14 @@ impl<'a> Parser<'a> {
         };
 
         let mut has_window_clause = false;
+        let mut window_subqueries = Vec::new();
         if self.eat_kw("WINDOW") {
             has_window_clause = true;
             loop {
                 let _name = self.parse_ident_text()?;
                 self.expect_kw("AS")?;
                 self.expect_sym("(")?;
-                self.skip_balanced_parens_inner()?;
+                window_subqueries.extend(self.skip_window_parens_capturing_subqueries()?);
                 if !self.eat_sym(",") {
                     break;
                 }
@@ -1623,9 +1651,10 @@ impl<'a> Parser<'a> {
         }
 
         let mut has_qualify_clause = false;
+        let mut qualify = None;
         if self.eat_kw("QUALIFY") {
             has_qualify_clause = true;
-            let _ = self.parse_expr()?;
+            qualify = Some(self.parse_expr()?);
         }
 
         let end = self.prev_end();
@@ -1641,7 +1670,9 @@ impl<'a> Parser<'a> {
             group_by_has_modifiers,
             having,
             has_window_clause,
+            window_subqueries,
             has_qualify_clause,
+            qualify,
             span: Span { start, end },
         })
     }
@@ -2345,27 +2376,30 @@ impl<'a> Parser<'a> {
                                         }
                                     }
                                 }
-                                let has_unparsed_clauses = if self.eat_sym(")") {
-                                    false
+                                let (has_unparsed_clauses, extra_subqueries) = if self.eat_sym(")")
+                                {
+                                    (false, Vec::new())
                                 } else {
-                                    self.skip_balanced_parens_inner()?;
-                                    true
+                                    (true, self.skip_window_parens_capturing_subqueries()?)
                                 };
                                 Ok(WindowSpec {
                                     partition_by,
                                     order_by: win_order_by,
                                     has_unparsed_clauses,
+                                    extra_subqueries,
                                 })
                             })();
                             window_spec = Some(match parsed_spec {
                                 Ok(spec) => spec,
                                 Err(_) => {
                                     self.pos = paren_start;
-                                    self.skip_balanced_parens_inner()?;
+                                    let extra_subqueries =
+                                        self.skip_window_parens_capturing_subqueries()?;
                                     WindowSpec {
                                         partition_by: Vec::new(),
                                         order_by: Vec::new(),
                                         has_unparsed_clauses: true,
+                                        extra_subqueries,
                                     }
                                 }
                             });
@@ -2375,6 +2409,7 @@ impl<'a> Parser<'a> {
                                 partition_by: Vec::new(),
                                 order_by: Vec::new(),
                                 has_unparsed_clauses: true,
+                                extra_subqueries: Vec::new(),
                             });
                         }
                     }
@@ -2447,6 +2482,27 @@ impl<'a> Parser<'a> {
             }
         }
         Ok(())
+    }
+
+    fn skip_window_parens_capturing_subqueries(&mut self) -> Result<Vec<Query>> {
+        let mut subqueries = Vec::new();
+        let mut depth = 1usize;
+        while depth > 0 {
+            let Some(tok) = self.next() else {
+                bail!(FlockError::new("unterminated `(` in SQL window clause"));
+            };
+            if tok.is_sym("(") {
+                if self.is_kw("SELECT") || self.is_kw("WITH") {
+                    subqueries.push(self.parse_query()?);
+                    self.expect_sym(")")?;
+                } else {
+                    depth += 1;
+                }
+            } else if tok.is_sym(")") {
+                depth -= 1;
+            }
+        }
+        Ok(subqueries)
     }
 }
 
@@ -2584,10 +2640,11 @@ pub(crate) fn parse_view_header(header: &str) -> Result<ViewHeader> {
 /// Parses and strictly validates a single read-only SQL `SELECT` query
 /// (including `WITH ... SELECT ...` and set operations). Rejects DML/DDL,
 /// malformed syntax, empty projections, unbalanced parens, and trailing tokens.
+///
+/// Preserves exact byte spans relative to `sql` (without pre-trimming) so callers can
+/// slice `&sql[query.span.start..query.span.end]` to strip trailing `;` and comments safely.
 pub fn parse_select_query(sql: &str) -> Result<Query> {
-    let trimmed = sql.trim().trim_end_matches(';').trim();
-    ensure!(!trimmed.is_empty(), FlockError::new("empty SQL query"));
-    let mut parser = Parser::new(trimmed)?;
+    let mut parser = Parser::new(sql)?;
     ensure!(
         !parser.tokens.is_empty(),
         FlockError::new("empty SQL query")
@@ -2602,7 +2659,7 @@ pub fn parse_select_query(sql: &str) -> Result<Query> {
         ))
     );
     let query = parser.parse_query()?;
-    // Allow at most one trailing semicolon
+    // Allow at most one trailing semicolon (ignoring trailing trivia/comments stripped by lexer).
     let _ = parser.eat_sym(";");
     ensure!(
         parser.peek().is_none(),
@@ -2612,6 +2669,20 @@ pub fn parse_select_query(sql: &str) -> Result<Query> {
         ))
     );
     Ok(query)
+}
+
+/// Parses a `SELECT` query and returns the exact normalized SQL substring (stripped of
+/// leading/trailing whitespace, trailing `;`, and trailing comments) paired with its freshly
+/// parsed AST whose byte spans are 0-based into that substring.
+pub fn slice_select_query_sql(sql: &str) -> Result<(&str, Query)> {
+    let raw = parse_select_query(sql)?;
+    ensure!(
+        raw.span.start <= raw.span.end && raw.span.end <= sql.len(),
+        FlockError::new("invalid parsed SQL query span")
+    );
+    let clean = &sql[raw.span.start..raw.span.end];
+    let parsed = parse_select_query(clean)?;
+    Ok((clean, parsed))
 }
 
 /// Validates a standalone SQL boolean expression (used for `CHECK`/`ASSERT` predicates).
@@ -2685,6 +2756,13 @@ fn collect_set_expr_sources(expr: &SetExpr, cte_names: &[String], out: &mut Vec<
             if let Some(having_expr) = &sel.having {
                 collect_expr_sources(having_expr, cte_names, out);
             }
+            for q in &sel.window_subqueries {
+                let mut nested = cte_names.to_vec();
+                collect_query_sources(q, &mut nested, out);
+            }
+            if let Some(qualify_expr) = &sel.qualify {
+                collect_expr_sources(qualify_expr, cte_names, out);
+            }
         }
         SetExpr::SetOperation { left, right, .. } => {
             collect_set_expr_sources(left, cte_names, out);
@@ -2729,6 +2807,10 @@ fn collect_expr_sources(expr: &Expr, cte_names: &[String], out: &mut Vec<SourceR
             if let Some(w) = window_spec {
                 for e in w.partition_by.iter().chain(&w.order_by) {
                     collect_expr_sources(e, cte_names, out);
+                }
+                for q in &w.extra_subqueries {
+                    let mut nested = cte_names.to_vec();
+                    collect_query_sources(q, &mut nested, out);
                 }
             }
         }
@@ -3362,6 +3444,13 @@ fn collect_set_expr_edits(
             if let Some(having_expr) = &sel.having {
                 collect_expr_edits(having_expr, table_rewrites, cte_names, edits);
             }
+            for q in &sel.window_subqueries {
+                let mut nested = cte_names.to_vec();
+                collect_rewrite_edits(q, table_rewrites, None, &mut nested, edits);
+            }
+            if let Some(qualify_expr) = &sel.qualify {
+                collect_expr_edits(qualify_expr, table_rewrites, cte_names, edits);
+            }
         }
         SetExpr::SetOperation { left, right, .. } => {
             collect_set_expr_edits(left, table_rewrites, inject_weight, cte_names, edits);
@@ -3411,6 +3500,10 @@ fn collect_expr_edits(
             if let Some(w) = window_spec {
                 for e in w.partition_by.iter().chain(&w.order_by) {
                     collect_expr_edits(e, table_rewrites, cte_names, edits);
+                }
+                for q in &w.extra_subqueries {
+                    let mut nested = cte_names.to_vec();
+                    collect_rewrite_edits(q, table_rewrites, None, &mut nested, edits);
                 }
             }
         }

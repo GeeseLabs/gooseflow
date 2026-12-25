@@ -119,6 +119,7 @@ pub use optimize::plan_auto_optimize;
 pub use partition_diff::DEFAULT_MAX_AFFECTED_PARTITIONS;
 pub use partition_diff::PartitionAlignment;
 pub use partition_diff::PartitionDeltaReport;
+pub use partition_diff::PartitionKeyValue;
 pub use partition_diff::PartitionScope;
 pub use partition_diff::analyze_partition_alignment;
 pub use partition_diff::build_partition_scoped_recompute_sql;

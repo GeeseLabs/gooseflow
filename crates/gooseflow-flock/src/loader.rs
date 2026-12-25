@@ -254,8 +254,16 @@ fn sync_directory(dir: &Path) {
     }
 }
 
+/// Returns `true` when `gooseflow.refresh_mode` records a logical table refresh
+/// (anything non-empty other than `"noop"`), so a `replace` snapshot must NOT be
+/// classified as physical compaction.
+pub(crate) fn is_logical_refresh_mode(mode: Option<&str>) -> bool {
+    mode.is_some_and(|m| !m.trim().is_empty() && !m.eq_ignore_ascii_case("noop"))
+}
+
 fn classify_snapshot_summary(
     summary: Option<&serde_json::Map<String, Value>>,
+    parent_summary: Option<&serde_json::Map<String, Value>>,
 ) -> (UpstreamTransition, u8, bool, u64) {
     let Some(summary) = summary else {
         return (UpstreamTransition::IncrementalDelta, 0, false, 0);
@@ -271,12 +279,13 @@ fn classify_snapshot_summary(
     let transition = match op {
         "overwrite" => UpstreamTransition::FullReplacement,
         "replace" => {
-            if gf_mode.is_some_and(|m| {
-                m.eq_ignore_ascii_case("FULL") || m.eq_ignore_ascii_case("PARTITION_RECOMPUTE")
-            }) {
-                UpstreamTransition::FullReplacement
-            } else {
+            let conserved = parent_summary.is_some_and(|parent| {
+                crate::maintain::verify_replace_summary_json(parent, summary).is_ok()
+            });
+            if !is_logical_refresh_mode(gf_mode) && conserved {
                 UpstreamTransition::CompactionOnly
+            } else {
+                UpstreamTransition::FullReplacement
             }
         }
         _ => UpstreamTransition::IncrementalDelta,
@@ -376,8 +385,15 @@ pub fn catalog_state_from_iceberg_metadata(metadata: &Value) -> TableCatalogStat
             .get("parent-snapshot-id")
             .and_then(Value::as_i64)
             .filter(|&pid| pid > 0);
+        let parent_summary = parent_id
+            .and_then(|pid| by_id.get(&pid).copied())
+            .and_then(|ps| ps.get("summary"))
+            .and_then(Value::as_object);
         let (transition, estimated_change_pct, is_pure_append, total_records) =
-            classify_snapshot_summary(snap.get("summary").and_then(Value::as_object));
+            classify_snapshot_summary(
+                snap.get("summary").and_then(Value::as_object),
+                parent_summary,
+            );
         chain_rev.push(SnapshotSummaryEntry {
             snapshot_id: id,
             parent_snapshot_id: parent_id,
@@ -404,14 +420,15 @@ pub fn catalog_state_from_iceberg_metadata(metadata: &Value) -> TableCatalogStat
         ..state
     };
 
+    if let Some(last) = state.snapshot_history.last() {
+        state.last_transition = last.transition;
+        state.estimated_change_pct = last.estimated_change_pct;
+    }
+
     if let Some(summary) = snapshot
         .and_then(|s| s.get("summary"))
         .and_then(Value::as_object)
     {
-        let (transition, change_pct, _, _) = classify_snapshot_summary(Some(summary));
-        state.last_transition = transition;
-        state.estimated_change_pct = change_pct;
-
         if let Some(wm_str) = summary
             .get("gooseflow.upstream_watermarks")
             .and_then(Value::as_str)
@@ -465,28 +482,33 @@ pub fn catalog_state_from_iceberg_metadata(metadata: &Value) -> TableCatalogStat
             Some((snap_id, wm, rc, qh, mode))
         });
 
-    if let Some((prop_snap_id, prop_wm, prop_rc, prop_qh, prop_mode)) = &prop_lineage
-        && *prop_snap_id == cur_id
-    {
-        if !prop_wm.is_empty() {
-            state.upstream_watermarks = prop_wm.clone();
-        }
-        if !prop_rc.is_empty() {
-            state.root_cut = prop_rc.clone();
-        }
-        if prop_qh.is_some() {
-            state.query_hash = prop_qh.clone();
-        }
-        if state.last_transition == UpstreamTransition::CompactionOnly
-            && prop_mode.as_deref().is_some_and(|m| {
-                m.eq_ignore_ascii_case("FULL") || m.eq_ignore_ascii_case("PARTITION_RECOMPUTE")
-            })
-        {
-            state.last_transition = UpstreamTransition::FullReplacement;
-            if let Some(last) = state.snapshot_history.last_mut()
-                && last.snapshot_id == cur_id
+    if let Some((prop_snap_id, prop_wm, prop_rc, prop_qh, prop_mode)) = &prop_lineage {
+        // Always upgrade the matching snapshot entry anywhere in history when table-level
+        // `gooseflow.refresh_mode` records a logical refresh, even if a subsequent physical
+        // compaction advanced `cur_id` while preserving table properties.
+        if is_logical_refresh_mode(prop_mode.as_deref()) {
+            for entry in &mut state.snapshot_history {
+                if entry.snapshot_id == *prop_snap_id
+                    && entry.transition == UpstreamTransition::CompactionOnly
+                {
+                    entry.transition = UpstreamTransition::FullReplacement;
+                }
+            }
+            if *prop_snap_id == cur_id
+                && state.last_transition == UpstreamTransition::CompactionOnly
             {
-                last.transition = UpstreamTransition::FullReplacement;
+                state.last_transition = UpstreamTransition::FullReplacement;
+            }
+        }
+        if *prop_snap_id == cur_id {
+            if !prop_wm.is_empty() {
+                state.upstream_watermarks = prop_wm.clone();
+            }
+            if !prop_rc.is_empty() {
+                state.root_cut = prop_rc.clone();
+            }
+            if prop_qh.is_some() {
+                state.query_hash = prop_qh.clone();
             }
         }
     }

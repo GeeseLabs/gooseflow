@@ -64,20 +64,6 @@ fn reject(reason: impl std::fmt::Display) -> FlockError {
     FlockError::new(format!("MAINTAIN rejected: {reason}"))
 }
 
-fn parse_summary_u64(summary: &BTreeMap<String, String>, key: &str) -> Result<Option<u64>> {
-    let Some(raw) = summary.get(key) else {
-        return Ok(None);
-    };
-    let text = raw.trim();
-    ensure!(
-        !text.is_empty() && text.bytes().all(|b| b.is_ascii_digit()),
-        reject(format!("malformed summary `{key}` = `{raw}`"))
-    );
-    text.parse::<u64>()
-        .map(Some)
-        .map_err(|_| reject(format!("summary integer overflow `{key}` = `{raw}`")).into())
-}
-
 fn snapshot_json_map(meta: &Value) -> BTreeMap<i64, &Value> {
     meta.get("snapshots")
         .and_then(Value::as_array)
@@ -114,12 +100,27 @@ fn verify_snapshot_log_targets(meta: &Value, live_ids: &BTreeSet<i64>) -> Result
     Ok(())
 }
 
-fn verify_replace_summary(prior_head: &Snapshot, new_snap: &Snapshot) -> Result<u64> {
-    let op = new_snap
-        .summary
-        .get("operation")
-        .map(String::as_str)
-        .unwrap_or("");
+fn parse_lookup_u64<'a>(get: &impl Fn(&str) -> Option<&'a str>, key: &str) -> Result<Option<u64>> {
+    let Some(raw) = get(key) else {
+        return Ok(None);
+    };
+    let text = raw.trim();
+    ensure!(
+        !text.is_empty() && text.bytes().all(|b| b.is_ascii_digit()),
+        reject(format!("malformed summary `{key}` = `{raw}`"))
+    );
+    text.parse::<u64>()
+        .map(Some)
+        .map_err(|_| reject(format!("summary integer overflow `{key}` = `{raw}`")).into())
+}
+
+/// Shared single-source-of-truth verifier proving a `replace` snapshot conserves live rows
+/// and does not introduce or conceal delete changes relative to its parent snapshot.
+pub(crate) fn verify_replace_summary_lookup<'a>(
+    prior: impl Fn(&str) -> Option<&'a str>,
+    next: impl Fn(&str) -> Option<&'a str>,
+) -> Result<u64> {
+    let op = next("operation").unwrap_or("");
     ensure!(
         op == "replace",
         reject(format!(
@@ -127,23 +128,35 @@ fn verify_replace_summary(prior_head: &Snapshot, new_snap: &Snapshot) -> Result<
         ))
     );
     ensure!(
-        parse_summary_u64(&new_snap.summary, "added-equality-deletes")?.unwrap_or(0) == 0,
+        parse_lookup_u64(&next, "added-equality-deletes")?.unwrap_or(0) == 0,
         reject("replace cannot introduce equality deletes")
     );
 
-    let prev_total = parse_summary_u64(&prior_head.summary, "total-records")?
+    let prev_total = parse_lookup_u64(&prior, "total-records")?
         .ok_or_raise(|| reject("prior head omitted `total-records`"))?;
-    let next_total = parse_summary_u64(&new_snap.summary, "total-records")?
+    let next_total = parse_lookup_u64(&next, "total-records")?
         .ok_or_raise(|| reject("replace snapshot omitted `total-records`"))?;
-    let prev_pos_opt = parse_summary_u64(&prior_head.summary, "total-position-deletes")?;
-    let next_pos_opt = parse_summary_u64(&new_snap.summary, "total-position-deletes")?;
-    let prev_pos = prev_pos_opt.unwrap_or(0);
-    let prev_del = parse_summary_u64(&prior_head.summary, "total-delete-files")?.unwrap_or(0);
-    let next_del = parse_summary_u64(&new_snap.summary, "total-delete-files")?.unwrap_or(0);
-    let added_pos = parse_summary_u64(&new_snap.summary, "added-position-deletes")?.unwrap_or(0);
-    let removed_pos =
-        parse_summary_u64(&new_snap.summary, "removed-position-deletes")?.unwrap_or(0);
-    let added_del = parse_summary_u64(&new_snap.summary, "added-delete-files")?.unwrap_or(0);
+    let prev_pos_opt = parse_lookup_u64(&prior, "total-position-deletes")?;
+    let next_pos_opt = parse_lookup_u64(&next, "total-position-deletes")?;
+    let prev_eq_opt = parse_lookup_u64(&prior, "total-equality-deletes")?;
+    let next_eq_opt = parse_lookup_u64(&next, "total-equality-deletes")?;
+    let prev_del = parse_lookup_u64(&prior, "total-delete-files")?.unwrap_or(0);
+    let next_del = parse_lookup_u64(&next, "total-delete-files")?.unwrap_or(0);
+    let added_pos = parse_lookup_u64(&next, "added-position-deletes")?.unwrap_or(0);
+    let removed_pos = parse_lookup_u64(&next, "removed-position-deletes")?.unwrap_or(0);
+    let added_del = parse_lookup_u64(&next, "added-delete-files")?.unwrap_or(0);
+    if prev_del > 0 {
+        ensure!(
+            prev_pos_opt.is_some() || prev_eq_opt.is_some(),
+            reject("prior head with delete files omitted delete counts")
+        );
+        ensure!(
+            prev_pos_opt.unwrap_or(0) > 0 || prev_eq_opt.is_some(),
+            reject(
+                "prior head with delete files and zero position deletes omitted `total-equality-deletes`"
+            )
+        );
+    }
     if prev_pos_opt.is_some() || prev_del > 0 || next_del > 0 || added_pos > 0 || added_del > 0 {
         ensure!(
             next_pos_opt.is_some(),
@@ -154,10 +167,9 @@ fn verify_replace_summary(prior_head: &Snapshot, new_snap: &Snapshot) -> Result<
         added_pos <= removed_pos,
         reject("replace added more position deletes than removed")
     );
+    let prev_pos = prev_pos_opt.unwrap_or(0);
     let next_pos = next_pos_opt.unwrap_or(0);
 
-    let prev_eq_opt = parse_summary_u64(&prior_head.summary, "total-equality-deletes")?;
-    let next_eq_opt = parse_summary_u64(&new_snap.summary, "total-equality-deletes")?;
     ensure!(
         prev_eq_opt.is_none() || next_eq_opt.is_some(),
         reject("replace omitted `total-equality-deletes`")
@@ -182,6 +194,23 @@ fn verify_replace_summary(prior_head: &Snapshot, new_snap: &Snapshot) -> Result<
         ))
     );
     Ok(next_total)
+}
+
+pub(crate) fn verify_replace_summary(prior_head: &Snapshot, new_snap: &Snapshot) -> Result<u64> {
+    verify_replace_summary_lookup(
+        |k| prior_head.summary.get(k).map(String::as_str),
+        |k| new_snap.summary.get(k).map(String::as_str),
+    )
+}
+
+pub(crate) fn verify_replace_summary_json(
+    prior: &serde_json::Map<String, Value>,
+    next: &serde_json::Map<String, Value>,
+) -> Result<u64> {
+    verify_replace_summary_lookup(
+        |k| prior.get(k).and_then(Value::as_str),
+        |k| next.get(k).and_then(Value::as_str),
+    )
 }
 
 fn verify_replace_refs(p_json: &Value, n_json: &Value, new_id: i64) -> Result<()> {

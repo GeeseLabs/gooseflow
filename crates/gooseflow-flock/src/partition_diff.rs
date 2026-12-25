@@ -42,6 +42,9 @@ use serde_json::Value;
 use crate::error::FlockError;
 use crate::error::Result;
 use crate::error::ensure;
+use crate::loader::is_logical_refresh_mode;
+use crate::maintain::verify_replace_summary;
+use crate::s3_cas::LINEAGE_SNAPSHOT_ID_PROP;
 use crate::s3_cas::S3CasWarehouse;
 use crate::sql_ast::Expr;
 use crate::sql_ast::FuncArg;
@@ -54,23 +57,134 @@ use crate::sql_ast::TableRewrite;
 use crate::sql_ast::quote_sql_ident;
 use crate::sql_ast::quote_sql_relation;
 use crate::sql_ast::rewrite_query_spans;
+use crate::sql_ast::slice_select_query_sql;
 
 /// Default maximum distinct partition keys eligible for SQL `IN (...)` scoped recompute
 /// before falling back cleanly to a full-table recompute.
 pub const DEFAULT_MAX_AFFECTED_PARTITIONS: usize = 64;
+
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(tag = "type", content = "value", rename_all = "snake_case")]
+enum PartitionKeyValueRepr {
+    Boolean(bool),
+    Int(i32),
+    Long(i64),
+    String(String),
+    Date(i32),
+}
+
+/// Closed, SQL-safe, non-`NULL` identity partition key value.
+///
+/// By making `NULL`, arbitrary SQL expressions, control characters, and out-of-range dates
+/// unrepresentable at the type boundary, this prevents 3-valued-logic `NOT IN (NULL)` bugs
+/// and SQL injection when constructing partition-scoped recompute statements.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize)]
+#[serde(transparent)]
+pub struct PartitionKeyValue(PartitionKeyValueRepr);
+
+impl<'de> Deserialize<'de> for PartitionKeyValue {
+    fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let repr = PartitionKeyValueRepr::deserialize(deserializer)?;
+        match repr {
+            PartitionKeyValueRepr::Boolean(b) => Ok(Self::boolean(b)),
+            PartitionKeyValueRepr::Int(n) => Ok(Self::int(n)),
+            PartitionKeyValueRepr::Long(n) => Ok(Self::long(n)),
+            PartitionKeyValueRepr::String(s) => Self::try_string(s)
+                .ok_or_else(|| serde::de::Error::custom("partition string contains control char")),
+            PartitionKeyValueRepr::Date(days) => Self::try_date(days)
+                .ok_or_else(|| serde::de::Error::custom("partition date out of 0001..=9999 range")),
+        }
+    }
+}
+
+impl PartitionKeyValue {
+    pub const fn boolean(v: bool) -> Self {
+        Self(PartitionKeyValueRepr::Boolean(v))
+    }
+
+    pub const fn int(v: i32) -> Self {
+        Self(PartitionKeyValueRepr::Int(v))
+    }
+
+    pub const fn long(v: i64) -> Self {
+        Self(PartitionKeyValueRepr::Long(v))
+    }
+
+    pub fn try_string(s: impl Into<String>) -> Option<Self> {
+        let s = s.into();
+        if s.chars().any(char::is_control) {
+            return None;
+        }
+        Some(Self(PartitionKeyValueRepr::String(s)))
+    }
+
+    pub fn try_date(days: i32) -> Option<Self> {
+        let span = Span::new().try_days(days).ok()?;
+        let date = civil::date(1970, 1, 1).checked_add(span).ok()?;
+        if !(1..=9999).contains(&date.year()) {
+            return None;
+        }
+        Some(Self(PartitionKeyValueRepr::Date(days)))
+    }
+
+    /// Converts an Iceberg partition [`Literal`] matching `expected_type` into a validated
+    /// [`PartitionKeyValue`], returning `None` on `NULL`, type mismatch, control chars, or
+    /// out-of-range dates.
+    pub fn from_literal(lit: &Literal, expected_type: &str) -> Option<Self> {
+        match (lit, expected_type) {
+            (Literal::Boolean(b), "boolean") => Some(Self::boolean(*b)),
+            (Literal::Int(n), "int") => Some(Self::int(*n)),
+            (Literal::Long(n), "long") => Some(Self::long(*n)),
+            (Literal::Int(n), "long") => Some(Self::long(i64::from(*n))),
+            (Literal::String(s), "string") => Self::try_string(s.clone()),
+            (Literal::Date(days), "date") => Self::try_date(*days),
+            _ => None,
+        }
+    }
+
+    /// Renders this validated non-`NULL` key into a canonical SQL literal safe for `IN (...)`.
+    pub fn to_sql_literal(&self) -> String {
+        match &self.0 {
+            PartitionKeyValueRepr::Boolean(b) => if *b { "TRUE" } else { "FALSE" }.to_owned(),
+            PartitionKeyValueRepr::Int(i32::MIN) => "CAST('-2147483648' AS INTEGER)".to_owned(),
+            PartitionKeyValueRepr::Int(n) => n.to_string(),
+            PartitionKeyValueRepr::Long(i64::MIN) => {
+                "CAST('-9223372036854775808' AS BIGINT)".to_owned()
+            }
+            PartitionKeyValueRepr::Long(n) => n.to_string(),
+            PartitionKeyValueRepr::String(s) => format!("'{}'", s.replace('\'', "''")),
+            PartitionKeyValueRepr::Date(days) => {
+                // Validated at construction to lie within 0001-01-01..=9999-12-31.
+                let span = Span::new().try_days(*days).unwrap_or_default();
+                let date = civil::date(1970, 1, 1)
+                    .checked_add(span)
+                    .unwrap_or_else(|_| civil::date(1970, 1, 1));
+                format!(
+                    "DATE '{:04}-{:02}-{:02}'",
+                    date.year(),
+                    date.month(),
+                    date.day()
+                )
+            }
+        }
+    }
+}
 
 /// Scope of work required to refresh a partition-aligned Flow Table across
 /// `(from_snapshot_id, to_snapshot_id]`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum PartitionScope {
-    /// Zero logical partition changes (same snapshot or pure physical `replace` compaction).
+    /// Zero logical partition changes (same snapshot or verified physical `replace` compaction).
     Empty,
-    /// Exact non-empty set of SQL-safe identity partition literals touched by data or DV changes.
+    /// Exact non-empty set of typed SQL-safe identity partition keys touched by data or DV changes.
     Affected {
         source_column: String,
         partition_field: String,
-        sql_literals: Vec<String>,
+        values: Vec<PartitionKeyValue>,
     },
     /// One or more safety preconditions failed; caller must fall back to full-table recompute.
     FullTable { reason: String },
@@ -161,34 +275,62 @@ fn spec_matches_identity(
         && fields[0].get("name").and_then(Value::as_str) == Some(expected.partition_field.as_str())
 }
 
-fn format_partition_sql_literal(lit: &Literal, expected_type: &str) -> Option<String> {
-    match (lit, expected_type) {
-        (Literal::Boolean(b), "boolean") => Some(if *b { "TRUE" } else { "FALSE" }.to_owned()),
-        (Literal::Int(i32::MIN), "int") => Some("CAST('-2147483648' AS INTEGER)".to_owned()),
-        (Literal::Int(n), "int") => Some(n.to_string()),
-        (Literal::Long(i64::MIN), "long") => {
-            Some("CAST('-9223372036854775808' AS BIGINT)".to_owned())
+/// Verifies along `parent_snapshot_id` that EVERY snapshot `s` in `(from_id, to_id]` is a
+/// strictly physical compaction:
+/// 1. `s.summary["operation"] == "replace"`,
+/// 2. Neither `s.summary["gooseflow.refresh_mode"]` nor anchored table
+///    `properties["gooseflow.refresh_mode"]` (at `gooseflow.lineage_snapshot_id == s.snapshot_id`)
+///    is a logical refresh mode (only `None` or `"noop"` allowed), AND
+/// 3. Live-row conservation (`verify_replace_summary(parent, s)`) holds.
+fn is_physical_compaction_chain(meta: &TableMetadata, from_id: i64, to_id: i64) -> bool {
+    let snaps = meta.snapshots();
+    let prop_lineage_snap = meta
+        .json()
+        .pointer(&format!("/properties/{LINEAGE_SNAPSHOT_ID_PROP}"))
+        .and_then(Value::as_str)
+        .and_then(|s| s.trim().parse::<i64>().ok());
+    let prop_refresh_mode = meta
+        .json()
+        .pointer("/properties/gooseflow.refresh_mode")
+        .and_then(Value::as_str);
+
+    let mut cursor = to_id;
+    let mut visited = BTreeSet::new();
+    let mut hops = 0usize;
+    while cursor != from_id {
+        if !visited.insert(cursor) {
+            return false;
         }
-        (Literal::Long(n), "long") => Some(n.to_string()),
-        (Literal::Int(n), "long") => Some(n.to_string()),
-        (Literal::String(s), "string") if !s.chars().any(char::is_control) => {
-            Some(format!("'{}'", s.replace('\'', "''")))
+        let Some(snap) = snaps.get(&cursor) else {
+            return false;
+        };
+        let Some(parent_id) = snap.parent_snapshot_id else {
+            return false;
+        };
+        let Some(parent_snap) = snaps.get(&parent_id) else {
+            return false;
+        };
+        if snap.summary.get("operation").map(String::as_str) != Some("replace") {
+            return false;
         }
-        (Literal::Date(days), "date") => {
-            let span = Span::new().try_days(*days).ok()?;
-            let date = civil::date(1970, 1, 1).checked_add(span).ok()?;
-            if !(1..=9999).contains(&date.year()) {
-                return None;
-            }
-            Some(format!(
-                "DATE '{:04}-{:02}-{:02}'",
-                date.year(),
-                date.month(),
-                date.day()
-            ))
+        if is_logical_refresh_mode(
+            snap.summary
+                .get("gooseflow.refresh_mode")
+                .map(String::as_str),
+        ) {
+            return false;
         }
-        _ => None,
+        if prop_lineage_snap == Some(snap.snapshot_id) && is_logical_refresh_mode(prop_refresh_mode)
+        {
+            return false;
+        }
+        if verify_replace_summary(parent_snap, snap).is_err() {
+            return false;
+        }
+        hops += 1;
+        cursor = parent_id;
     }
+    hops > 0
 }
 
 fn chain_schema_evolved(meta: &TableMetadata, from_id: i64, to_id: i64) -> bool {
@@ -355,10 +497,12 @@ impl S3CasWarehouse {
             }
         };
 
+        let is_pure_replace = !diff.has_equality_deletes()
+            && is_physical_compaction_chain(meta, from_id, to_snapshot_id);
         let mut report = PartitionDeltaReport {
             from_snapshot_id: Some(from_id),
             to_snapshot_id,
-            is_pure_replace: diff.is_pure_replace(),
+            is_pure_replace,
             schema_evolved: false,
             added_data_files: diff.added_data_files.len(),
             deleted_data_files: diff.deleted_data_files.len(),
@@ -366,13 +510,13 @@ impl S3CasWarehouse {
             deleted_delete_files: diff.deleted_delete_files.len(),
             scope: PartitionScope::Empty,
         };
-        if diff.is_empty() || report.is_pure_replace {
-            return Ok(report);
-        }
         if diff.has_equality_deletes() {
             report.scope = PartitionScope::FullTable {
                 reason: "equality deletes require full recompute".to_owned(),
             };
+            return Ok(report);
+        }
+        if diff.is_empty() || report.is_pure_replace {
             return Ok(report);
         }
         let Some(id_spec) = default_identity_partition(meta) else {
@@ -402,17 +546,18 @@ impl S3CasWarehouse {
             }
         }
 
-        let mut sql_literals = BTreeSet::new();
-        let extract_literal = |spec_id: i32, part: &BTreeMap<String, Literal>| -> Option<String> {
-            if !spec_matches_identity(meta, spec_id, &id_spec) {
-                return None;
-            }
-            let lit = part.get(&id_spec.partition_field)?;
-            format_partition_sql_literal(lit, &id_spec.source_type)
-        };
+        let mut values = BTreeSet::new();
+        let extract_value =
+            |spec_id: i32, part: &BTreeMap<String, Literal>| -> Option<PartitionKeyValue> {
+                if !spec_matches_identity(meta, spec_id, &id_spec) {
+                    return None;
+                }
+                let lit = part.get(&id_spec.partition_field)?;
+                PartitionKeyValue::from_literal(lit, &id_spec.source_type)
+            };
 
         for e in diff.added_data_files.iter().chain(&diff.deleted_data_files) {
-            let Some(lit) = extract_literal(e.spec_id, &e.partition) else {
+            let Some(val) = extract_value(e.spec_id, &e.partition) else {
                 report.scope = PartitionScope::FullTable {
                     reason:
                         "touched data file has NULL, non-identity, or unsupported partition key"
@@ -420,7 +565,7 @@ impl S3CasWarehouse {
                 };
                 return Ok(report);
             };
-            sql_literals.insert(lit);
+            values.insert(val);
         }
 
         for d in diff
@@ -447,30 +592,30 @@ impl S3CasWarehouse {
                 };
                 return Ok(report);
             };
-            let Some(lit) = extract_literal(spec_id, part) else {
+            let Some(val) = extract_value(spec_id, part) else {
                 report.scope = PartitionScope::FullTable {
                     reason: "delete target has NULL, non-identity, or unsupported partition key"
                         .to_owned(),
                 };
                 return Ok(report);
             };
-            sql_literals.insert(lit);
+            values.insert(val);
         }
 
-        if sql_literals.is_empty() {
+        if values.is_empty() {
             report.scope = PartitionScope::Empty;
-        } else if sql_literals.len() > max_partitions {
+        } else if values.len() > max_partitions {
             report.scope = PartitionScope::FullTable {
                 reason: format!(
                     "affected partition count ({}) exceeds cap ({max_partitions})",
-                    sql_literals.len()
+                    values.len()
                 ),
             };
         } else {
             report.scope = PartitionScope::Affected {
                 source_column: id_spec.source_column,
                 partition_field: id_spec.partition_field,
-                sql_literals: sql_literals.into_iter().collect(),
+                values: values.into_iter().collect(),
             };
         }
         Ok(report)
@@ -518,7 +663,8 @@ fn expr_has_deep_qualified_ident(expr: &Expr) -> bool {
             filter.as_deref().is_some_and(expr_has_deep_qualified_ident)
                 || order_by.iter().any(expr_has_deep_qualified_ident)
                 || window_spec.as_ref().is_some_and(|w| {
-                    w.partition_by.iter().any(expr_has_deep_qualified_ident)
+                    !w.extra_subqueries.is_empty()
+                        || w.partition_by.iter().any(expr_has_deep_qualified_ident)
                         || w.order_by.iter().any(expr_has_deep_qualified_ident)
                 })
                 || args.iter().any(|a| match a {
@@ -586,6 +732,7 @@ fn all_windows_partitioned_by(expr: &Expr, col: &str, allowed_quals: &[&str]) ->
                     return false;
                 };
                 if spec.has_unparsed_clauses
+                    || !spec.extra_subqueries.is_empty()
                     || !spec
                         .partition_by
                         .iter()
@@ -744,31 +891,31 @@ pub fn analyze_partition_alignment(
         }
     }
 
-    // Locate unmodified projection of `source_partition_col` and enforce collision-free output.
+    // Locate unmodified projection of `source_partition_col` and enforce strict column-binding
+    // isomorphism (for wildcards: sole projection item only; for explicit lists: pairwise
+    // case-insensitively unique output column names).
     let target_column = if has_wildcard {
-        // Under a wildcard, the partition column is exposed as `source_partition_col`; reject
-        // ANY explicit projection whose output name collides with `source_partition_col`.
-        for item in &sel.items {
-            if let SelectItem::Expr { expr, alias, .. } = item {
-                let out_name = alias.as_deref().or_else(|| expr.output_column_name());
-                if out_name.is_some_and(|n| n.eq_ignore_ascii_case(source_partition_col)) {
-                    return None;
-                }
-            }
+        if sel.items.len() != 1 {
+            return None;
         }
         source_partition_col.to_owned()
     } else {
         let mut chosen: Option<(usize, String)> = None;
+        let mut seen_output_cols = BTreeSet::new();
         for (idx, item) in sel.items.iter().enumerate() {
-            if let SelectItem::Expr { expr, alias, .. } = item
-                && expr_matches_col(expr, source_partition_col, &allowed_quals)
+            let SelectItem::Expr { expr, alias, .. } = item else {
+                return None;
+            };
+            let out_name = alias.as_deref().or_else(|| expr.output_column_name())?;
+            if out_name.trim().is_empty() || !seen_output_cols.insert(out_name.to_ascii_lowercase())
             {
-                let out_name = alias
-                    .clone()
-                    .unwrap_or_else(|| source_partition_col.to_owned());
-                if chosen.is_none() {
-                    chosen = Some((idx, out_name));
+                return None;
+            }
+            if expr_matches_col(expr, source_partition_col, &allowed_quals) {
+                if chosen.is_some() {
+                    return None;
                 }
+                chosen = Some((idx, out_name.to_owned()));
             }
         }
         let (chosen_idx, target_col) = chosen?;
@@ -779,9 +926,6 @@ pub fn analyze_partition_alignment(
             if let SelectItem::Expr { expr, alias, .. } = item {
                 let is_part = expr_matches_col(expr, source_partition_col, &allowed_quals);
                 let out_name = alias.as_deref().or_else(|| expr.output_column_name());
-                if out_name.is_some_and(|n| n.eq_ignore_ascii_case(&target_col)) {
-                    return None;
-                }
                 if !is_part
                     && out_name.is_some_and(|n| n.eq_ignore_ascii_case(source_partition_col))
                 {
@@ -826,7 +970,7 @@ pub fn analyze_partition_alignment(
 /// affected partitions from `source_table VERSION AS OF <to_snapshot_id>`.
 #[expect(
     clippy::too_many_arguments,
-    reason = "Explicit target, source, snapshot bounds, columns, alignment, and affected literals"
+    reason = "Explicit target, source, snapshot bounds, columns, alignment, and affected values"
 )]
 pub fn build_partition_scoped_recompute_sql(
     target_table: &str,
@@ -835,9 +979,8 @@ pub fn build_partition_scoped_recompute_sql(
     source_table: &str,
     source_to_snapshot_id: i64,
     query_sql: &str,
-    parsed_query: &Query,
     alignment: &PartitionAlignment,
-    affected_sql_literals: &[String],
+    affected_values: &[PartitionKeyValue],
 ) -> Result<String> {
     ensure!(
         !target_columns.is_empty(),
@@ -855,22 +998,14 @@ pub fn build_partition_scoped_recompute_sql(
         );
     }
     ensure!(
-        !affected_sql_literals.is_empty(),
+        !affected_values.is_empty(),
         FlockError::new(format!(
             "partition-scoped recompute for `{target_table}` requires non-empty affected partitions"
         ))
     );
-    for lit in affected_sql_literals {
-        let trimmed = lit.trim();
-        ensure!(
-            !trimmed.is_empty() && !trimmed.eq_ignore_ascii_case("NULL"),
-            FlockError::new(format!(
-                "invalid partition SQL literal `{lit}` for `{target_table}`"
-            ))
-        );
-    }
+    let (clean_sql, parsed_query) = slice_select_query_sql(query_sql)?;
     ensure!(
-        analyze_partition_alignment(parsed_query, source_table, &alignment.source_column).as_ref()
+        analyze_partition_alignment(&parsed_query, source_table, &alignment.source_column).as_ref()
             == Some(alignment),
         FlockError::new(format!(
             "query for `{target_table}` is not partition-aligned on `{source_table}.{}`",
@@ -895,9 +1030,12 @@ pub fn build_partition_scoped_recompute_sql(
     let quoted_source = quote_sql_relation(source_table);
     let quoted_src_col = quote_sql_ident(&alignment.source_column);
     let quoted_tgt_col = quote_sql_ident(target_col_canonical);
-    let in_list = affected_sql_literals.join(", ");
+    let in_list = affected_values
+        .iter()
+        .map(PartitionKeyValue::to_sql_literal)
+        .collect::<Vec<_>>()
+        .join(", ");
 
-    let normalized_sql = query_sql.trim().trim_end_matches(';').trim();
     let scoped_source = format!(
         "(SELECT * FROM {quoted_source} VERSION AS OF {source_to_snapshot_id} WHERE {quoted_src_col} IN ({in_list}))"
     );
@@ -908,7 +1046,7 @@ pub fn build_partition_scoped_recompute_sql(
             preserve_alias: true,
         },
     )]);
-    let recompute_body = rewrite_query_spans(normalized_sql, parsed_query, &rewrites, None);
+    let recompute_body = rewrite_query_spans(clean_sql, &parsed_query, &rewrites, None);
     Ok(format!(
         "CREATE OR REPLACE TABLE {quoted_target} USING ICEBERG AS\n\
          SELECT {cols} FROM {quoted_target} VERSION AS OF {target_prev_snapshot_id}\n\

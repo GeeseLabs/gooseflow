@@ -13,6 +13,7 @@
 // limitations under the License.
 
 use std::collections::BTreeMap;
+use std::collections::BTreeSet;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -44,6 +45,7 @@ use gooseflow_flock::FreshnessSpec;
 use gooseflow_flock::InMemoryFlockExecutor;
 use gooseflow_flock::InPlaceCompactOutcome;
 use gooseflow_flock::PartitionAlignment;
+use gooseflow_flock::PartitionKeyValue;
 use gooseflow_flock::PartitionScope;
 use gooseflow_flock::S3CasWarehouse;
 use gooseflow_flock::TenantPriorityMap;
@@ -368,7 +370,7 @@ fn diff_affected_partitions_tracks_appends_puffin_dvs_compaction_and_fail_closed
         PartitionScope::Affected {
             source_column: "region".to_owned(),
             partition_field: "region".to_owned(),
-            sql_literals: vec!["'us'".to_owned()],
+            values: vec![PartitionKeyValue::try_string("us").unwrap()],
         }
     );
 
@@ -422,7 +424,7 @@ fn diff_affected_partitions_tracks_appends_puffin_dvs_compaction_and_fail_closed
         PartitionScope::Affected {
             source_column: "region".to_owned(),
             partition_field: "region".to_owned(),
-            sql_literals: vec!["'o''reilly'".to_owned()],
+            values: vec![PartitionKeyValue::try_string("o'reilly").unwrap()],
         }
     );
     // Cap = 0 forces FullTable fallback.
@@ -741,10 +743,14 @@ fn partition_alignment_proves_safe_non_monotonic_queries_and_rejects_unsafe_ones
     assert!(pinned.contains("other_tbl VERSION AS OF 77"), "{pinned}");
 
     // Verify generated atomic partition-scoped SQL handles untrimmed SQL + trailing semicolon
-    // (P1-4) and rejects mismatched source, NULL literal, and duplicate target columns.
-    let sql = "  SELECT o.region AS reg, MAX(o.amt) AS max_amt FROM lake.public.orders AS o WHERE o.amt > 0 OR o.amt < -10 GROUP BY o.region ;  ";
+    // + trailing `-- comment` (P1-A) and rejects mismatched source and duplicate target columns.
+    let sql = "  SELECT o.region AS reg, MAX(o.amt) AS max_amt FROM lake.public.orders AS o WHERE o.amt > 0 OR o.amt < -10 GROUP BY o.region ; -- trailing comment\n ";
     let q = parse_select_query(sql).unwrap();
     let align = analyze_partition_alignment(&q, "lake.public.orders", "region").unwrap();
+    let us_eu = vec![
+        PartitionKeyValue::try_string("us").unwrap(),
+        PartitionKeyValue::try_string("eu").unwrap(),
+    ];
     let generated = build_partition_scoped_recompute_sql(
         "lake.public.region_stats",
         42,
@@ -752,9 +758,8 @@ fn partition_alignment_proves_safe_non_monotonic_queries_and_rejects_unsafe_ones
         "lake.public.orders",
         45,
         sql,
-        &q,
         &align,
-        &["'us'".to_owned(), "'eu'".to_owned()],
+        &us_eu,
     )
     .unwrap();
     assert!(
@@ -766,8 +771,10 @@ fn partition_alignment_proves_safe_non_monotonic_queries_and_rejects_unsafe_ones
         "(SELECT * FROM lake.public.orders VERSION AS OF 45 WHERE region IN ('us', 'eu')) AS o"
     ));
     assert!(!generated.contains(';'), "{generated}");
+    assert!(!generated.contains("-- trailing comment"), "{generated}");
 
-    // P1-4 fail-closed checks: NULL literal, mismatched source, duplicate target columns.
+    // P1-A fail-closed checks: empty values, mismatched source, duplicate target columns,
+    // wildcard + extra column, duplicate output alias, and PartitionKeyValue serde invariants.
     assert!(
         build_partition_scoped_recompute_sql(
             "lake.public.region_stats",
@@ -776,9 +783,8 @@ fn partition_alignment_proves_safe_non_monotonic_queries_and_rejects_unsafe_ones
             "lake.public.orders",
             45,
             sql,
-            &q,
             &align,
-            &["NULL".to_owned()],
+            &[],
         )
         .is_err()
     );
@@ -790,9 +796,8 @@ fn partition_alignment_proves_safe_non_monotonic_queries_and_rejects_unsafe_ones
             "lake.public.wrong_table",
             45,
             sql,
-            &q,
             &align,
-            &["'us'".to_owned()],
+            &us_eu[..1],
         )
         .is_err()
     );
@@ -804,11 +809,33 @@ fn partition_alignment_proves_safe_non_monotonic_queries_and_rejects_unsafe_ones
             "lake.public.orders",
             45,
             sql,
-            &q,
             &align,
-            &["'us'".to_owned()],
+            &us_eu[..1],
         )
         .is_err()
+    );
+    for bad_proj in [
+        "SELECT id, * FROM orders",
+        "SELECT *, id FROM orders",
+        "SELECT o.*, id FROM orders o",
+        "SELECT region, id AS x, amt AS x FROM orders",
+        "SELECT region, id AS X, amt AS x FROM orders",
+    ] {
+        let bq = parse_select_query(bad_proj).unwrap();
+        assert!(
+            analyze_partition_alignment(&bq, "orders", "region").is_none(),
+            "expected None for non-isomorphic projection: {bad_proj}"
+        );
+    }
+    assert!(PartitionKeyValue::try_string("bad\0str").is_none());
+    assert!(PartitionKeyValue::try_string("bad\nstr").is_none());
+    assert!(PartitionKeyValue::try_date(i32::MIN).is_none());
+    assert!(PartitionKeyValue::try_date(-719_528).is_none());
+    assert!(
+        serde_json::from_str::<PartitionKeyValue>(r#"{"type":"string","value":"a\nb"}"#).is_err()
+    );
+    assert!(
+        serde_json::from_str::<PartitionKeyValue>(r#"{"type":"date","value":-719528}"#).is_err()
     );
 }
 
@@ -914,12 +941,14 @@ fn diff_affected_partitions_handles_date_long_min_bool_renamed_part_field_and_eq
     };
 
     // Valid pre-1970 date (-1 = 1969-12-31) with partition_field != source_column.
+    let d_ok = PartitionKeyValue::try_date(-1).unwrap();
+    assert_eq!(d_ok.to_sql_literal(), "DATE '1969-12-31'");
     assert_eq!(
         run_case("d_ok", "date", "pk_part", Literal::Date(-1)).scope,
         PartitionScope::Affected {
             source_column: "pk".to_owned(),
             partition_field: "pk_part".to_owned(),
-            sql_literals: vec!["DATE '1969-12-31'".to_owned()],
+            values: vec![d_ok],
         }
     );
     // Out-of-range i32::MIN / i32::MAX dates MUST fail closed without panicking (P0-4)!
@@ -937,21 +966,28 @@ fn diff_affected_partitions_handles_date_long_min_bool_renamed_part_field_and_eq
         PartitionScope::FullTable { .. }
     ));
     // i64::MIN formatted safely via CAST (P1-7).
+    let l_min = PartitionKeyValue::long(i64::MIN);
+    assert_eq!(
+        l_min.to_sql_literal(),
+        "CAST('-9223372036854775808' AS BIGINT)"
+    );
     assert_eq!(
         run_case("l_min", "long", "pk", Literal::Long(i64::MIN)).scope,
         PartitionScope::Affected {
             source_column: "pk".to_owned(),
             partition_field: "pk".to_owned(),
-            sql_literals: vec!["CAST('-9223372036854775808' AS BIGINT)".to_owned()],
+            values: vec![l_min],
         }
     );
     // Boolean literal.
+    let b_ok = PartitionKeyValue::boolean(true);
+    assert_eq!(b_ok.to_sql_literal(), "TRUE");
     assert_eq!(
         run_case("b_ok", "boolean", "pk", Literal::Boolean(true)).scope,
         PartitionScope::Affected {
             source_column: "pk".to_owned(),
             partition_field: "pk".to_owned(),
-            sql_literals: vec!["TRUE".to_owned()],
+            values: vec![b_ok],
         }
     );
 
@@ -1315,4 +1351,1011 @@ fn flock_controller_uses_affected_partitions_for_non_monotonic_queries_and_falls
         .unwrap();
     assert_eq!(r3.wake_tier, WakeTier::L3FullRecompute);
     assert_eq!(r3.executed[0].mode, CascadeMode::Full);
+}
+
+/// Round-2 `[P0]` + `[P1-B]` regression tests:
+/// 1. Multi-hop upstream logical `replace` (e.g. Flow Table `CREATE OR REPLACE` with
+///    `gooseflow.refresh_mode = "full"` / `"partition_recompute"` / `"affected_partitions"` /
+///    `"incremental"` / `"incremental_snapshot_diff"`, OR external `replace` changing live rows)
+///    must NEVER short-circuit to `PartitionScope::Empty` or `CompactionOnly`.
+/// 2. Unlisted aggregates with `ORDER BY` / `FILTER` / `DISTINCT` (`fsum(amt ORDER BY id)`,
+///    `arbitrary(amt) FILTER (...)`, `custom_agg(DISTINCT amt)`) must classify as `FullOnly`.
+/// 3. Subqueries inside `OVER (...)` (including `Err(_)` fallback and frame clauses) must be
+///    extracted by `extract_sources_from_query` and rewritten by `rewrite_query_spans`.
+#[test]
+fn round2_logical_replace_never_short_circuits_and_ast_agg_over_subqueries() {
+    use gooseflow_flock::QueryKind;
+    use gooseflow_flock::UpstreamTransition;
+    use gooseflow_flock::sql_ast::classify_query_ast;
+
+    // 1. `loader.rs` transition classification: only `None` or `"noop"` may be `CompactionOnly`.
+    for logical_mode in [
+        "full",
+        "FULL",
+        "partition_recompute",
+        "affected_partitions",
+        "incremental",
+        "incremental_snapshot_diff",
+    ] {
+        let meta_sum = json!({
+            "format-version": 3,
+            "current-snapshot-id": 2,
+            "snapshots": [
+                {"snapshot-id": 1, "timestamp-ms": 1000, "summary": {"operation": "append"}},
+                {"snapshot-id": 2, "parent-snapshot-id": 1, "timestamp-ms": 2000, "summary": {
+                    "operation": "replace",
+                    "gooseflow.refresh_mode": logical_mode
+                }}
+            ]
+        });
+        assert_eq!(
+            catalog_state_from_iceberg_metadata(&meta_sum).last_transition,
+            UpstreamTransition::FullReplacement,
+            "summary refresh_mode={logical_mode} must NOT be CompactionOnly"
+        );
+        let meta_prop = json!({
+            "format-version": 3,
+            "current-snapshot-id": 2,
+            "properties": {
+                "gooseflow.lineage_snapshot_id": "2",
+                "gooseflow.refresh_mode": logical_mode
+            },
+            "snapshots": [
+                {"snapshot-id": 1, "timestamp-ms": 1000, "summary": {"operation": "append"}},
+                {"snapshot-id": 2, "parent-snapshot-id": 1, "timestamp-ms": 2000, "summary": {
+                    "operation": "replace"
+                }}
+            ]
+        });
+        assert_eq!(
+            catalog_state_from_iceberg_metadata(&meta_prop).last_transition,
+            UpstreamTransition::FullReplacement,
+            "property refresh_mode={logical_mode} must NOT be CompactionOnly"
+        );
+    }
+    let meta_noop = json!({
+        "format-version": 3,
+        "current-snapshot-id": 2,
+        "snapshots": [
+            {"snapshot-id": 1, "timestamp-ms": 1000, "summary": {
+                "operation": "append",
+                "total-records": "10"
+            }},
+            {"snapshot-id": 2, "parent-snapshot-id": 1, "timestamp-ms": 2000, "summary": {
+                "operation": "replace",
+                "total-records": "10",
+                "gooseflow.refresh_mode": "noop"
+            }}
+        ]
+    });
+    assert_eq!(
+        catalog_state_from_iceberg_metadata(&meta_noop).last_transition,
+        UpstreamTransition::CompactionOnly
+    );
+
+    // `[P0-1]`: Multi-hop `(1 -> 2 -> 3]` where snap 2 is a properties-anchored logical `replace`
+    // and snap 3 is a subsequent physical compaction preserving table properties -> `loader.rs`
+    // MUST still classify snap 2 as `FullReplacement` so `build_cascade_plan` NEVER plans `NoOp`!
+    let multihop_prop_meta = json!({
+        "format-version": 3,
+        "current-snapshot-id": 3,
+        "properties": {
+            "gooseflow.lineage_snapshot_id": " 2 ",
+            "gooseflow.refresh_mode": "partition_recompute"
+        },
+        "snapshots": [
+            {"snapshot-id": 1, "timestamp-ms": 1000, "summary": {
+                "operation": "append",
+                "total-records": "2",
+                "total-position-deletes": "0",
+                "total-equality-deletes": "0"
+            }},
+            {"snapshot-id": 2, "parent-snapshot-id": 1, "timestamp-ms": 2000, "summary": {
+                "operation": "replace",
+                "total-records": "2",
+                "total-position-deletes": "0",
+                "total-equality-deletes": "0"
+            }},
+            {"snapshot-id": 3, "parent-snapshot-id": 2, "timestamp-ms": 3000, "summary": {
+                "operation": "replace",
+                "total-records": "2",
+                "total-position-deletes": "0",
+                "total-equality-deletes": "0"
+            }}
+        ]
+    });
+    let mh_state = catalog_state_from_iceberg_metadata(&multihop_prop_meta);
+    assert_eq!(
+        mh_state.snapshot_history[1].transition,
+        UpstreamTransition::FullReplacement,
+        "properties-anchored logical replace at snap 2 must remain FullReplacement after snap 3 compaction"
+    );
+    assert_eq!(
+        mh_state.snapshot_history[2].transition,
+        UpstreamTransition::CompactionOnly
+    );
+    let dt_models = parse_models_sql(
+        "CREATE FLOW TABLE lake.public.dt FRESHNESS = '1s' AS SELECT region, MAX(amt) AS hi FROM lake.public.stage_orders GROUP BY region;",
+    )
+    .unwrap();
+    let mh_catalog = BTreeMap::from([
+        ("lake.public.stage_orders".to_owned(), mh_state),
+        (
+            "lake.public.dt".to_owned(),
+            gooseflow_flock::TableCatalogState {
+                current_snapshot_id: Some(10),
+                upstream_watermarks: BTreeMap::from([("lake.public.stage_orders".to_owned(), 1)]),
+                query_hash: Some(dt_models[0].query_hash()),
+                ..Default::default()
+            },
+        ),
+    ]);
+    let mh_plan =
+        gooseflow_flock::build_cascade_plan(&["lake.public.stage_orders"], &dt_models, &mh_catalog)
+            .unwrap();
+    assert_ne!(
+        mh_plan.waves[0].mode.mode,
+        CascadeMode::NoOp,
+        "multi-hop properties-anchored logical replace + compaction must NEVER plan NoOp"
+    );
+
+    // `[P0-2]`: External logical `replace` modifying live rows (without `gooseflow.refresh_mode`)
+    // MUST classify as `FullReplacement` in `loader.rs` (preventing both downstream `NoOp` skip
+    // AND false target lineage recovery across row-mutating `replace`)!
+    let ext_row_mut_meta = json!({
+        "format-version": 3,
+        "current-snapshot-id": 5,
+        "snapshots": [
+            {"snapshot-id": 4, "timestamp-ms": 1000, "summary": {
+                "operation": "append",
+                "total-records": "2",
+                "total-position-deletes": "0",
+                "total-equality-deletes": "0",
+                "gooseflow.query_hash": "deadbeef",
+                "gooseflow.upstream_watermarks": "src=1"
+            }},
+            {"snapshot-id": 5, "parent-snapshot-id": 4, "timestamp-ms": 2000, "summary": {
+                "operation": "replace",
+                "total-records": "3",
+                "total-position-deletes": "0",
+                "total-equality-deletes": "0"
+            }}
+        ]
+    });
+    let ext_st = catalog_state_from_iceberg_metadata(&ext_row_mut_meta);
+    assert_eq!(ext_st.last_transition, UpstreamTransition::FullReplacement);
+    assert!(
+        ext_st.query_hash.is_none() && ext_st.upstream_watermarks.is_empty(),
+        "row-mutating external replace must NOT inherit prior GooseFlow lineage"
+    );
+
+    // `[P0-3]`: Omitted prior delete counts when `total-delete-files > 0` MUST fail closed in
+    // `loader.rs` / `verify_replace_summary` (never defaulting prior deletes to 0).
+    let omitted_prev_del_meta = json!({
+        "format-version": 3,
+        "current-snapshot-id": 2,
+        "snapshots": [
+            {"snapshot-id": 1, "timestamp-ms": 1000, "summary": {
+                "operation": "delete",
+                "total-records": "10",
+                "total-delete-files": "1"
+            }},
+            {"snapshot-id": 2, "parent-snapshot-id": 1, "timestamp-ms": 2000, "summary": {
+                "operation": "replace",
+                "total-records": "10",
+                "total-position-deletes": "0",
+                "total-equality-deletes": "0",
+                "total-delete-files": "0"
+            }}
+        ]
+    });
+    assert_eq!(
+        catalog_state_from_iceberg_metadata(&omitted_prev_del_meta).last_transition,
+        UpstreamTransition::FullReplacement
+    );
+
+    // 2. `diff_affected_partitions` must NEVER return `Empty` on logical `replace` (even when
+    //    `total-records` happens to be unchanged!) or external `replace` with changed live rows.
+    let dir = tempfile::tempdir().unwrap();
+    let wh = S3CasWarehouse::local(dir.path(), "lake", "public").unwrap();
+    let ns = Namespace::single("public").unwrap();
+    wh.catalog().create_namespace(&ns, BTreeMap::new()).unwrap();
+    let (ident, loc, _) = create_partitioned_table(&wh, &ns, "stage_orders", "identity");
+    append_partition_rows(wh.catalog(), &ident, 1, Some("us"), &[(1, 10)], "s1-us");
+    append_partition_rows(wh.catalog(), &ident, 2, Some("eu"), &[(2, 20)], "s2-eu");
+
+    let commit_replace = |snap_id: i64,
+                          region: Option<&str>,
+                          rows: &[(i64, i64)],
+                          refresh_mode: Option<&str>,
+                          prop_mode: Option<&str>,
+                          total_records_override: Option<u64>| {
+        let loaded = wh.catalog().load_table(&ident).unwrap();
+        let io = wh.catalog().store();
+        let head = loaded.metadata.current().unwrap();
+        let seq = loaded.metadata.json()["last-sequence-number"]
+            .as_u64()
+            .unwrap()
+            + 1;
+        let data_path = format!("{loc}/data/rep-{snap_id}.parquet");
+        let file_bytes = format!("rows:{rows:?}").into_bytes();
+        io.put(&data_path, &file_bytes).unwrap();
+        let entry = Entry {
+            content: 0,
+            path: data_path,
+            spec_id: 0,
+            partition: BTreeMap::from([(
+                "region".to_owned(),
+                region.map_or(Literal::Null, |r| Literal::String(r.to_owned())),
+            )]),
+            size: file_bytes.len() as u64,
+            count: rows.len() as u64,
+            snapshot: snap_id,
+            sequence: seq,
+            file_sequence: seq,
+            ..Entry::default()
+        };
+        let mut summary = Summary::from([
+            ("operation".to_owned(), "replace".to_owned()),
+            (
+                "total-records".to_owned(),
+                total_records_override
+                    .unwrap_or(rows.len() as u64)
+                    .to_string(),
+            ),
+            ("total-position-deletes".to_owned(), "0".to_owned()),
+            ("total-equality-deletes".to_owned(), "0".to_owned()),
+        ]);
+        if let Some(m) = refresh_mode {
+            summary.insert("gooseflow.refresh_mode".to_owned(), m.to_owned());
+        }
+        let mut snap = Snapshot {
+            snapshot_id: snap_id,
+            parent_snapshot_id: Some(head.snapshot_id),
+            sequence_number: seq,
+            timestamp_ms: 10_000 + snap_id * 1_000,
+            manifest_list: format!("{loc}/metadata/rep-{snap_id}.avro"),
+            summary,
+            schema_id: Some(0),
+            first_row_id: None,
+            added_rows: None,
+        };
+        let (mf, mfb) = manifest::encode_manifest(
+            &loaded.metadata,
+            &snap,
+            format!("{loc}/metadata/rep-m-{snap_id}.avro"),
+            &[entry],
+            &[],
+            [snap_id as u8; 16],
+        )
+        .unwrap();
+        io.put(&mf.manifest_path, &mfb).unwrap();
+        let mut list = vec![mf];
+        manifest::allocate_list(&loaded.metadata, &mut snap, &mut list).unwrap();
+        io.put(
+            &snap.manifest_list,
+            &manifest::encode_list(&snap, &list, [0x77; 16]).unwrap(),
+        )
+        .unwrap();
+        let mut next = loaded.metadata.with_snapshot(&snap).unwrap();
+        if let Some(pm) = prop_mode {
+            let mut j = next.json().clone();
+            j["properties"]["gooseflow.lineage_snapshot_id"] = json!(snap_id.to_string());
+            j["properties"]["gooseflow.refresh_mode"] = json!(pm);
+            next = TableMetadata::validate(j).unwrap();
+        }
+        wh.catalog()
+            .commit_table_from_loaded(
+                &ident,
+                &loaded,
+                &next,
+                &CommitOptions::new().with_write_origin(WriteOrigin::Override),
+            )
+            .unwrap();
+    };
+
+    // Case A: upstream Flow Table logical CTAS replace with `summary["gooseflow.refresh_mode"] =
+    // "full"`, even with identical live row count (2 -> 2): MUST NOT return `Empty`!
+    commit_replace(
+        3,
+        Some("us"),
+        &[(1, 999), (3, 50)],
+        Some("full"),
+        None,
+        Some(2),
+    );
+    let rep_a = wh
+        .diff_affected_partitions(
+            "lake.public.stage_orders",
+            Some(2),
+            3,
+            DEFAULT_MAX_AFFECTED_PARTITIONS,
+        )
+        .unwrap();
+    assert!(!rep_a.is_pure_replace);
+    assert_eq!(
+        rep_a.scope,
+        PartitionScope::Affected {
+            source_column: "region".to_owned(),
+            partition_field: "region".to_owned(),
+            values: vec![
+                PartitionKeyValue::try_string("eu").unwrap(),
+                PartitionKeyValue::try_string("us").unwrap(),
+            ],
+        }
+    );
+
+    // Case B: upstream logical replace marked only in table properties anchored at
+    // lineage_snapshot_id!
+    commit_replace(
+        4,
+        Some("us"),
+        &[(1, 888), (3, 60)],
+        None,
+        Some("affected_partitions"),
+        Some(2),
+    );
+    let rep_b = wh
+        .diff_affected_partitions(
+            "lake.public.stage_orders",
+            Some(3),
+            4,
+            DEFAULT_MAX_AFFECTED_PARTITIONS,
+        )
+        .unwrap();
+    assert!(!rep_b.is_pure_replace);
+    assert_eq!(
+        rep_b.scope,
+        PartitionScope::Affected {
+            source_column: "region".to_owned(),
+            partition_field: "region".to_owned(),
+            values: vec![PartitionKeyValue::try_string("us").unwrap()],
+        }
+    );
+
+    // Case C: external logical replace WITHOUT gooseflow.refresh_mode that changes live rows (2 ->
+    // 3)!
+    commit_replace(
+        5,
+        Some("ap"),
+        &[(1, 1), (2, 2), (3, 3)],
+        None,
+        None,
+        Some(3),
+    );
+    let rep_c = wh
+        .diff_affected_partitions(
+            "lake.public.stage_orders",
+            Some(4),
+            5,
+            DEFAULT_MAX_AFFECTED_PARTITIONS,
+        )
+        .unwrap();
+    assert!(!rep_c.is_pure_replace);
+    assert_eq!(
+        rep_c.scope,
+        PartitionScope::Affected {
+            source_column: "region".to_owned(),
+            partition_field: "region".to_owned(),
+            values: vec![
+                PartitionKeyValue::try_string("ap").unwrap(),
+                PartitionKeyValue::try_string("us").unwrap(),
+            ],
+        }
+    );
+
+    // 3. `[P1-B]` unlisted aggregate with ORDER BY / FILTER / DISTINCT must NOT be SelectFilter.
+    for agg_sql in [
+        "SELECT fsum(amt ORDER BY id) FROM lake.public.orders",
+        "SELECT arbitrary(amt) FILTER (WHERE amt > 0) FROM lake.public.orders",
+        "SELECT my_custom_agg(DISTINCT amt) FROM lake.public.orders",
+        "SELECT my_custom_agg(amt ORDER BY id) FROM lake.public.orders",
+        "SELECT my_custom_agg(amt) FILTER (WHERE amt > 0) FROM lake.public.orders",
+        "SELECT argmin(id, amt) FROM lake.public.orders",
+        "SELECT approx_top_k(region, 3) FROM lake.public.orders",
+    ] {
+        let q = parse_select_query(agg_sql).unwrap();
+        let cap = classify_query_ast(&q);
+        assert!(
+            !cap.incremental_supported && cap.kind == QueryKind::FullOnly,
+            "expected FullOnly for aggregate SQL `{agg_sql}`, got {cap:?}"
+        );
+    }
+
+    // 4. `[P1-B]` & `[P1-1]`: `OVER (...)` fallback, frame clauses, named `WINDOW w AS (...)`, and
+    //    `QUALIFY` must preserve nested subqueries for source extraction, VERSION AS OF pinning,
+    //    and fail-closed alignment/IVM classification.
+    for win_sql in [
+        "SELECT region, SUM(amt) OVER (w ORDER BY (SELECT MAX(x) FROM lake.public.aux)) AS s FROM lake.public.orders",
+        "SELECT region, SUM(amt) OVER (PARTITION BY region ROWS BETWEEN (SELECT MIN(n) FROM lake.public.aux) PRECEDING AND CURRENT ROW) AS s FROM lake.public.orders",
+        "SELECT region, SUM(amt) OVER w AS s FROM lake.public.orders WINDOW w AS (PARTITION BY region ORDER BY (SELECT MAX(x) FROM lake.public.aux))",
+        "SELECT region, ROW_NUMBER() OVER (PARTITION BY region ORDER BY id) AS rn FROM lake.public.orders QUALIFY rn <= (SELECT MAX(x) FROM lake.public.aux)",
+    ] {
+        let q = parse_select_query(win_sql).unwrap();
+        let srcs: Vec<String> = extract_sources_from_query(&q)
+            .into_iter()
+            .map(|s| s.table)
+            .collect();
+        assert!(
+            srcs.contains(&"lake.public.aux".to_owned()),
+            "missing nested window subquery source for `{win_sql}`: {srcs:?}"
+        );
+        assert!(
+            analyze_partition_alignment(&q, "lake.public.orders", "region").is_none(),
+            "nested subquery inside OVER must fail closed in analyze_partition_alignment: {win_sql}"
+        );
+        let rewritten = rewrite_query_spans(
+            win_sql,
+            &q,
+            &BTreeMap::from([(
+                "lake.public.aux".to_owned(),
+                TableRewrite {
+                    replacement: "lake.public.aux VERSION AS OF 99".to_owned(),
+                    preserve_alias: false,
+                },
+            )]),
+            None,
+        );
+        assert!(
+            rewritten.contains("lake.public.aux VERSION AS OF 99"),
+            "failed to pin nested window subquery in `{win_sql}`: {rewritten}"
+        );
+    }
+}
+
+/// Seeded 200-step randomized state-machine differential property test asserting exact multiset
+/// parity `AffectedPartitions ≡ FullRefresh` across random multi-partition appends (including
+/// apostrophe keys), Puffin DV partial & whole-partition 0-row deletes, `NULL` partition
+/// mutations & untouched `NULL` preservation, verified physical compactions, upstream logical
+/// `CREATE OR REPLACE` refreshes, and trailing-comment SQL.
+#[test]
+fn seeded_200_step_state_machine_affected_partitions_equals_full_refresh() {
+    let dir = tempfile::tempdir().unwrap();
+    let wh = S3CasWarehouse::local(dir.path(), "lake", "public").unwrap();
+    let ns = Namespace::single("public").unwrap();
+    wh.catalog().create_namespace(&ns, BTreeMap::new()).unwrap();
+    let (ident, loc, _) = create_partitioned_table(&wh, &ns, "orders", "identity");
+
+    // Seed initial snapshot 1 with one 'us' row and one NULL-partition row so untouched NULL
+    // preservation is exercised throughout all 200 steps!
+    #[derive(Clone)]
+    struct SimFile {
+        entry: Entry,
+        region: Option<String>,
+        rows: Vec<(i64, i64)>,
+        deleted: BTreeSet<u64>,
+    }
+
+    let mut files: Vec<SimFile> = Vec::new();
+    let e1 = append_partition_rows(
+        wh.catalog(),
+        &ident,
+        1,
+        Some("us"),
+        &[(1, 10), (2, 20)],
+        "init-us",
+    );
+    files.push(SimFile {
+        entry: e1,
+        region: Some("us".into()),
+        rows: vec![(1, 10), (2, 20)],
+        deleted: BTreeSet::new(),
+    });
+    let e2 = append_partition_rows(wh.catalog(), &ident, 2, None, &[(3, 30)], "init-null");
+    files.push(SimFile {
+        entry: e2,
+        region: None,
+        rows: vec![(3, 30)],
+        deleted: BTreeSet::new(),
+    });
+
+    // Exact multiset oracle for `SELECT region, MIN(amt), MAX(amt), COUNT(DISTINCT id) FROM orders
+    // GROUP BY region HAVING MAX(amt) >= 20; -- trailing comment`
+    let compute_full = |live_files: &[SimFile]| -> BTreeMap<Option<String>, (i64, i64, usize)> {
+        let mut by_reg: BTreeMap<Option<String>, Vec<(i64, i64)>> = BTreeMap::new();
+        for f in live_files {
+            for (idx, &(id, amt)) in f.rows.iter().enumerate() {
+                if !f.deleted.contains(&(idx as u64)) {
+                    by_reg.entry(f.region.clone()).or_default().push((id, amt));
+                }
+            }
+        }
+        let mut out = BTreeMap::new();
+        for (reg, rows) in by_reg {
+            let min_amt = rows.iter().map(|&(_, a)| a).min().unwrap();
+            let max_amt = rows.iter().map(|&(_, a)| a).max().unwrap();
+            let uniq: BTreeSet<i64> = rows.iter().map(|&(id, _)| id).collect();
+            if max_amt >= 20 {
+                out.insert(reg, (min_amt, max_amt, uniq.len()));
+            }
+        }
+        out
+    };
+
+    let model_sql = "SELECT region, MIN(amt) AS min_amt, MAX(amt) AS max_amt, COUNT(DISTINCT id) AS uniq_ids FROM lake.public.orders GROUP BY region HAVING MAX(amt) >= 20; -- trailing comment\n";
+    let parsed_model = parse_select_query(model_sql).unwrap();
+    let alignment =
+        analyze_partition_alignment(&parsed_model, "lake.public.orders", "region").unwrap();
+
+    let mut target_state = compute_full(&files);
+    let mut last_snap_id = 2i64;
+    let mut next_snap_id = 3i64;
+    let mut next_row_id = 4i64;
+    let mut rng: u64 = 0xD1FF_2005_F31B_CAFE;
+    let mut next_rand = || {
+        rng = rng.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+        rng >> 33
+    };
+    let partitions = [
+        Some("us"),
+        Some("eu"),
+        Some("ap"),
+        Some("o'reilly"),
+        Some("latam"),
+        None,
+    ];
+
+    let mut affected_steps = 0usize;
+    let mut empty_compaction_steps = 0usize;
+    let mut full_fallback_steps = 0usize;
+
+    for step in 0..200usize {
+        let action = (next_rand() % 10) as usize;
+        match action {
+            // 0..=4: Append 1..=3 rows to a random partition (including NULL & apostrophe keys)
+            0..=4 => {
+                let p = partitions[(next_rand() as usize) % partitions.len()];
+                let n = ((next_rand() % 3) + 1) as usize;
+                let mut rows = Vec::with_capacity(n);
+                for _ in 0..n {
+                    let id = next_row_id;
+                    next_row_id += 1;
+                    let amt = ((next_rand() % 5) * 10) as i64; // 0,10,20,30,40
+                    rows.push((id, amt));
+                }
+                let sid = next_snap_id;
+                next_snap_id += 1;
+                let entry =
+                    append_partition_rows(wh.catalog(), &ident, sid, p, &rows, &format!("s{step}"));
+                files.push(SimFile {
+                    entry,
+                    region: p.map(str::to_owned),
+                    rows,
+                    deleted: BTreeSet::new(),
+                });
+            }
+            // 5..=6: Attach Puffin DV deleting either 1 row (partial) or ALL live rows (0-row
+            // partition drain) in a random live file!
+            5 | 6 => {
+                let candidates: Vec<usize> = files
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, f)| f.deleted.is_empty() && !f.rows.is_empty())
+                    .map(|(i, _)| i)
+                    .collect();
+                if candidates.is_empty() {
+                    continue;
+                }
+                let idx = candidates[(next_rand() as usize) % candidates.len()];
+                let live_positions: Vec<u64> = (0..files[idx].rows.len() as u64)
+                    .filter(|pos| !files[idx].deleted.contains(pos))
+                    .collect();
+                let to_del: Vec<u64> = if action == 5 {
+                    vec![live_positions[(next_rand() as usize) % live_positions.len()]]
+                } else {
+                    live_positions
+                };
+                for &pos in &to_del {
+                    files[idx].deleted.insert(pos);
+                }
+                let all_deleted: Vec<u64> = files[idx].deleted.iter().copied().collect();
+                let sid = next_snap_id;
+                next_snap_id += 1;
+                attach_partition_dv(
+                    wh.catalog(),
+                    &ident,
+                    sid,
+                    &files[idx].entry,
+                    &all_deleted,
+                    &format!("dv{step}"),
+                );
+            }
+            // 7: Physical compaction (`operation = "replace"`, live-row conservation verified ->
+            // Empty)
+            7 => {
+                let loaded = wh.catalog().load_table(&ident).unwrap();
+                let io = wh.catalog().store();
+                let head = loaded.metadata.current().unwrap();
+                let seq = loaded.metadata.json()["last-sequence-number"]
+                    .as_u64()
+                    .unwrap()
+                    + 1;
+                let live_rows: u64 = files
+                    .iter()
+                    .map(|f| (f.rows.len() - f.deleted.len()) as u64)
+                    .sum();
+                let sid = next_snap_id;
+                next_snap_id += 1;
+                let mut new_files = Vec::new();
+                let mut new_entries = Vec::new();
+                for (fi, f) in files.iter().enumerate() {
+                    let kept: Vec<(i64, i64)> = f
+                        .rows
+                        .iter()
+                        .enumerate()
+                        .filter(|(i, _)| !f.deleted.contains(&(*i as u64)))
+                        .map(|(_, &r)| r)
+                        .collect();
+                    if kept.is_empty() {
+                        continue;
+                    }
+                    let path = format!("{loc}/data/cmp-{step}-{fi}.parquet");
+                    let bytes = format!("cmp:{kept:?}").into_bytes();
+                    io.put(&path, &bytes).unwrap();
+                    let entry = Entry {
+                        content: 0,
+                        path,
+                        spec_id: 0,
+                        partition: BTreeMap::from([(
+                            "region".to_owned(),
+                            f.region
+                                .as_deref()
+                                .map_or(Literal::Null, |r| Literal::String(r.to_owned())),
+                        )]),
+                        size: bytes.len() as u64,
+                        count: kept.len() as u64,
+                        snapshot: sid,
+                        sequence: seq,
+                        file_sequence: seq,
+                        ..Entry::default()
+                    };
+                    new_entries.push(entry.clone());
+                    new_files.push(SimFile {
+                        entry,
+                        region: f.region.clone(),
+                        rows: kept,
+                        deleted: BTreeSet::new(),
+                    });
+                }
+                if new_entries.is_empty() {
+                    continue;
+                }
+                let mut snap = Snapshot {
+                    snapshot_id: sid,
+                    parent_snapshot_id: Some(head.snapshot_id),
+                    sequence_number: seq,
+                    timestamp_ms: 10_000 + sid * 1_000,
+                    manifest_list: format!("{loc}/metadata/cmp-{step}.avro"),
+                    summary: Summary::from([
+                        ("operation".to_owned(), "replace".to_owned()),
+                        ("total-records".to_owned(), live_rows.to_string()),
+                        ("total-position-deletes".to_owned(), "0".to_owned()),
+                        ("total-equality-deletes".to_owned(), "0".to_owned()),
+                        ("total-delete-files".to_owned(), "0".to_owned()),
+                    ]),
+                    schema_id: Some(0),
+                    first_row_id: None,
+                    added_rows: None,
+                };
+                let (mf, mfb) = manifest::encode_manifest(
+                    &loaded.metadata,
+                    &snap,
+                    format!("{loc}/metadata/cmp-m-{step}.avro"),
+                    &new_entries,
+                    &[],
+                    [0xC1; 16],
+                )
+                .unwrap();
+                io.put(&mf.manifest_path, &mfb).unwrap();
+                let mut list = vec![mf];
+                manifest::allocate_list(&loaded.metadata, &mut snap, &mut list).unwrap();
+                io.put(
+                    &snap.manifest_list,
+                    &manifest::encode_list(&snap, &list, [0xC2; 16]).unwrap(),
+                )
+                .unwrap();
+                let next = loaded.metadata.with_snapshot(&snap).unwrap();
+                wh.catalog()
+                    .commit_table_from_loaded(
+                        &ident,
+                        &loaded,
+                        &next,
+                        &CommitOptions::new().with_write_origin(WriteOrigin::Override),
+                    )
+                    .unwrap();
+                files = new_files;
+            }
+            // 8..=9: Upstream logical `CREATE OR REPLACE` (`operation = "replace"`) mutating rows
+            // across ALL 3 logical-replace variants: summary `refresh_mode`, properties-anchored
+            // `refresh_mode` (even with unchanged live-row count!), and external row-count change
+            // WITHOUT `refresh_mode`, over BOTH non-null and `NULL` partitions!
+            _ => {
+                let p = partitions[(next_rand() as usize) % partitions.len()];
+                let loaded = wh.catalog().load_table(&ident).unwrap();
+                let io = wh.catalog().store();
+                let head = loaded.metadata.current().unwrap();
+                let seq = loaded.metadata.json()["last-sequence-number"]
+                    .as_u64()
+                    .unwrap()
+                    + 1;
+                let sid = next_snap_id;
+                next_snap_id += 1;
+                let new_row = (next_row_id, ((next_rand() % 5) * 10 + 20) as i64);
+                next_row_id += 1;
+                let variant = (next_rand() % 3) as usize;
+                // Rewrite all live files AND mutate the selected partition!
+                // Variant 2 (external row-modifying replace without `gooseflow.refresh_mode`)
+                // always appends `new_row` so live-row count strictly changes.
+                let mut new_files = Vec::new();
+                let mut new_entries = Vec::new();
+                let mut total_live = 0u64;
+                let mut mutated = false;
+                for (fi, f) in files.iter().enumerate() {
+                    let mut kept: Vec<(i64, i64)> = f
+                        .rows
+                        .iter()
+                        .enumerate()
+                        .filter(|(i, _)| !f.deleted.contains(&(*i as u64)))
+                        .map(|(_, &r)| r)
+                        .collect();
+                    if f.region.as_deref() == p && !mutated {
+                        if variant == 2 || kept.is_empty() {
+                            kept.push(new_row);
+                        } else {
+                            kept[0] = new_row;
+                        }
+                        mutated = true;
+                    }
+                    if kept.is_empty() {
+                        continue;
+                    }
+                    total_live += kept.len() as u64;
+                    let path = format!("{loc}/data/lrep-{step}-{fi}.parquet");
+                    let bytes = format!("lrep:{kept:?}").into_bytes();
+                    io.put(&path, &bytes).unwrap();
+                    let entry = Entry {
+                        content: 0,
+                        path,
+                        spec_id: 0,
+                        partition: BTreeMap::from([(
+                            "region".to_owned(),
+                            f.region
+                                .as_deref()
+                                .map_or(Literal::Null, |r| Literal::String(r.to_owned())),
+                        )]),
+                        size: bytes.len() as u64,
+                        count: kept.len() as u64,
+                        snapshot: sid,
+                        sequence: seq,
+                        file_sequence: seq,
+                        ..Entry::default()
+                    };
+                    new_entries.push(entry.clone());
+                    new_files.push(SimFile {
+                        entry,
+                        region: f.region.clone(),
+                        rows: kept,
+                        deleted: BTreeSet::new(),
+                    });
+                }
+                if !mutated {
+                    let path = format!("{loc}/data/lrep-{step}-new.parquet");
+                    let bytes = format!("lrep:{new_row:?}").into_bytes();
+                    io.put(&path, &bytes).unwrap();
+                    total_live += 1;
+                    let entry = Entry {
+                        content: 0,
+                        path,
+                        spec_id: 0,
+                        partition: BTreeMap::from([(
+                            "region".to_owned(),
+                            p.map_or(Literal::Null, |r| Literal::String(r.to_owned())),
+                        )]),
+                        size: bytes.len() as u64,
+                        count: 1,
+                        snapshot: sid,
+                        sequence: seq,
+                        file_sequence: seq,
+                        ..Entry::default()
+                    };
+                    new_entries.push(entry.clone());
+                    new_files.push(SimFile {
+                        entry,
+                        region: p.map(str::to_owned),
+                        rows: vec![new_row],
+                        deleted: BTreeSet::new(),
+                    });
+                }
+                let mode = if action == 8 {
+                    "full"
+                } else {
+                    "partition_recompute"
+                };
+                let mut summary = Summary::from([
+                    ("operation".to_owned(), "replace".to_owned()),
+                    ("total-records".to_owned(), total_live.to_string()),
+                    ("total-position-deletes".to_owned(), "0".to_owned()),
+                    ("total-equality-deletes".to_owned(), "0".to_owned()),
+                    ("total-delete-files".to_owned(), "0".to_owned()),
+                ]);
+                if variant == 0 {
+                    summary.insert("gooseflow.refresh_mode".to_owned(), mode.to_owned());
+                }
+                let mut snap = Snapshot {
+                    snapshot_id: sid,
+                    parent_snapshot_id: Some(head.snapshot_id),
+                    sequence_number: seq,
+                    timestamp_ms: 10_000 + sid * 1_000,
+                    manifest_list: format!("{loc}/metadata/lrep-{step}.avro"),
+                    summary,
+                    schema_id: Some(0),
+                    first_row_id: None,
+                    added_rows: None,
+                };
+                let (mf, mfb) = manifest::encode_manifest(
+                    &loaded.metadata,
+                    &snap,
+                    format!("{loc}/metadata/lrep-m-{step}.avro"),
+                    &new_entries,
+                    &[],
+                    [0xD1; 16],
+                )
+                .unwrap();
+                io.put(&mf.manifest_path, &mfb).unwrap();
+                let mut list = vec![mf];
+                manifest::allocate_list(&loaded.metadata, &mut snap, &mut list).unwrap();
+                io.put(
+                    &snap.manifest_list,
+                    &manifest::encode_list(&snap, &list, [0xD2; 16]).unwrap(),
+                )
+                .unwrap();
+                let mut next = loaded.metadata.with_snapshot(&snap).unwrap();
+                if variant == 1 {
+                    let mut j = next.json().clone();
+                    j["properties"]["gooseflow.lineage_snapshot_id"] = json!(sid.to_string());
+                    j["properties"]["gooseflow.refresh_mode"] = json!(mode);
+                    next = TableMetadata::validate(j).unwrap();
+                }
+                wh.catalog()
+                    .commit_table_from_loaded(
+                        &ident,
+                        &loaded,
+                        &next,
+                        &CommitOptions::new().with_write_origin(WriteOrigin::Override),
+                    )
+                    .unwrap();
+                files = new_files;
+            }
+        }
+
+        // Batch ~25% of steps into multi-hop `(from_id -> mid -> to_id]` windows (except on the
+        // final step, which always drains) so multi-hop logical-replace + compaction sequences
+        // are thoroughly exercised across BOTH `loader -> build_cascade_plan` AND
+        // `diff_affected_partitions`!
+        if step < 199 && (next_rand() % 4) == 0 {
+            continue;
+        }
+
+        let loaded_meta = wh.catalog().load_table(&ident).unwrap().metadata;
+        let cur_snap_id = loaded_meta.current().unwrap().snapshot_id;
+        let oracle = compute_full(&files);
+
+        // Verify `loader::catalog_state_from_iceberg_metadata -> build_cascade_plan` NEVER plans
+        // `NoOp` when logical data actually changed!
+        let src_cat_state = catalog_state_from_iceberg_metadata(loaded_meta.json());
+        let dt_models = parse_models_sql(&format!(
+            "CREATE FLOW TABLE lake.public.region_stats FRESHNESS = '1s' AS {model_sql}"
+        ))
+        .unwrap();
+        let cat_map = BTreeMap::from([
+            ("lake.public.orders".to_owned(), src_cat_state),
+            (
+                "lake.public.region_stats".to_owned(),
+                gooseflow_flock::TableCatalogState {
+                    current_snapshot_id: Some(last_snap_id),
+                    upstream_watermarks: BTreeMap::from([(
+                        "lake.public.orders".to_owned(),
+                        last_snap_id,
+                    )]),
+                    query_hash: Some(dt_models[0].query_hash()),
+                    ..Default::default()
+                },
+            ),
+        ]);
+        let cascade_plan =
+            gooseflow_flock::build_cascade_plan(&["lake.public.orders"], &dt_models, &cat_map)
+                .unwrap();
+        if cascade_plan.waves[0].mode.mode == CascadeMode::NoOp {
+            assert_eq!(
+                target_state, oracle,
+                "step {step} (window {last_snap_id}..={cur_snap_id}): build_cascade_plan planned NoOp despite logical divergence!"
+            );
+        }
+
+        let rep = wh
+            .diff_affected_partitions(
+                "lake.public.orders",
+                Some(last_snap_id),
+                cur_snap_id,
+                DEFAULT_MAX_AFFECTED_PARTITIONS,
+            )
+            .unwrap();
+
+        match &rep.scope {
+            PartitionScope::Empty => {
+                empty_compaction_steps += 1;
+                // NoOp: target_state stays unchanged; MUST equal oracle!
+            }
+            PartitionScope::Affected { values, .. } => {
+                affected_steps += 1;
+                // Also assert SQL builder succeeds cleanly with trailing `; -- comment`!
+                let sql = build_partition_scoped_recompute_sql(
+                    "lake.public.region_stats",
+                    last_snap_id,
+                    &[
+                        "region".to_owned(),
+                        "min_amt".to_owned(),
+                        "max_amt".to_owned(),
+                        "uniq_ids".to_owned(),
+                    ],
+                    "lake.public.orders",
+                    cur_snap_id,
+                    model_sql,
+                    &alignment,
+                    values,
+                )
+                .unwrap();
+                assert!(!sql.contains(';'), "step {step}: {sql}");
+                assert!(!sql.contains("-- trailing comment"), "step {step}: {sql}");
+
+                // Execute exact semantics of:
+                //   SELECT ... FROM target WHERE (region IS NULL OR region NOT IN (affected))
+                //   UNION ALL
+                //   SELECT ... FROM (model over source WHERE region IN (affected))
+                let affected_set: BTreeSet<String> = values
+                    .iter()
+                    .map(|v| {
+                        let lit = v.to_sql_literal();
+                        lit[1..lit.len() - 1].replace("''", "'")
+                    })
+                    .collect();
+                target_state.retain(|k, _| match k {
+                    None => true,
+                    Some(s) => !affected_set.contains(s),
+                });
+                let scoped_files: Vec<SimFile> = files
+                    .iter()
+                    .filter(|f| f.region.as_ref().is_some_and(|r| affected_set.contains(r)))
+                    .cloned()
+                    .collect();
+                for (k, v) in compute_full(&scoped_files) {
+                    target_state.insert(k, v);
+                }
+            }
+            PartitionScope::FullTable { .. } => {
+                full_fallback_steps += 1;
+                target_state = oracle.clone();
+            }
+        }
+
+        assert_eq!(
+            target_state, oracle,
+            "step {step} (action={action}, scope={:?}): AffectedPartitions != FullRefresh!",
+            rep.scope
+        );
+        last_snap_id = cur_snap_id;
+    }
+
+    assert!(
+        affected_steps >= 40,
+        "expected >= 40 affected steps, got {affected_steps}"
+    );
+    assert!(
+        empty_compaction_steps >= 5,
+        "expected >= 5 compaction empty steps, got {empty_compaction_steps}"
+    );
+    assert!(
+        full_fallback_steps >= 10,
+        "expected >= 10 full fallback steps, got {full_fallback_steps}"
+    );
 }

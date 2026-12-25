@@ -46,6 +46,7 @@ const DEFAULT_MAX_SNAP_AGE_MS: u64 = 7 * 24 * 60 * 60 * 1_000;
 
 /// Thresholds governing serverless `Auto-Optimize` triggers and budget routing.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
 pub struct AutoOptimizePolicy {
     pub small_file_threshold: u64,
     pub puffin_dv_file_threshold: u64,

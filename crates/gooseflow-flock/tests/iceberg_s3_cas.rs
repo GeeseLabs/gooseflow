@@ -1146,20 +1146,24 @@ fn s3_cas_commit_from_loaded_o1_validation_get_many_and_nested_iceberg_types() -
     assert_eq!(batch.len(), 3);
     assert_eq!(batch[0], batch[2]);
     assert_eq!(batch[1], io.get(&p1).unwrap());
-    assert!(
-        io.get_many(&[p1.as_str(), &format!("{loc}/metadata/missing.avro")])
-            .is_err()
-    );
 
+    // Run HEAD-only `exists` checks before the error-aborting `get_many` call so no
+    // cancelled sibling GET from `JoinSet` can arrive late on the mock S3 server thread.
     s3.state.lock().unwrap().get_keys.clear();
     s3.state.lock().unwrap().head_keys.clear();
     assert!(CasObjectStore::exists(io.as_ref(), &p1).unwrap());
     assert!(!CasObjectStore::exists(io.as_ref(), &format!("{loc}/metadata/missing.avro")).unwrap());
+    let exists_gets = s3.state.lock().unwrap().get_keys.clone();
     assert!(
-        s3.state.lock().unwrap().get_keys.is_empty(),
-        "exists must use HEAD rather than GET"
+        exists_gets.is_empty(),
+        "exists must use HEAD rather than GET, got: {exists_gets:?}"
     );
     assert_eq!(s3.state.lock().unwrap().head_keys.len(), 2);
+
+    assert!(
+        io.get_many(&[p1.as_str(), &format!("{loc}/metadata/missing.avro")])
+            .is_err()
+    );
 
     // 5. LocalStore::exists and LocalStore::get_many (via S3CasWarehouse::local) preserve order and
     //    deduplicate paths.

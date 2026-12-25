@@ -1568,3 +1568,197 @@ fn compaction_preserves_property_lineage_float_stats_and_delegates_missing_count
         "expected RequiresDelegation when prior head omits total-records, got {delegated:?}"
     );
 }
+
+#[test]
+fn compaction_v3_timestamp_ns_and_timestamptz_ns_pass_multiset_hash() {
+    use arrow_array::Array;
+    use arrow_array::Int64Array;
+    use arrow_array::RecordBatch;
+    use arrow_array::TimestampNanosecondArray;
+    use goose_iceberg_arrow::ParquetCompression;
+    use goose_iceberg_arrow::arrow_schema;
+    use goose_iceberg_arrow::scan;
+    use goose_iceberg_arrow::write_data_file;
+
+    let dir = tempfile::tempdir().unwrap();
+    let wh = S3CasWarehouse::local(dir.path(), "lake", "public").unwrap();
+    let ns = Namespace::single("public").unwrap();
+    wh.catalog().create_namespace(&ns, BTreeMap::new()).unwrap();
+    let ident = TableIdent::new(ns.clone(), "v3_ts_ns").unwrap();
+    let loc = wh.catalog().default_table_location(&ident).unwrap();
+    let fields = vec![
+        Field::new(1, "id", "long", true),
+        Field::new(2, "ts_ns", "timestamp_ns", false),
+        Field::new(3, "tstz_ns", "timestamptz_ns", false),
+    ];
+    let init = TableMetadata::new(
+        3,
+        "88888888-9999-4aaa-8bbb-cccccccccccc",
+        &loc,
+        1_000,
+        &fields,
+    )
+    .unwrap();
+    wh.catalog().create_table(&ident, &init).unwrap();
+    let opts = CommitOptions::new().with_write_origin(WriteOrigin::Override);
+    let schema = arrow_schema(&fields).unwrap();
+
+    for (snap_id, ids, ts_vals, tstz_vals) in [
+        (
+            1i64,
+            vec![1i64, 2],
+            vec![Some(-1i64), None],
+            vec![Some(1_700_000_000_123_456_789i64), Some(0i64)],
+        ),
+        (
+            2i64,
+            vec![3i64],
+            vec![Some(1_700_000_001_999_999_999i64)],
+            vec![None],
+        ),
+    ] {
+        let loaded = wh.catalog().load_table(&ident).unwrap();
+        let batch = RecordBatch::try_new(
+            schema.clone(),
+            vec![
+                Arc::new(Int64Array::from(ids)),
+                Arc::new(TimestampNanosecondArray::from(ts_vals)),
+                Arc::new(TimestampNanosecondArray::from(tstz_vals).with_timezone("UTC")),
+            ],
+        )
+        .unwrap();
+        let written = write_data_file(&fields, &[batch], ParquetCompression::Zstd).unwrap();
+        let data_path = format!("{loc}/data/ns{snap_id}.parquet");
+        wh.catalog()
+            .store()
+            .put(&data_path, &written.bytes)
+            .unwrap();
+        let seq = loaded.metadata.json()["last-sequence-number"]
+            .as_u64()
+            .unwrap()
+            + 1;
+        let mut prior_list = loaded
+            .metadata
+            .current()
+            .map(|h| {
+                let b = wh.catalog().store().get(&h.manifest_list).unwrap();
+                manifest::decode_list(h, &b).unwrap()
+            })
+            .unwrap_or_default();
+        let prev_total: u64 = loaded
+            .metadata
+            .current()
+            .and_then(|h| h.summary.get("total-records"))
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(0);
+        let entry = Entry {
+            content: 0,
+            path: data_path,
+            size: written.file_size_in_bytes,
+            count: written.record_count,
+            snapshot: snap_id,
+            sequence: seq,
+            file_sequence: seq,
+            ..Entry::default()
+        };
+        let mut snap = Snapshot {
+            snapshot_id: snap_id,
+            parent_snapshot_id: loaded.metadata.current().map(|h| h.snapshot_id),
+            sequence_number: seq,
+            timestamp_ms: 2_000 + snap_id * 1_000,
+            manifest_list: format!("{loc}/metadata/snap-{snap_id}-list.avro"),
+            summary: Summary::from([
+                ("operation".to_owned(), "append".to_owned()),
+                (
+                    "total-records".to_owned(),
+                    (prev_total + written.record_count).to_string(),
+                ),
+                ("total-position-deletes".to_owned(), "0".to_owned()),
+                ("total-equality-deletes".to_owned(), "0".to_owned()),
+                ("total-delete-files".to_owned(), "0".to_owned()),
+            ]),
+            schema_id: Some(0),
+            first_row_id: None,
+            added_rows: None,
+        };
+        let (m, mb) = manifest::encode_manifest(
+            &loaded.metadata,
+            &snap,
+            format!("{loc}/metadata/snap-{snap_id}-m.avro"),
+            &[entry],
+            &[],
+            [snap_id as u8; 16],
+        )
+        .unwrap();
+        wh.catalog().store().put(&m.manifest_path, &mb).unwrap();
+        prior_list.push(m);
+        manifest::allocate_list(&loaded.metadata, &mut snap, &mut prior_list).unwrap();
+        let mlb = manifest::encode_list(&snap, &prior_list, [12; 16]).unwrap();
+        wh.catalog().store().put(&snap.manifest_list, &mlb).unwrap();
+        let next = loaded.metadata.with_snapshot(&snap).unwrap();
+        wh.catalog()
+            .commit_table_from_loaded(&ident, &loaded, &next, &opts)
+            .unwrap();
+    }
+
+    let policy = AutoOptimizePolicy {
+        small_file_threshold: 2,
+        ..AutoOptimizePolicy::default()
+    };
+    let out = wh
+        .compact_in_place_maintain(
+            "lake.public.v3_ts_ns",
+            &policy,
+            20_000,
+            Some(&WriteOrigin::Override),
+            2,
+        )
+        .unwrap();
+    assert!(matches!(
+        out,
+        InPlaceCompactOutcome::Compacted {
+            replaced_data_files: 2,
+            output_data_files: 1,
+            live_rows: 3,
+            ..
+        }
+    ));
+
+    let after = wh.catalog().load_table(&ident).unwrap();
+    let head = after.metadata.current().unwrap();
+    let live = entries(wh.catalog().store().as_ref(), &after.metadata, head).unwrap();
+    let batches = scan(&after.metadata, &live, &fields, |p| {
+        Ok(wh.catalog().store().get(p)?.into())
+    })
+    .unwrap();
+    let mut rows = Vec::new();
+    for b in batches {
+        let ids = b.column(0).as_any().downcast_ref::<Int64Array>().unwrap();
+        let ts = b
+            .column(1)
+            .as_any()
+            .downcast_ref::<TimestampNanosecondArray>()
+            .unwrap();
+        let tstz = b
+            .column(2)
+            .as_any()
+            .downcast_ref::<TimestampNanosecondArray>()
+            .unwrap();
+        for r in 0..b.num_rows() {
+            rows.push((
+                ids.value(r),
+                (!ts.is_null(r)).then(|| ts.value(r)),
+                (!tstz.is_null(r)).then(|| tstz.value(r)),
+            ));
+        }
+    }
+    rows.sort_unstable();
+    assert_eq!(
+        rows,
+        vec![
+            (1, Some(-1), Some(1_700_000_000_123_456_789)),
+            (2, None, Some(0)),
+            (3, Some(1_700_000_001_999_999_999), None),
+        ]
+    );
+}

@@ -37,6 +37,7 @@ use arrow_array::RecordBatch;
 use arrow_array::StringArray;
 use arrow_array::Time64MicrosecondArray;
 use arrow_array::TimestampMicrosecondArray;
+use arrow_array::TimestampNanosecondArray;
 use goose_iceberg_arrow::ParquetCompression;
 use goose_iceberg_arrow::arrow_schema;
 use goose_iceberg_arrow::lineage_fields;
@@ -517,6 +518,8 @@ fn multiset_row_hash_and_counts(
                 } else if let Some(a) = col.as_any().downcast_ref::<Time64MicrosecondArray>() {
                     hasher.update(a.value(r).to_le_bytes());
                 } else if let Some(a) = col.as_any().downcast_ref::<TimestampMicrosecondArray>() {
+                    hasher.update(a.value(r).to_le_bytes());
+                } else if let Some(a) = col.as_any().downcast_ref::<TimestampNanosecondArray>() {
                     hasher.update(a.value(r).to_le_bytes());
                 } else if let Some(a) = col.as_any().downcast_ref::<Decimal128Array>() {
                     hasher.update(a.value(r).to_le_bytes());

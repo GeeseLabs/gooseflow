@@ -1803,3 +1803,77 @@ fn active_schema_drives_hash_and_recompute_is_snapshot_scoped() -> gooseflow_flo
     assert!(!next.force_full_recompute && next.query_hash.is_none());
     Ok(())
 }
+
+#[test]
+fn untouched_multi_source_missing_schema_id_does_not_block_incremental()
+-> gooseflow_flock::Result<()> {
+    use std::collections::BTreeMap;
+    use std::collections::BTreeSet;
+
+    use gooseflow_flock::cascade::effective_query_hash;
+    use gooseflow_flock::*;
+
+    let models = parse_models_sql(
+        "CREATE FLOW TABLE joined REFRESH_MODE = INCREMENTAL FRESHNESS = '30s' AS
+         SELECT a.id, a.val, b.tag FROM src1 a INNER JOIN src2 b ON a.id = b.id;",
+    )?;
+    let s0 = vec![
+        (1, "id".into(), "long".into(), true),
+        (2, "val".into(), "long".into(), false),
+    ];
+    let mut s1 = s0.clone();
+    s1.push((3, "extra".into(), "string".into(), false));
+    let src1 = TableCatalogState {
+        current_snapshot_id: Some(10),
+        all_snapshot_ids: BTreeSet::from([10]),
+        schemas_by_id: BTreeMap::from([(0, s0), (1, s1.clone())]),
+        active_fields: s1,
+        snapshot_schemas: BTreeMap::new(), // snapshot 10 omits schema-id
+        ..Default::default()
+    };
+    let src2_fields = vec![
+        (1, "id".into(), "long".into(), true),
+        (2, "tag".into(), "string".into(), false),
+    ];
+    let src2 = TableCatalogState {
+        current_snapshot_id: Some(21),
+        all_snapshot_ids: BTreeSet::from([20, 21]),
+        schemas_by_id: BTreeMap::from([(0, src2_fields.clone())]),
+        active_fields: src2_fields,
+        snapshot_schemas: BTreeMap::from([(20, 0), (21, 0)]),
+        snapshot_history: vec![
+            SnapshotSummaryEntry {
+                snapshot_id: 20,
+                parent_snapshot_id: None,
+                transition: UpstreamTransition::IncrementalDelta,
+                estimated_change_pct: 100,
+                is_pure_append: true,
+                total_records: 100,
+            },
+            SnapshotSummaryEntry {
+                snapshot_id: 21,
+                parent_snapshot_id: Some(20),
+                transition: UpstreamTransition::IncrementalDelta,
+                estimated_change_pct: 1,
+                is_pure_append: true,
+                total_records: 101,
+            },
+        ],
+        ..Default::default()
+    };
+    let mut cat = BTreeMap::from([("src1".to_owned(), src1), ("src2".to_owned(), src2)]);
+    let qh = effective_query_hash(&models[0], &cat)?;
+    cat.insert(
+        "joined".to_owned(),
+        TableCatalogState {
+            current_snapshot_id: Some(50),
+            upstream_watermarks: BTreeMap::from([("src1".to_owned(), 10), ("src2".to_owned(), 20)]),
+            query_hash: Some(qh),
+            ..Default::default()
+        },
+    );
+    let plan = build_cascade_plan(&["src1", "src2"], &models, &cat)?;
+    assert_eq!(plan.waves.len(), 1);
+    assert_eq!(plan.waves[0].mode.mode, CascadeMode::IncrementalDelta);
+    Ok(())
+}

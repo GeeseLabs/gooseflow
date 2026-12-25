@@ -585,6 +585,13 @@ impl S3CasWarehouse {
             }
         }
         root_obj.insert("last-updated-ms".to_owned(), Value::from(next_ts));
+        let max_prev = root_obj
+            .get("properties")
+            .and_then(Value::as_object)
+            .and_then(|p| p.get("write.metadata.previous-versions-max"))
+            .and_then(Value::as_str)
+            .and_then(|s| s.parse::<usize>().ok())
+            .unwrap_or(100);
         let meta_log = root_obj
             .entry("metadata-log")
             .or_insert_with(|| Value::Array(Vec::new()));
@@ -593,6 +600,11 @@ impl S3CasWarehouse {
                 "timestamp-ms": prev_ts,
                 "metadata-file": loaded.pointer.metadata_location,
             }));
+            if max_prev == 0 {
+                arr.clear();
+            } else if arr.len() > max_prev {
+                arr.drain(..arr.len() - max_prev);
+            }
         }
 
         let validated = TableMetadata::validate(meta).map_err(|e| {

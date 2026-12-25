@@ -503,7 +503,7 @@ fn historical_schema_compatible(
         return true;
     }
     let Some(&from_schema_id) = src_state.snapshot_schemas.get(&from_id) else {
-        return true;
+        return src_state.schemas_by_id.len() <= 1;
     };
     if Some(from_schema_id) == src_state.schema_id {
         return true;
@@ -850,7 +850,10 @@ pub fn build_cascade_plan(
                     && Some(wm) != src_state.current_snapshot_id
                 {
                     expired_watermark.get_or_insert_with(|| (src.clone(), wm));
-                } else if !historical_schema_compatible(&src_state, wm, &diff_cols) {
+                } else if (Some(wm) != src_state.current_snapshot_id
+                    || planned_modes.contains_key(src))
+                    && !historical_schema_compatible(&src_state, wm, &diff_cols)
+                {
                     incompatible_schema_source.get_or_insert_with(|| src.clone());
                 }
             }

@@ -8,8 +8,10 @@
 
 ### Managed publication
 
-GooseFlow jobs send `write_origin = "gooseflow"` so a server that enforces
-managed writes can authorise them.
+GooseFlow jobs send `write_origin = {"managed": "gooseflow"}` by default
+(or `"override"` under authorized cross-manager `MAINTAIN --override-ownership`,
+and `"adhoc"` for unmanaged origins) so a server that enforces managed writes
+can authorise them.
 
 Both lineage and watermark commits check the prior metadata before writing.
 An absent or blank owner is adopted in the same conditional metadata commit.

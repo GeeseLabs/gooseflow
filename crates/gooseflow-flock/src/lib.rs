@@ -102,6 +102,7 @@ pub use loader::parse_kv_watermarks;
 pub use loader::validate_catalog_state;
 pub use maintain::ExpireMaintainOutcome;
 pub use maintain::dispatch_recluster;
+pub use maintain::dispatch_recluster_with_origin;
 pub use maintain::verify_maintain_transition;
 pub use maintain::verify_metadata_write_ownership;
 pub use optimize::AutoOptimizeDecision;

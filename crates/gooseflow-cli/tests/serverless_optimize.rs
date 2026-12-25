@@ -638,3 +638,193 @@ fn optimize_cli_executes_in_place_maintain_and_reports_compact_outcome() {
     assert_eq!(live_final.len(), 1);
     assert_eq!(live_final[0].count, 2);
 }
+
+#[test]
+fn optimize_cli_override_ownership_propagates_override_write_origin_over_http() {
+    let dir = tempfile::tempdir().unwrap();
+    let gf = seed_postberg_table(dir.path(), 600 << 20, false);
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let captured_origin = Arc::new(Mutex::new(Value::Null));
+    let captured_clone = captured_origin.clone();
+    let server = thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        let mut reader = BufReader::new(stream.try_clone().unwrap());
+        let mut line = String::new();
+        reader.read_line(&mut line).unwrap();
+        let mut content_len = 0usize;
+        loop {
+            let mut h = String::new();
+            reader.read_line(&mut h).unwrap();
+            if h == "\r\n" || h.is_empty() {
+                break;
+            }
+            if let Some((k, v)) = h.split_once(':')
+                && k.eq_ignore_ascii_case("content-length")
+            {
+                content_len = v.trim().parse().unwrap_or(0);
+            }
+        }
+        let mut body = vec![0u8; content_len];
+        if content_len > 0 {
+            reader.read_exact(&mut body).unwrap();
+        }
+        let parsed: Value = serde_json::from_slice(&body).unwrap();
+        *captured_clone.lock().unwrap() = parsed["write_origin"].clone();
+        let resp_body = serde_json::to_vec(&json!({
+            "job_id": "job-override-1",
+            "state": "SUCCEEDED",
+            "total_rows": 0
+        }))
+        .unwrap();
+        let resp = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            resp_body.len()
+        );
+        stream.write_all(resp.as_bytes()).unwrap();
+        stream.write_all(&resp_body).unwrap();
+    });
+
+    let delegated = run_cli(
+        "optimize",
+        "-w",
+        &[
+            gf,
+            "--table=orders".into(),
+            "--override-ownership".into(),
+            "--endpoint".into(),
+            format!("http://{addr}"),
+            "--now-ms=45000".into(),
+        ],
+    )
+    .unwrap();
+    server.join().unwrap();
+    assert_eq!(
+        delegated["tables"][0]["action_taken"],
+        "delegated_recluster"
+    );
+    assert_eq!(*captured_origin.lock().unwrap(), json!("override"));
+
+    // Without `--override-ownership` on an unowned table, `optimize` sends
+    // `{"managed": "gooseflow"}` over HTTP.
+    let unowned_dir = tempfile::tempdir().unwrap();
+    let wh = S3CasWarehouse::local(unowned_dir.path(), "lake", "public").unwrap();
+    let ns = Namespace::single("public").unwrap();
+    wh.catalog().create_namespace(&ns, BTreeMap::new()).unwrap();
+    let ident = TableIdent::new(ns, "events").unwrap();
+    let loc = wh.catalog().default_table_location(&ident).unwrap();
+    let init = TableMetadata::new(
+        3,
+        "88888888-9999-4aaa-8bbb-cccccccccccc",
+        &loc,
+        1_000,
+        &[Field::new(1, "id", "long", true)],
+    )
+    .unwrap();
+    wh.catalog().create_table(&ident, &init).unwrap();
+    let loaded = wh.catalog().load_table(&ident).unwrap();
+    let list_path = format!("{loc}/metadata/snap-1.avro");
+    let snap = Snapshot {
+        snapshot_id: 1,
+        parent_snapshot_id: None,
+        sequence_number: 1,
+        timestamp_ms: 10_000,
+        manifest_list: list_path.clone(),
+        summary: Summary::from([
+            ("operation".to_owned(), "append".to_owned()),
+            ("total-records".to_owned(), "10".to_owned()),
+            (
+                HEALTH_UNCLUSTERED_BYTES_PROP.to_owned(),
+                (600u64 << 20).to_string(),
+            ),
+        ]),
+        schema_id: Some(0),
+        first_row_id: Some(0),
+        added_rows: Some(10),
+    };
+    wh.catalog()
+        .store()
+        .put(
+            &list_path,
+            &manifest::encode_list(&snap, &[], [1; 16]).unwrap(),
+        )
+        .unwrap();
+    let next = loaded.metadata.with_snapshot(&snap).unwrap();
+    wh.catalog()
+        .commit_table_from_loaded(&ident, &loaded, &next, &CommitOptions::new())
+        .unwrap();
+    let unowned_gf = unowned_dir.path().join("Goosefile.toml");
+    std::fs::write(
+        &unowned_gf,
+        format!(
+            "[defaults]\ncatalog = \"lake\"\n\n[catalogs.lake]\ntype = \"iceberg\"\nuri = \"{}\"\nread_only = false\n",
+            unowned_dir.path().display()
+        ),
+    )
+    .unwrap();
+
+    let listener2 = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr2 = listener2.local_addr().unwrap();
+    let captured_origin_2 = Arc::new(Mutex::new(Value::Null));
+    let captured_clone_2 = captured_origin_2.clone();
+    let server2 = thread::spawn(move || {
+        let (mut stream, _) = listener2.accept().unwrap();
+        let mut reader = BufReader::new(stream.try_clone().unwrap());
+        let mut line = String::new();
+        reader.read_line(&mut line).unwrap();
+        let mut content_len = 0usize;
+        loop {
+            let mut h = String::new();
+            reader.read_line(&mut h).unwrap();
+            if h == "\r\n" || h.is_empty() {
+                break;
+            }
+            if let Some((k, v)) = h.split_once(':')
+                && k.eq_ignore_ascii_case("content-length")
+            {
+                content_len = v.trim().parse().unwrap_or(0);
+            }
+        }
+        let mut body = vec![0u8; content_len];
+        if content_len > 0 {
+            reader.read_exact(&mut body).unwrap();
+        }
+        let parsed: Value = serde_json::from_slice(&body).unwrap();
+        *captured_clone_2.lock().unwrap() = parsed["write_origin"].clone();
+        let resp_body = serde_json::to_vec(&json!({
+            "job_id": "job-managed-1",
+            "state": "SUCCEEDED",
+            "total_rows": 0
+        }))
+        .unwrap();
+        let resp = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            resp_body.len()
+        );
+        stream.write_all(resp.as_bytes()).unwrap();
+        stream.write_all(&resp_body).unwrap();
+    });
+
+    let delegated2 = run_cli(
+        "optimize",
+        "-w",
+        &[
+            unowned_gf.display().to_string(),
+            "--table=lake.public.events".into(),
+            "--endpoint".into(),
+            format!("http://{addr2}"),
+            "--now-ms=45000".into(),
+        ],
+    )
+    .unwrap();
+    server2.join().unwrap();
+    assert_eq!(
+        delegated2["tables"][0]["action_taken"],
+        "delegated_recluster"
+    );
+    assert_eq!(
+        *captured_origin_2.lock().unwrap(),
+        json!({"managed": "gooseflow"})
+    );
+}

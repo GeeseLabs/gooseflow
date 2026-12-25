@@ -475,6 +475,16 @@ fn in_place_maintain_folds_puffin_dv_preserves_v3_lineage_and_rebases_occ() {
     .unwrap();
     assert_eq!(live_after.iter().filter(|e| e.content == 1).count(), 0);
     assert_eq!(live_after.iter().filter(|e| e.content == 0).count(), 2);
+    let compacted_output = live_after
+        .iter()
+        .find(|e| e.content == 0 && e.count == 4)
+        .expect("compacted output entry");
+    assert_eq!(
+        (compacted_output.sequence, compacted_output.file_sequence),
+        (2, 5),
+        "compacted file must preserve max source data sequence (2) while advancing file_sequence (5)"
+    );
+    assert_eq!(compacted_output.stats.value_counts.get(&1), Some(&4));
 
     // 2. Conflicting concurrent DV delete on one of the selected files forces safe full rescan!
     let target_for_race = live_after
@@ -1334,5 +1344,227 @@ fn in_place_maintain_preserves_objects_on_uncertain_cas_commit() {
     assert_eq!(
         read_rows_with_lineage(base_wh.catalog(), &ident),
         vec![(20, 1, 1), (30, 2, 2)]
+    );
+}
+
+#[test]
+fn compaction_preserves_property_lineage_float_stats_and_delegates_missing_counters() {
+    use arrow_array::Float64Array;
+    use arrow_array::Int64Array;
+    use arrow_array::RecordBatch;
+    use goose_iceberg_arrow::ParquetCompression;
+    use goose_iceberg_arrow::arrow_schema;
+    use goose_iceberg_arrow::write_data_file;
+    use gooseflow_flock::catalog_state_from_iceberg_metadata;
+
+    let dir = tempfile::tempdir().unwrap();
+    let wh = S3CasWarehouse::local(dir.path(), "lake", "public").unwrap();
+    let ns = Namespace::single("public").unwrap();
+    wh.catalog().create_namespace(&ns, BTreeMap::new()).unwrap();
+    let ident = TableIdent::new(ns.clone(), "floats_and_lineage").unwrap();
+    let loc = wh.catalog().default_table_location(&ident).unwrap();
+    let fields = vec![
+        Field::new(1, "id", "long", true),
+        Field::new(2, "score", "double", false),
+    ];
+    let init = TableMetadata::new(
+        2,
+        "77777777-8888-4999-8aaa-bbbbbbbbbbbb",
+        &loc,
+        1_000,
+        &fields,
+    )
+    .unwrap();
+    wh.catalog().create_table(&ident, &init).unwrap();
+    let opts = CommitOptions::new().with_write_origin(WriteOrigin::Override);
+    let schema = arrow_schema(&fields).unwrap();
+
+    // Append two small files with -0.0, +0.0, and NaN so compaction runs with float stats.
+    for (snap_id, ids, scores) in [
+        (1i64, vec![1i64, 2], vec![-0.0_f64, f64::NAN]),
+        (2i64, vec![3i64], vec![0.0_f64]),
+    ] {
+        let loaded = wh.catalog().load_table(&ident).unwrap();
+        let batch = RecordBatch::try_new(
+            schema.clone(),
+            vec![
+                Arc::new(Int64Array::from(ids)),
+                Arc::new(Float64Array::from(scores)),
+            ],
+        )
+        .unwrap();
+        let written = write_data_file(&fields, &[batch], ParquetCompression::Zstd).unwrap();
+        let data_path = format!("{loc}/data/f{snap_id}.parquet");
+        wh.catalog()
+            .store()
+            .put(&data_path, &written.bytes)
+            .unwrap();
+        let seq = loaded.metadata.json()["last-sequence-number"]
+            .as_u64()
+            .unwrap()
+            + 1;
+        let mut prior_list = loaded
+            .metadata
+            .current()
+            .map(|h| {
+                let b = wh.catalog().store().get(&h.manifest_list).unwrap();
+                manifest::decode_list(h, &b).unwrap()
+            })
+            .unwrap_or_default();
+        let prev_total: u64 = loaded
+            .metadata
+            .current()
+            .and_then(|h| h.summary.get("total-records"))
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(0);
+        let entry = Entry {
+            content: 0,
+            path: data_path,
+            size: written.file_size_in_bytes,
+            count: written.record_count,
+            snapshot: snap_id,
+            sequence: seq,
+            file_sequence: seq,
+            ..Entry::default()
+        };
+        let mut snap = Snapshot {
+            snapshot_id: snap_id,
+            parent_snapshot_id: loaded.metadata.current().map(|h| h.snapshot_id),
+            sequence_number: seq,
+            timestamp_ms: 2_000 + snap_id * 1_000,
+            manifest_list: format!("{loc}/metadata/snap-{snap_id}-list.avro"),
+            summary: Summary::from([
+                ("operation".to_owned(), "append".to_owned()),
+                (
+                    "total-records".to_owned(),
+                    (prev_total + written.record_count).to_string(),
+                ),
+                ("total-position-deletes".to_owned(), "0".to_owned()),
+                ("total-equality-deletes".to_owned(), "0".to_owned()),
+                ("total-delete-files".to_owned(), "0".to_owned()),
+            ]),
+            schema_id: Some(0),
+            first_row_id: None,
+            added_rows: None,
+        };
+        let (m, mb) = manifest::encode_manifest(
+            &loaded.metadata,
+            &snap,
+            format!("{loc}/metadata/snap-{snap_id}-m.avro"),
+            &[entry],
+            &[],
+            [snap_id as u8; 16],
+        )
+        .unwrap();
+        wh.catalog().store().put(&m.manifest_path, &mb).unwrap();
+        prior_list.push(m);
+        manifest::allocate_list(&loaded.metadata, &mut snap, &mut prior_list).unwrap();
+        let mlb = manifest::encode_list(&snap, &prior_list, [9; 16]).unwrap();
+        wh.catalog().store().put(&snap.manifest_list, &mlb).unwrap();
+        let next = loaded.metadata.with_snapshot(&snap).unwrap();
+        wh.catalog()
+            .commit_table_from_loaded(&ident, &loaded, &next, &opts)
+            .unwrap();
+    }
+
+    // Record property-backed GooseFlow lineage anchored to snapshot 2 (simulating watermark
+    // advance).
+    let loaded2 = wh.catalog().load_table(&ident).unwrap();
+    let mut meta_props = loaded2.metadata.json().clone();
+    meta_props["properties"] = serde_json::json!({
+        "goose.managed_by": "gooseflow",
+        "gooseflow.lineage_snapshot_id": "2",
+        "gooseflow.upstream_watermarks": "src=90",
+        "gooseflow.root_cut": "src=90",
+        "gooseflow.query_hash": "qh_abc123"
+    });
+    let updated = TableMetadata::validate(meta_props).unwrap();
+    wh.catalog()
+        .commit_table_from_loaded(&ident, &loaded2, &updated, &opts)
+        .unwrap();
+
+    let policy = AutoOptimizePolicy {
+        small_file_threshold: 2,
+        ..AutoOptimizePolicy::default()
+    };
+    let out = wh
+        .compact_in_place_maintain(
+            "lake.public.floats_and_lineage",
+            &policy,
+            20_000,
+            Some(&WriteOrigin::Override),
+            2,
+        )
+        .unwrap();
+    assert!(matches!(
+        out,
+        InPlaceCompactOutcome::Compacted { live_rows: 3, .. }
+    ));
+
+    let after = wh.catalog().load_table(&ident).unwrap();
+    let head_after = after.metadata.current().unwrap();
+    assert_eq!(
+        head_after
+            .summary
+            .get("gooseflow.upstream_watermarks")
+            .map(String::as_str),
+        Some("src=90")
+    );
+    assert_eq!(
+        head_after
+            .summary
+            .get("gooseflow.query_hash")
+            .map(String::as_str),
+        Some("qh_abc123")
+    );
+    let st = catalog_state_from_iceberg_metadata(after.metadata.json());
+    assert_eq!(st.upstream_watermarks.get("src"), Some(&90));
+
+    let live = entries(wh.catalog().store().as_ref(), &after.metadata, head_after).unwrap();
+    assert_eq!(live.len(), 1);
+    assert_eq!(live[0].stats.value_counts.get(&2), Some(&3));
+    assert_eq!(live[0].stats.nan_value_counts.get(&2), Some(&1));
+
+    // Missing `total-records` on a newly committed head must return RequiresDelegation cleanly
+    // before uploading any compacted Parquet object.
+    let next_seq = after.metadata.json()["last-sequence-number"]
+        .as_u64()
+        .unwrap()
+        + 1;
+    let prior_list_bytes = wh.catalog().store().get(&head_after.manifest_list).unwrap();
+    let prior_list = manifest::decode_list(head_after, &prior_list_bytes).unwrap();
+    let bad_ml_path = format!("{loc}/metadata/snap-25000-list.avro");
+    let bad_snap = Snapshot {
+        snapshot_id: 25_000,
+        parent_snapshot_id: Some(head_after.snapshot_id),
+        sequence_number: next_seq,
+        timestamp_ms: 25_000,
+        manifest_list: bad_ml_path.clone(),
+        summary: Summary::from([("operation".to_owned(), "append".to_owned())]),
+        schema_id: head_after.schema_id,
+        first_row_id: None,
+        added_rows: None,
+    };
+    let bad_ml_bytes = manifest::encode_list(&bad_snap, &prior_list, [11; 16]).unwrap();
+    wh.catalog()
+        .store()
+        .put(&bad_ml_path, &bad_ml_bytes)
+        .unwrap();
+    let bad_validated = after.metadata.with_snapshot(&bad_snap).unwrap();
+    wh.catalog()
+        .commit_table_from_loaded(&ident, &after, &bad_validated, &opts)
+        .unwrap();
+    let delegated = wh
+        .compact_in_place_maintain(
+            "lake.public.floats_and_lineage",
+            &policy,
+            30_000,
+            Some(&WriteOrigin::Override),
+            2,
+        )
+        .unwrap();
+    assert!(
+        matches!(delegated, InPlaceCompactOutcome::RequiresDelegation { .. }),
+        "expected RequiresDelegation when prior head omits total-records, got {delegated:?}"
     );
 }

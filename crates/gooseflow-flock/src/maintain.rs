@@ -142,8 +142,10 @@ pub(crate) fn verify_replace_summary_lookup<'a>(
     let next_eq_opt = parse_lookup_u64(&next, "total-equality-deletes")?;
     let prev_del = parse_lookup_u64(&prior, "total-delete-files")?.unwrap_or(0);
     let next_del = parse_lookup_u64(&next, "total-delete-files")?.unwrap_or(0);
-    let added_pos = parse_lookup_u64(&next, "added-position-deletes")?.unwrap_or(0);
-    let removed_pos = parse_lookup_u64(&next, "removed-position-deletes")?.unwrap_or(0);
+    let added_pos_opt = parse_lookup_u64(&next, "added-position-deletes")?;
+    let removed_pos_opt = parse_lookup_u64(&next, "removed-position-deletes")?;
+    let added_pos = added_pos_opt.unwrap_or(0);
+    let removed_pos = removed_pos_opt.unwrap_or(0);
     let added_del = parse_lookup_u64(&next, "added-delete-files")?.unwrap_or(0);
     if prev_del > 0 {
         ensure!(
@@ -169,6 +171,22 @@ pub(crate) fn verify_replace_summary_lookup<'a>(
     );
     let prev_pos = prev_pos_opt.unwrap_or(0);
     let next_pos = next_pos_opt.unwrap_or(0);
+    if removed_pos_opt.is_some() || added_pos_opt.is_some() {
+        ensure!(
+            prev_pos_opt.is_some() || (removed_pos == 0 && added_pos == 0),
+            reject("replace reported position-delete delta without prior `total-position-deletes`")
+        );
+        let expected_next_pos = prev_pos
+            .checked_sub(removed_pos)
+            .and_then(|v| v.checked_add(added_pos))
+            .ok_or_raise(|| reject("position-delete delta arithmetic overflow"))?;
+        ensure!(
+            expected_next_pos == next_pos,
+            reject(format!(
+                "position-delete count mismatch: {prev_pos} - {removed_pos} + {added_pos} != {next_pos}"
+            ))
+        );
+    }
 
     ensure!(
         prev_eq_opt.is_none() || next_eq_opt.is_some(),

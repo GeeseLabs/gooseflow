@@ -23,6 +23,20 @@ use std::hash::BuildHasher;
 use std::sync::atomic::AtomicU64;
 use std::sync::atomic::Ordering;
 
+use arrow_array::Array;
+use arrow_array::BinaryArray;
+use arrow_array::BooleanArray;
+use arrow_array::Date32Array;
+use arrow_array::Decimal128Array;
+use arrow_array::FixedSizeBinaryArray;
+use arrow_array::Float32Array;
+use arrow_array::Float64Array;
+use arrow_array::Int32Array;
+use arrow_array::Int64Array;
+use arrow_array::RecordBatch;
+use arrow_array::StringArray;
+use arrow_array::Time64MicrosecondArray;
+use arrow_array::TimestampMicrosecondArray;
 use goose_iceberg_arrow::ParquetCompression;
 use goose_iceberg_arrow::arrow_schema;
 use goose_iceberg_arrow::lineage_fields;
@@ -350,7 +364,186 @@ fn next_snapshot_id(meta: &TableMetadata, now_ms: i64) -> Result<i64> {
     Ok(now_ms.max(min_next).max(1))
 }
 
-fn build_replace_summary(prior_head: &Snapshot, live: &[Entry], removed_pos: u64) -> Summary {
+fn effective_gooseflow_lineage(
+    metadata: &TableMetadata,
+    head: &Snapshot,
+) -> BTreeMap<String, String> {
+    const KEYS: [&str; 3] = [
+        "gooseflow.upstream_watermarks",
+        "gooseflow.root_cut",
+        "gooseflow.query_hash",
+    ];
+    let mut out = BTreeMap::new();
+    for key in KEYS {
+        if let Some(val) = head.summary.get(key).filter(|v| !v.is_empty()) {
+            out.insert(key.to_owned(), val.clone());
+        }
+    }
+    if let Some(props) = metadata.json().get("properties").and_then(Value::as_object)
+        && props
+            .get(crate::s3_cas::LINEAGE_SNAPSHOT_ID_PROP)
+            .and_then(Value::as_str)
+            .and_then(|s| s.trim().parse::<i64>().ok())
+            == Some(head.snapshot_id)
+    {
+        for key in KEYS {
+            if let Some(val) = props
+                .get(key)
+                .and_then(Value::as_str)
+                .filter(|v| !v.is_empty())
+            {
+                out.insert(key.to_owned(), val.to_owned());
+            }
+        }
+    }
+    if !out.contains_key("gooseflow.upstream_watermarks")
+        || !out.contains_key("gooseflow.query_hash")
+    {
+        let recovered = crate::loader::catalog_state_from_iceberg_metadata(metadata.json());
+        if !out.contains_key("gooseflow.upstream_watermarks")
+            && !recovered.upstream_watermarks.is_empty()
+        {
+            out.insert(
+                "gooseflow.upstream_watermarks".to_owned(),
+                crate::cascade::format_root_cut(&recovered.upstream_watermarks),
+            );
+        }
+        if !out.contains_key("gooseflow.root_cut") && !recovered.root_cut.is_empty() {
+            out.insert(
+                "gooseflow.root_cut".to_owned(),
+                crate::cascade::format_root_cut(&recovered.root_cut),
+            );
+        }
+        if !out.contains_key("gooseflow.query_hash")
+            && let Some(qh) = recovered.query_hash
+        {
+            out.insert("gooseflow.query_hash".to_owned(), qh);
+        }
+    }
+    out
+}
+
+fn add_u256_mod(acc: &mut [u64; 4], digest: &[u8; 32]) {
+    let mut carry = 0u128;
+    for (i, limb) in acc.iter_mut().enumerate() {
+        let o = i * 8;
+        let d = u64::from_le_bytes([
+            digest[o],
+            digest[o + 1],
+            digest[o + 2],
+            digest[o + 3],
+            digest[o + 4],
+            digest[o + 5],
+            digest[o + 6],
+            digest[o + 7],
+        ]);
+        let sum = u128::from(*limb) + u128::from(d) + carry;
+        *limb = sum as u64;
+        carry = sum >> 64;
+    }
+}
+
+struct MultisetRowDigest {
+    hash: [u64; 4],
+    value_counts: BTreeMap<i32, u64>,
+    nan_counts: BTreeMap<i32, u64>,
+}
+
+/// Computes an order-independent 256-bit row multiset hash
+/// (`sum(SHA-256(field_id, null_tag, canonical_bits)) mod 2^256`) preserving `-0.0`/`NaN`
+/// bit patterns and v3 lineage columns, plus per-field `value_counts` and `nan_value_counts`.
+fn multiset_row_hash_and_counts(
+    fields: &[goose_iceberg_spec::Field],
+    batches: &[RecordBatch],
+) -> Result<MultisetRowDigest> {
+    let mut acc = [0u64; 4];
+    let mut value_counts: BTreeMap<i32, u64> = BTreeMap::new();
+    let mut nan_counts: BTreeMap<i32, u64> = BTreeMap::new();
+    for batch in batches {
+        ensure!(
+            batch.num_columns() == fields.len(),
+            FlockError::new("compaction verification column count mismatch")
+        );
+        let n_rows = batch.num_rows();
+        for (col_idx, field) in fields.iter().enumerate() {
+            *value_counts.entry(field.id).or_default() += n_rows as u64;
+            let col = batch.column(col_idx);
+            if let Some(a) = col.as_any().downcast_ref::<Float32Array>() {
+                let nans = (0..n_rows)
+                    .filter(|&r| !a.is_null(r) && a.value(r).is_nan())
+                    .count() as u64;
+                *nan_counts.entry(field.id).or_default() += nans;
+            } else if let Some(a) = col.as_any().downcast_ref::<Float64Array>() {
+                let nans = (0..n_rows)
+                    .filter(|&r| !a.is_null(r) && a.value(r).is_nan())
+                    .count() as u64;
+                *nan_counts.entry(field.id).or_default() += nans;
+            }
+        }
+        for r in 0..n_rows {
+            let mut hasher = Sha256::new();
+            for (col_idx, field) in fields.iter().enumerate() {
+                hasher.update(field.id.to_le_bytes());
+                let col = batch.column(col_idx);
+                if col.is_null(r) {
+                    hasher.update([0u8]);
+                    continue;
+                }
+                hasher.update([1u8]);
+                if let Some(a) = col.as_any().downcast_ref::<Int32Array>() {
+                    hasher.update(a.value(r).to_le_bytes());
+                } else if let Some(a) = col.as_any().downcast_ref::<Int64Array>() {
+                    hasher.update(a.value(r).to_le_bytes());
+                } else if let Some(a) = col.as_any().downcast_ref::<Float32Array>() {
+                    hasher.update(a.value(r).to_bits().to_le_bytes());
+                } else if let Some(a) = col.as_any().downcast_ref::<Float64Array>() {
+                    hasher.update(a.value(r).to_bits().to_le_bytes());
+                } else if let Some(a) = col.as_any().downcast_ref::<BooleanArray>() {
+                    hasher.update([u8::from(a.value(r))]);
+                } else if let Some(a) = col.as_any().downcast_ref::<StringArray>() {
+                    let b = a.value(r).as_bytes();
+                    hasher.update((b.len() as u64).to_le_bytes());
+                    hasher.update(b);
+                } else if let Some(a) = col.as_any().downcast_ref::<BinaryArray>() {
+                    let b = a.value(r);
+                    hasher.update((b.len() as u64).to_le_bytes());
+                    hasher.update(b);
+                } else if let Some(a) = col.as_any().downcast_ref::<FixedSizeBinaryArray>() {
+                    let b = a.value(r);
+                    hasher.update((b.len() as u64).to_le_bytes());
+                    hasher.update(b);
+                } else if let Some(a) = col.as_any().downcast_ref::<Date32Array>() {
+                    hasher.update(a.value(r).to_le_bytes());
+                } else if let Some(a) = col.as_any().downcast_ref::<Time64MicrosecondArray>() {
+                    hasher.update(a.value(r).to_le_bytes());
+                } else if let Some(a) = col.as_any().downcast_ref::<TimestampMicrosecondArray>() {
+                    hasher.update(a.value(r).to_le_bytes());
+                } else if let Some(a) = col.as_any().downcast_ref::<Decimal128Array>() {
+                    hasher.update(a.value(r).to_le_bytes());
+                } else {
+                    bail!(FlockError::new(format!(
+                        "unsupported Arrow type `{}` for in-place compaction row-hash verification",
+                        col.data_type()
+                    )));
+                }
+            }
+            let digest: [u8; 32] = hasher.finalize().into();
+            add_u256_mod(&mut acc, &digest);
+        }
+    }
+    Ok(MultisetRowDigest {
+        hash: acc,
+        value_counts,
+        nan_counts,
+    })
+}
+
+fn build_replace_summary(
+    metadata: &TableMetadata,
+    prior_head: &Snapshot,
+    live: &[Entry],
+    removed_pos: u64,
+) -> Summary {
     let mut total_records = 0u64;
     let mut total_pos_deletes = 0u64;
     let mut total_data_files = 0u64;
@@ -420,6 +613,9 @@ fn build_replace_summary(prior_head: &Snapshot, live: &[Entry], removed_pos: u64
             HEALTH_UNCLUSTERED_BYTES_PROP.to_owned(),
             unclustered.clone(),
         );
+    }
+    for (k, v) in effective_gooseflow_lineage(metadata, prior_head) {
+        summary.insert(k, v);
     }
     summary
 }
@@ -634,6 +830,21 @@ impl S3CasWarehouse {
                             .to_owned(),
                     });
                 }
+                let prior_has_total = head.summary.contains_key("total-records");
+                let prior_del_files: u64 = head
+                    .summary
+                    .get("total-delete-files")
+                    .and_then(|s| s.parse().ok())
+                    .unwrap_or(0);
+                let prior_has_del_counts = head.summary.contains_key("total-position-deletes")
+                    || head.summary.contains_key("total-equality-deletes");
+                if !prior_has_total || (prior_del_files > 0 && !prior_has_del_counts) {
+                    return Ok(InPlaceCompactOutcome::RequiresDelegation {
+                        reason:
+                            "prior snapshot summary omits required MAINTAIN row/delete counters"
+                                .to_owned(),
+                    });
+                }
                 let batch = match select_in_place_batch(
                     &loaded.metadata,
                     &cur_entries,
@@ -645,6 +856,14 @@ impl S3CasWarehouse {
                     }
                     BatchPlan::Selected(b) => b,
                 };
+                if loaded.metadata.format() == 3
+                    && batch.data_files.iter().any(|f| f.first_row.is_none())
+                {
+                    return Ok(InPlaceCompactOutcome::RequiresDelegation {
+                        reason: "v3 pre-upgrade data file without first_row_id requires compute delegation"
+                            .to_owned(),
+                    });
+                }
 
                 let mut scan_fields = loaded.metadata.fields().to_vec();
                 if loaded.metadata.format() == 3 {
@@ -682,6 +901,7 @@ impl S3CasWarehouse {
                     .trim_end_matches('/');
 
                 let output_entry_template = if output_rows > 0 {
+                    let input_digest = multiset_row_hash_and_counts(&scan_fields, &batches)?;
                     let written = write_data_file(&scan_fields, &batches, ParquetCompression::Zstd)
                         .map_err(|e| {
                             FlockError::new(format!("writing compacted Parquet file: {e:#}"))
@@ -690,15 +910,59 @@ impl S3CasWarehouse {
                     let out_path = format!(
                         "{loc}/data/maintain-{now_ms}-{run_salt:016x}-{attempt}-{hash}.parquet"
                     );
+                    // Use sentinel `u64::MAX` for v3 `first_row`/`sequence` on the probe entry
+                    // so `scan` fails closed if any compacted row accidentally omitted physical
+                    // `_row_id` or `_last_updated_sequence_number`.
+                    let probe_entry = Entry {
+                        content: 0,
+                        path: out_path.clone(),
+                        size: written.file_size_in_bytes,
+                        count: written.record_count,
+                        sequence: if loaded.metadata.format() == 3 {
+                            u64::MAX
+                        } else {
+                            0
+                        },
+                        file_sequence: 0,
+                        first_row: (loaded.metadata.format() == 3).then_some(u64::MAX),
+                        spec_id: batch.spec_id,
+                        partition: batch.partition.clone(),
+                        ..Entry::default()
+                    };
+                    let reread = scan(&loaded.metadata, &[probe_entry], &scan_fields, |_| {
+                        Ok(written.bytes.clone().into())
+                    })
+                    .map_err(|e| {
+                        FlockError::new(format!(
+                            "re-reading compacted Parquet for multiset verification: {e:#}"
+                        ))
+                    })?;
+                    let output_digest = multiset_row_hash_and_counts(&scan_fields, &reread)?;
+                    ensure!(
+                        output_digest.hash == input_digest.hash,
+                        FlockError::new(
+                            "in-place compaction row multiset hash mismatch before upload"
+                        )
+                    );
                     store.put(&out_path, &written.bytes).map_err(|e| {
                         FlockError::new(format!("uploading compacted Parquet `{out_path}`: {e:#}"))
                     })?;
                     let schema_ids: BTreeSet<i32> =
                         loaded.metadata.fields().iter().map(|f| f.id).collect();
                     let mut stats = manifest::ColumnStats::default();
+                    for (id, n) in input_digest.value_counts {
+                        if schema_ids.contains(&id) {
+                            stats.value_counts.insert(id, n);
+                        }
+                    }
                     for (id, n) in written.null_value_counts {
                         if schema_ids.contains(&id) {
                             stats.null_value_counts.insert(id, n);
+                        }
+                    }
+                    for (id, n) in input_digest.nan_counts {
+                        if schema_ids.contains(&id) {
+                            stats.nan_value_counts.insert(id, n);
                         }
                     }
                     for (id, v) in written.lower_bounds {
@@ -770,10 +1034,17 @@ impl S3CasWarehouse {
                     all_new_live.push(e.clone());
                 }
             }
+            let max_data_seq = prep
+                .batch
+                .data_files
+                .iter()
+                .map(|f| f.sequence)
+                .max()
+                .unwrap_or(next_seq);
             let added_entry = prep.output_entry_template.as_ref().map(|tmpl| {
                 let mut entry = tmpl.clone();
                 entry.snapshot = new_snap_id;
-                entry.sequence = next_seq;
+                entry.sequence = max_data_seq;
                 entry.file_sequence = next_seq;
                 entry
             });
@@ -786,7 +1057,7 @@ impl S3CasWarehouse {
                 .delete_files
                 .iter()
                 .fold(0u64, |acc, d| acc.saturating_add(d.count));
-            let summary = build_replace_summary(head, &all_new_live, removed_pos);
+            let summary = build_replace_summary(&loaded.metadata, head, &all_new_live, removed_pos);
             let mut snap = Snapshot {
                 snapshot_id: new_snap_id,
                 parent_snapshot_id: Some(head.snapshot_id),

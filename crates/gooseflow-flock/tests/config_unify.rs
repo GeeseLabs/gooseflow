@@ -776,3 +776,74 @@ fn goosefile_defaults_accepts_catalog_use_database_and_rejects_duplicates() {
     );
     assert!(dup.is_err(), "duplicate catalog + use must be rejected");
 }
+
+#[test]
+fn directory_catalog_enforces_read_only_and_local_watermark_keeps_snapshots_immutable() {
+    let ro_spec = parse_goosefile_spec(
+        r#"
+[catalogs.local_dir]
+type = "directory"
+uri = "./wh"
+"#,
+    )
+    .unwrap();
+    assert!(ro_spec.qualify("local_dir.orders", false).is_ok());
+    let ro_err = ro_spec.qualify("local_dir.orders", true).unwrap_err();
+    assert!(ro_err.to_string().contains("read_only"), "{ro_err}");
+
+    let rw_spec = parse_goosefile_spec(
+        r#"
+[catalogs.local_dir]
+type = "directory"
+uri = "./wh"
+read_only = false
+"#,
+    )
+    .unwrap();
+    assert!(rw_spec.qualify("local_dir.orders", true).is_ok());
+
+    let dir = tempfile::tempdir().unwrap();
+    let table_dir = dir.path().join("t_local");
+    let meta_dir = table_dir.join("metadata");
+    std::fs::create_dir_all(&meta_dir).unwrap();
+    let orig_snap = json!({
+        "snapshot-id": 77,
+        "timestamp-ms": 1_700_000_000_000i64,
+        "summary": { "operation": "append" }
+    });
+    std::fs::write(
+        meta_dir.join("v1.metadata.json"),
+        serde_json::to_vec_pretty(&json!({
+            "format-version": 2,
+            "current-snapshot-id": 77,
+            "last-updated-ms": 1_700_000_000_000i64,
+            "properties": { "write.metadata.previous-versions-max": "1" },
+            "snapshots": [orig_snap.clone()],
+            "metadata-log": []
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    std::fs::write(meta_dir.join("version-hint.text"), "1\n").unwrap();
+
+    for i in 1..=3i64 {
+        let wms = BTreeMap::from([("orders".to_owned(), i * 10)]);
+        gooseflow_flock::advance_iceberg_watermark_metadata(&table_dir, 77, &wms, &wms, "abcdef01")
+            .unwrap();
+    }
+    let doc = gooseflow_flock::loader::load_local_iceberg_metadata(&table_dir)
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        doc["snapshots"][0], orig_snap,
+        "local watermark advance must never mutate committed snapshot summary in place"
+    );
+    assert_eq!(doc["properties"]["gooseflow.lineage_snapshot_id"], "77");
+    assert_eq!(
+        doc["properties"]["gooseflow.upstream_watermarks"],
+        "orders=30"
+    );
+    assert_eq!(doc["metadata-log"].as_array().unwrap().len(), 1);
+    let state = gooseflow_flock::loader::catalog_state_from_iceberg_metadata(&doc);
+    assert_eq!(state.upstream_watermarks.get("orders"), Some(&30));
+}

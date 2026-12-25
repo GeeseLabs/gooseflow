@@ -22,6 +22,7 @@ use std::collections::hash_map::RandomState;
 use std::hash::BuildHasher;
 use std::sync::atomic::AtomicU64;
 use std::sync::atomic::Ordering;
+use std::time::Instant;
 
 use arrow_array::Array;
 use arrow_array::BinaryArray;
@@ -49,7 +50,6 @@ use goose_iceberg_catalog::MANAGED_BY_GOOSEFLOW;
 use goose_iceberg_catalog::S3CasError;
 use goose_iceberg_catalog::WriteOrigin;
 use goose_iceberg_catalog::check_managed_write;
-use goose_iceberg_catalog::entries;
 use goose_iceberg_catalog::table_properties;
 use goose_iceberg_spec::Entry;
 use goose_iceberg_spec::Literal;
@@ -184,6 +184,143 @@ enum BatchPlan {
     Selected(SelectedBatch),
 }
 
+fn encode_literal_key(lit: &Literal) -> Vec<u8> {
+    let mut out = Vec::new();
+    match lit {
+        Literal::Null => out.push(0),
+        Literal::Boolean(b) => {
+            out.push(1);
+            out.push(u8::from(*b));
+        }
+        Literal::Int(v) | Literal::Date(v) => {
+            out.push(2);
+            out.extend_from_slice(&v.to_le_bytes());
+        }
+        Literal::Long(v)
+        | Literal::Time(v)
+        | Literal::Timestamp(v)
+        | Literal::TimestampNanos(v) => {
+            out.push(3);
+            out.extend_from_slice(&v.to_le_bytes());
+        }
+        Literal::Float(v) => {
+            out.push(4);
+            let bits = if v.is_nan() {
+                f32::NAN.to_bits()
+            } else {
+                v.to_bits()
+            };
+            out.extend_from_slice(&bits.to_le_bytes());
+        }
+        Literal::Double(v) => {
+            out.push(5);
+            let bits = if v.is_nan() {
+                f64::NAN.to_bits()
+            } else {
+                v.to_bits()
+            };
+            out.extend_from_slice(&bits.to_le_bytes());
+        }
+        Literal::String(s) => {
+            out.push(6);
+            out.extend_from_slice(s.as_bytes());
+        }
+        Literal::Binary(b) | Literal::Fixed(b) => {
+            out.push(7);
+            out.extend_from_slice(b);
+        }
+        Literal::Uuid(u) => {
+            out.push(8);
+            out.extend_from_slice(u);
+        }
+        Literal::Decimal(d) => {
+            out.push(9);
+            out.extend_from_slice(&d.to_le_bytes());
+        }
+    }
+    out
+}
+
+type PartitionGroupKey = (i32, Vec<(String, Vec<u8>)>);
+
+struct HeadManifests {
+    manifests: Vec<(manifest::ManifestFile, Vec<Entry>)>,
+    entries: Vec<Entry>,
+}
+
+fn partition_group_key(spec_id: i32, partition: &BTreeMap<String, Literal>) -> PartitionGroupKey {
+    let encoded = partition
+        .iter()
+        .map(|(k, v)| (k.clone(), encode_literal_key(v)))
+        .collect();
+    (spec_id, encoded)
+}
+
+fn load_head_manifests(
+    store: &dyn CasObjectStore,
+    table: &TableMetadata,
+    head: &Snapshot,
+) -> Result<HeadManifests> {
+    store
+        .validate_object_path(&head.manifest_list)
+        .map_err(|e| FlockError::new(format!("invalid manifest list path: {e:#}")))?;
+    let list_bytes = store.get(&head.manifest_list).map_err(|e| {
+        FlockError::new(format!(
+            "reading manifest list `{}`: {e:#}",
+            head.manifest_list
+        ))
+    })?;
+    let prior_manifests = manifest::decode_list(head, &list_bytes)
+        .map_err(|e| FlockError::new(format!("decoding manifest list: {e:#}")))?;
+    let live_manifests: Vec<manifest::ManifestFile> = prior_manifests
+        .into_iter()
+        .filter(|mf| mf.added_files_count > 0 || mf.existing_files_count > 0)
+        .collect();
+    for mf in &live_manifests {
+        store
+            .validate_object_path(&mf.manifest_path)
+            .map_err(|e| FlockError::new(format!("invalid manifest path: {e:#}")))?;
+    }
+    let path_refs: Vec<&str> = live_manifests
+        .iter()
+        .map(|mf| mf.manifest_path.as_str())
+        .collect();
+    let fetched = if path_refs.is_empty() {
+        Vec::new()
+    } else {
+        store
+            .get_many(&path_refs)
+            .map_err(|e| FlockError::new(format!("fetching live manifests: {e:#}")))?
+    };
+    ensure!(
+        fetched.len() == live_manifests.len(),
+        FlockError::new("manifest batch fetch count mismatch")
+    );
+    let mut decoded_manifests = Vec::with_capacity(live_manifests.len());
+    let mut all_entries = Vec::new();
+    for (mf, bytes) in live_manifests.into_iter().zip(fetched) {
+        let decoded = manifest::decode_manifest_one(table, head, &mf, &bytes).map_err(|e| {
+            FlockError::new(format!("decoding manifest `{}`: {e:#}", mf.manifest_path))
+        })?;
+        for entry in &decoded.entries {
+            store
+                .validate_object_path(&entry.path)
+                .map_err(|e| FlockError::new(format!("invalid entry path: {e:#}")))?;
+            if let Some(target) = &entry.reference {
+                store.validate_object_path(target).map_err(|e| {
+                    FlockError::new(format!("invalid delete reference path: {e:#}"))
+                })?;
+            }
+        }
+        all_entries.extend(decoded.entries.iter().cloned());
+        decoded_manifests.push((mf, decoded.entries));
+    }
+    Ok(HeadManifests {
+        manifests: decoded_manifests,
+        entries: all_entries,
+    })
+}
+
 fn select_in_place_batch(
     table: &TableMetadata,
     live: &[Entry],
@@ -208,7 +345,12 @@ fn select_in_place_batch(
     }
 
     let effective_budget = (budget_bytes / DECOMPRESSION_HEADROOM_FACTOR).max(1);
-    let mut groups: Vec<(i32, BTreeMap<String, Literal>, Vec<&Entry>)> = Vec::new();
+    type PartitionGroup<'a> = (
+        i32,
+        BTreeMap<String, Literal>,
+        Vec<(bool, String, &'a Entry)>,
+    );
+    let mut groups: BTreeMap<PartitionGroupKey, PartitionGroup<'_>> = BTreeMap::new();
     let mut saw_non_parquet = false;
     let mut saw_dropped_spec = false;
 
@@ -236,28 +378,20 @@ fn select_in_place_batch(
             saw_dropped_spec = true;
             continue;
         }
-        if let Some((_, _, list)) = groups
-            .iter_mut()
-            .find(|(sid, part, _)| *sid == file.spec_id && *part == file.partition)
-        {
-            list.push(file);
-        } else {
-            groups.push((file.spec_id, file.partition.clone(), vec![file]));
-        }
+        let gkey = partition_group_key(file.spec_id, &file.partition);
+        groups
+            .entry(gkey)
+            .or_insert_with(|| (file.spec_id, file.partition.clone(), Vec::new()))
+            .2
+            .push((!has_del, key, file));
     }
 
     let mut saw_over_budget = false;
     let mut best: Option<SelectedBatch> = None;
-    for (spec_id, partition, mut candidates) in groups {
-        candidates.sort_by(|a, b| {
-            let a_has_dv = data_key(a)
-                .ok()
-                .is_some_and(|k| has_applicable_delete(a, &k));
-            let b_has_dv = data_key(b)
-                .ok()
-                .is_some_and(|k| has_applicable_delete(b, &k));
-            (!a_has_dv, a.size, a.sequence, a.path.as_str()).cmp(&(
-                !b_has_dv,
+    for (_, (spec_id, partition, mut candidates)) in groups {
+        candidates.sort_by(|(a_no_dv, _, a), (b_no_dv, _, b)| {
+            (*a_no_dv, a.size, a.sequence, a.path.as_str()).cmp(&(
+                *b_no_dv,
                 b.size,
                 b.sequence,
                 b.path.as_str(),
@@ -270,11 +404,10 @@ fn select_in_place_batch(
         let mut seen_delete_paths = BTreeSet::<String>::new();
         let mut acc_bytes = 0u64;
 
-        for file in candidates {
+        for (_, key, file) in candidates {
             if sel_data.len() >= MAX_BATCH_FILES {
                 break;
             }
-            let key = data_key(file)?;
             let dels: Vec<&Entry> = deletes_by_target
                 .get(&key)
                 .into_iter()
@@ -605,12 +738,16 @@ fn build_replace_summary(
             HEALTH_SMALL_DATA_FILES_PROP.to_owned(),
             small_data_files.to_string(),
         ),
-        (
-            HEALTH_PUFFIN_DV_FILES_PROP.to_owned(),
-            puffin_paths.len().to_string(),
-        ),
         (HEALTH_DELETE_ROW_RATIO_PROP.to_owned(), ratio_str),
     ]);
+    // Emit `goose.puffin_dv_files` only on v3 tables where live deletes are Puffin DVs so v2
+    // position/equality delete files are never masked by `"0"`.
+    if metadata.format() >= 3 && (total_delete_files == 0 || !puffin_paths.is_empty()) {
+        summary.insert(
+            HEALTH_PUFFIN_DV_FILES_PROP.to_owned(),
+            puffin_paths.len().to_string(),
+        );
+    }
     if let Some(unclustered) = prior_head.summary.get(HEALTH_UNCLUSTERED_BYTES_PROP) {
         summary.insert(
             HEALTH_UNCLUSTERED_BYTES_PROP.to_owned(),
@@ -781,6 +918,20 @@ impl S3CasWarehouse {
         origin: Option<&WriteOrigin>,
         max_retries: usize,
     ) -> Result<InPlaceCompactOutcome> {
+        self.compact_in_place_maintain_until(table, policy, now_ms, origin, max_retries, None)
+    }
+
+    /// Deadline-bounded variant of [`Self::compact_in_place_maintain`] that cleans up staged
+    /// artifacts via `PreparedCleanup` if `deadline` elapses before committing.
+    pub fn compact_in_place_maintain_until(
+        &self,
+        table: &str,
+        policy: &AutoOptimizePolicy,
+        now_ms: i64,
+        origin: Option<&WriteOrigin>,
+        max_retries: usize,
+        deadline: Option<Instant>,
+    ) -> Result<InPlaceCompactOutcome> {
         policy.validate()?;
         ensure!(
             now_ms >= 0,
@@ -797,6 +948,11 @@ impl S3CasWarehouse {
         let mut rebased_without_rescan = false;
 
         for attempt in 0..=max_retries {
+            if deadline.is_some_and(|dl| Instant::now() >= dl) {
+                bail!(FlockError::new(format!(
+                    "in-place MAINTAIN compaction deadline expired for `{table}` ({ident})"
+                )));
+            }
             let loaded = self.catalog().load_table(&ident).map_err(|e| {
                 FlockError::new(format!(
                     "loading iceberg-s3 table `{table}` ({ident}) for compaction: {e:#}"
@@ -813,9 +969,10 @@ impl S3CasWarehouse {
                         .to_owned(),
                 });
             }
-            let cur_entries = entries(store.as_ref(), &loaded.metadata, head).map_err(|e| {
-                FlockError::new(format!("loading live entries for `{table}`: {e:#}"))
-            })?;
+            let HeadManifests {
+                manifests: head_manifests,
+                entries: cur_entries,
+            } = load_head_manifests(store.as_ref(), &loaded.metadata, head)?;
 
             if let Some(prev) = &prepared_guard.prepared {
                 if can_reuse_prepared(prev, &loaded.metadata, head.snapshot_id, &cur_entries) {
@@ -1076,36 +1233,19 @@ impl S3CasWarehouse {
             };
 
             // Retain untouched prior manifests verbatim (preserving historical partition specs
-            // and avoiding O(table_rows) next-row-id churn); rewrite only touched manifests.
+            // and avoiding O(table_rows) next-row-id churn); reuse the manifests already decoded
+            // in `load_head_manifests` without re-fetching from object storage.
             let mut staged_paths = Vec::new();
             let stage_result: Result<TableMetadata> = (|| {
-                let prior_list_bytes = store.get(&head.manifest_list).map_err(|e| {
-                    FlockError::new(format!(
-                        "reading manifest list `{}`: {e:#}",
-                        head.manifest_list
-                    ))
-                })?;
-                let prior_manifests = manifest::decode_list(head, &prior_list_bytes)
-                    .map_err(|e| FlockError::new(format!("decoding manifest list: {e:#}")))?;
-
                 let mut retained_manifests = Vec::new();
                 let mut alloc_manifests = Vec::new();
                 let mut touched_data_by_spec = BTreeMap::<i32, (Vec<Entry>, Vec<Entry>)>::new();
                 let mut touched_del_by_spec = BTreeMap::<i32, (Vec<Entry>, Vec<Entry>)>::new();
 
-                for mf in prior_manifests {
-                    if mf.added_files_count == 0 && mf.existing_files_count == 0 {
-                        continue;
-                    }
-                    let mf_bytes = store.get(&mf.manifest_path).map_err(|e| {
-                        FlockError::new(format!("reading manifest `{}`: {e:#}", mf.manifest_path))
-                    })?;
-                    let decoded =
-                        manifest::decode_manifest_one(&loaded.metadata, head, &mf, &mf_bytes)
-                            .map_err(|e| FlockError::new(format!("decoding manifest: {e:#}")))?;
+                for (mf, mf_entries) in head_manifests {
                     if mf.content == 0 {
                         let mut touched = false;
-                        for e in &decoded.entries {
+                        for e in &mf_entries {
                             if prep.batch.data_keys.contains(&data_key(e)?) {
                                 touched = true;
                                 break;
@@ -1121,7 +1261,7 @@ impl S3CasWarehouse {
                             let slot = touched_data_by_spec
                                 .entry(mf.partition_spec_id)
                                 .or_default();
-                            for e in decoded.entries {
+                            for e in mf_entries {
                                 if prep.batch.data_keys.contains(&data_key(&e)?) {
                                     slot.1.push(e);
                                 } else {
@@ -1131,7 +1271,7 @@ impl S3CasWarehouse {
                         }
                     } else {
                         let mut touched = false;
-                        for e in &decoded.entries {
+                        for e in &mf_entries {
                             if prep.batch.delete_keys.contains(&delete_key(e)?) {
                                 touched = true;
                                 break;
@@ -1141,7 +1281,7 @@ impl S3CasWarehouse {
                             retained_manifests.push(mf);
                         } else {
                             let slot = touched_del_by_spec.entry(mf.partition_spec_id).or_default();
-                            for e in decoded.entries {
+                            for e in mf_entries {
                                 if prep.batch.delete_keys.contains(&delete_key(&e)?) {
                                     slot.1.push(e);
                                 } else {
@@ -1264,6 +1404,14 @@ impl S3CasWarehouse {
                     return Err(err);
                 }
             };
+            if deadline.is_some_and(|dl| Instant::now() >= dl) {
+                for p in &staged_paths {
+                    let _ = store.delete(p);
+                }
+                bail!(FlockError::new(format!(
+                    "in-place MAINTAIN compaction deadline expired before commit for `{table}` ({ident})"
+                )));
+            }
 
             let replaced_data_files = prep.batch.data_files.len();
             let folded_delete_files = prep.batch.delete_files.len();

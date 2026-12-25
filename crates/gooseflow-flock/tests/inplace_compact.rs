@@ -1761,4 +1761,46 @@ fn compaction_v3_timestamp_ns_and_timestamptz_ns_pass_multiset_hash() {
             (3, Some(1_700_000_001_999_999_999), None),
         ]
     );
+
+    // Expired deadline aborts `compact_in_place_maintain_until` immediately without mutating head.
+    let err = wh
+        .compact_in_place_maintain_until(
+            "lake.public.v3_ts_ns",
+            &policy,
+            30_000,
+            Some(&WriteOrigin::Override),
+            2,
+            Some(std::time::Instant::now()),
+        )
+        .unwrap_err();
+    assert!(err.to_string().contains("deadline expired"), "{err}");
+
+    // `commit_table_lineage` prunes `metadata-log` per `write.metadata.previous-versions-max`.
+    let mut cur = wh.catalog().load_table(&ident).unwrap();
+    let mut patched = cur.metadata.json().clone();
+    patched["properties"]["write.metadata.previous-versions-max"] = json!("2");
+    cur = wh
+        .catalog()
+        .commit_table_from_loaded(
+            &ident,
+            &cur,
+            &TableMetadata::validate(patched).unwrap(),
+            &opts,
+        )
+        .unwrap();
+    let head_id = cur.metadata.current().unwrap().snapshot_id;
+    for i in 1..=4i64 {
+        let wms = BTreeMap::from([("orders".to_owned(), i)]);
+        wh.advance_watermark_metadata("lake.public.v3_ts_ns", head_id, &wms, &wms, "deadbeef")
+            .unwrap();
+    }
+    let after_wm = wh.catalog().load_table(&ident).unwrap();
+    assert_eq!(
+        after_wm.metadata.json()["metadata-log"]
+            .as_array()
+            .unwrap()
+            .len(),
+        2,
+        "commit_table_lineage must prune metadata-log to previous-versions-max"
+    );
 }

@@ -2673,49 +2673,72 @@ pub fn advance_iceberg_watermark_metadata(
     };
 
     let snapshots = meta
-        .get_mut("snapshots")
-        .and_then(Value::as_array_mut)
+        .get("snapshots")
+        .and_then(Value::as_array)
         .ok_or_raise(|| FlockError::new("Iceberg metadata missing `snapshots` array"))?;
-    let target_snap = snapshots
-        .iter_mut()
-        .find(|s| s.get("snapshot-id").and_then(Value::as_i64) == Some(cur_snap_id))
-        .ok_or_raise(|| {
-            FlockError::new(format!(
-                "Iceberg metadata missing current snapshot {cur_snap_id}"
-            ))
-        })?;
-    let summary_obj = target_snap
-        .as_object_mut()
-        .ok_or_raise(|| FlockError::new("Iceberg snapshot entry is not a JSON object"))?
-        .entry("summary")
-        .or_insert_with(|| Value::Object(serde_json::Map::new()))
-        .as_object_mut()
-        .ok_or_raise(|| FlockError::new("Iceberg snapshot summary is not a JSON object"))?;
-    summary_obj.insert(
-        "gooseflow.upstream_watermarks".to_owned(),
-        Value::String(format_root_cut(upstream_watermarks)),
+    ensure!(
+        snapshots
+            .iter()
+            .any(|s| s.get("snapshot-id").and_then(Value::as_i64) == Some(cur_snap_id)),
+        FlockError::new(format!(
+            "Iceberg metadata missing current snapshot {cur_snap_id}"
+        ))
     );
-    summary_obj.insert(
-        "gooseflow.root_cut".to_owned(),
-        Value::String(format_root_cut(root_cut)),
-    );
-    if !query_hash.is_empty() {
-        summary_obj.insert(
-            "gooseflow.query_hash".to_owned(),
-            Value::String(query_hash.to_owned()),
+
+    let root_obj = meta
+        .as_object_mut()
+        .ok_or_raise(|| FlockError::new("Iceberg metadata root is not a JSON object"))?;
+    {
+        // Keep historical snapshots immutable: record watermark lineage on table-level
+        // `properties` anchored to `cur_snap_id` (matching S3-CAS `commit_table_lineage`).
+        let props = root_obj
+            .entry("properties")
+            .or_insert_with(|| Value::Object(serde_json::Map::new()))
+            .as_object_mut()
+            .ok_or_raise(|| {
+                FlockError::new("Iceberg metadata `properties` is not a JSON object")
+            })?;
+        props.insert(
+            crate::s3_cas::LINEAGE_SNAPSHOT_ID_PROP.to_owned(),
+            Value::String(cur_snap_id.to_string()),
         );
+        props.insert(
+            "gooseflow.upstream_watermarks".to_owned(),
+            Value::String(format_root_cut(upstream_watermarks)),
+        );
+        props.insert(
+            "gooseflow.root_cut".to_owned(),
+            Value::String(format_root_cut(root_cut)),
+        );
+        if !query_hash.is_empty() {
+            props.insert(
+                "gooseflow.query_hash".to_owned(),
+                Value::String(query_hash.to_owned()),
+            );
+        }
     }
 
-    if let Some(root_obj) = meta.as_object_mut() {
-        root_obj.insert("last-updated-ms".to_owned(), Value::from(now_ms));
-        let meta_log = root_obj
-            .entry("metadata-log")
-            .or_insert_with(|| Value::Array(Vec::new()));
-        if let Some(arr) = meta_log.as_array_mut() {
-            arr.push(serde_json::json!({
-                "timestamp-ms": prev_ts,
-                "metadata-file": prev_meta_uri,
-            }));
+    let next_ts = now_ms.max(prev_ts.saturating_add(1));
+    root_obj.insert("last-updated-ms".to_owned(), Value::from(next_ts));
+    let max_prev = root_obj
+        .get("properties")
+        .and_then(Value::as_object)
+        .and_then(|p| p.get("write.metadata.previous-versions-max"))
+        .and_then(Value::as_str)
+        .and_then(|s| s.parse::<usize>().ok())
+        .unwrap_or(100);
+    let meta_log = root_obj
+        .entry("metadata-log")
+        .or_insert_with(|| Value::Array(Vec::new()));
+    if let Some(arr) = meta_log.as_array_mut() {
+        arr.push(serde_json::json!({
+            "timestamp-ms": prev_ts,
+            "metadata-file": prev_meta_uri,
+        }));
+        if max_prev == 0 {
+            arr.clear();
+        } else if arr.len() > max_prev {
+            arr.drain(..arr.len() - max_prev);
         }
     }
 
@@ -2851,6 +2874,42 @@ fn is_iceberg(c: &GoosefileCatalogSpec) -> bool {
 impl GoosefileSpec {
     pub fn qualify(&self, name: &str, write: bool) -> Result<String> {
         if !self.catalogs.values().any(is_iceberg) {
+            if write {
+                if let Some((_, tbl)) = self
+                    .tables
+                    .iter()
+                    .find(|(k, _)| k.eq_ignore_ascii_case(name))
+                {
+                    ensure!(
+                        !tbl.read_only,
+                        FlockError::new(format!("table {name} is read_only"))
+                    );
+                } else {
+                    let explicit_alias = name.split_once('.').map(|(a, _)| a);
+                    if let Some(alias) = explicit_alias
+                        && let Some((cat_alias, cat)) = self
+                            .catalogs
+                            .iter()
+                            .find(|(a, _)| a.eq_ignore_ascii_case(alias))
+                    {
+                        ensure!(
+                            !cat.read_only()
+                                .or(self.defaults.read_only)
+                                .unwrap_or_else(default_read_only),
+                            FlockError::new(format!("catalog {cat_alias} is read_only for {name}"))
+                        );
+                    } else if let Some((cat_alias, cat, _)) =
+                        select_goosefile_warehouse_catalog(self)?
+                    {
+                        ensure!(
+                            !cat.read_only()
+                                .or(self.defaults.read_only)
+                                .unwrap_or_else(default_read_only),
+                            FlockError::new(format!("catalog {cat_alias} is read_only for {name}"))
+                        );
+                    }
+                }
+            }
             return Ok(name.to_owned());
         }
         let parts: Vec<_> = name.split('.').collect();

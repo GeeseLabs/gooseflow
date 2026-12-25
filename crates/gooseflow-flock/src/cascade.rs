@@ -503,7 +503,7 @@ fn historical_schema_compatible(
         return true;
     }
     let Some(&from_schema_id) = src_state.snapshot_schemas.get(&from_id) else {
-        return true;
+        return src_state.schemas_by_id.len() <= 1;
     };
     if Some(from_schema_id) == src_state.schema_id {
         return true;

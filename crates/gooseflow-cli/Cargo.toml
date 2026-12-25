@@ -34,6 +34,8 @@ name = "gooseflow"
 path = "src/main.rs"
 
 [dev-dependencies]
+arrow-array.workspace = true
+goose-iceberg-arrow.workspace = true
 goose-iceberg-catalog.workspace = true
 goose-iceberg-spec.workspace = true
 tempfile.workspace = true

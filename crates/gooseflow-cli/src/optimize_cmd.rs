@@ -24,6 +24,7 @@ use gooseflow_flock::ExpireMaintainOutcome;
 use gooseflow_flock::FlockClientConfig;
 use gooseflow_flock::FlockError;
 use gooseflow_flock::HttpFlockClient;
+use gooseflow_flock::InPlaceCompactOutcome;
 use gooseflow_flock::JobLimits;
 use gooseflow_flock::Result;
 use gooseflow_flock::WriteOrigin;
@@ -135,6 +136,8 @@ pub struct OptimizeTableReport {
     pub action_taken: String,
     pub expired_snapshots: Vec<i64>,
     pub delegated_job_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub compact_outcome: Option<InPlaceCompactOutcome>,
     pub dry_run: bool,
     pub elapsed_ms: u64,
 }
@@ -251,6 +254,13 @@ pub fn execute_optimize_run(req: &OptimizeRunRequest) -> Result<OptimizeRunRepor
             if needs_write {
                 spec.qualify(&table, true)?;
                 verify_metadata_write_ownership(&table, &meta, origin.as_ref())?;
+                if matches!(decision, AutoOptimizeDecision::InPlaceMaintain { .. }) {
+                    warehouse.s3_cas_warehouse(&table, true)?.ok_or_raise(|| {
+                        FlockError::new(format!(
+                            "table `{table}` requires an iceberg-s3 catalog for in-place MAINTAIN"
+                        ))
+                    })?;
+                }
                 if matches!(decision, AutoOptimizeDecision::DelegateRecluster { .. }) {
                     let _ = warehouse.s3_cas_warehouse(&table, true)?;
                     needs_client = true;
@@ -307,6 +317,7 @@ pub fn execute_optimize_run(req: &OptimizeRunRequest) -> Result<OptimizeRunRepor
         } = item;
         let mut expired_snapshots = Vec::new();
         let mut delegated_job_id = None;
+        let mut compact_outcome = None;
         let action_taken = if req.dry_run {
             "dry_run".to_owned()
         } else {
@@ -337,11 +348,18 @@ pub fn execute_optimize_run(req: &OptimizeRunRequest) -> Result<OptimizeRunRepor
                     expirable_snapshot_ids,
                     ..
                 } => {
-                    if !expirable_snapshot_ids.is_empty() {
-                        let s3 = warehouse
-                            .s3_cas_warehouse(&table, true)?
-                            .ok_or_raise(|| FlockError::new("missing iceberg-s3 warehouse"))?;
-                        if let ExpireMaintainOutcome::Expired {
+                    let s3 = warehouse
+                        .s3_cas_warehouse(&table, true)?
+                        .ok_or_raise(|| FlockError::new("missing iceberg-s3 warehouse"))?;
+                    let compact_out = s3.compact_in_place_maintain(
+                        &table,
+                        &req.policy,
+                        now_ms,
+                        origin.as_ref(),
+                        req.max_retries,
+                    )?;
+                    if !expirable_snapshot_ids.is_empty()
+                        && let ExpireMaintainOutcome::Expired {
                             removed_snapshot_ids,
                             ..
                         } = s3.expire_snapshots_maintain(
@@ -350,15 +368,35 @@ pub fn execute_optimize_run(req: &OptimizeRunRequest) -> Result<OptimizeRunRepor
                             now_ms,
                             origin.as_ref(),
                             req.max_retries,
-                        )? {
-                            expired_snapshots = removed_snapshot_ids;
+                        )?
+                    {
+                        expired_snapshots = removed_snapshot_ids;
+                    }
+                    let action = match &compact_out {
+                        InPlaceCompactOutcome::Compacted { .. } => {
+                            if expired_snapshots.is_empty() {
+                                "compacted_in_place".to_owned()
+                            } else {
+                                "compacted_in_place_and_expired_snapshots".to_owned()
+                            }
                         }
-                    }
-                    if expired_snapshots.is_empty() {
-                        "in_place_maintain_planned".to_owned()
-                    } else {
-                        "in_place_maintain_planned_and_expired_snapshots".to_owned()
-                    }
+                        InPlaceCompactOutcome::RequiresDelegation { .. } => {
+                            if expired_snapshots.is_empty() {
+                                "requires_delegation".to_owned()
+                            } else {
+                                "requires_delegation_and_expired_snapshots".to_owned()
+                            }
+                        }
+                        InPlaceCompactOutcome::NoOp => {
+                            if expired_snapshots.is_empty() {
+                                "noop".to_owned()
+                            } else {
+                                "expired_snapshots".to_owned()
+                            }
+                        }
+                    };
+                    compact_outcome = Some(compact_out);
+                    action
                 }
                 AutoOptimizeDecision::DelegateRecluster {
                     sql,
@@ -397,6 +435,7 @@ pub fn execute_optimize_run(req: &OptimizeRunRequest) -> Result<OptimizeRunRepor
             action_taken,
             expired_snapshots,
             delegated_job_id,
+            compact_outcome,
             dry_run: req.dry_run,
             elapsed_ms: u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
         });

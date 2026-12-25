@@ -23,17 +23,24 @@ use std::sync::Arc;
 use std::sync::Mutex;
 use std::thread;
 
+use goose_iceberg_arrow::ParquetCompression;
+use goose_iceberg_arrow::arrow_schema;
+use goose_iceberg_arrow::write_data_file;
+use goose_iceberg_arrow::write_puffin_dv_for_file;
 use goose_iceberg_catalog::CommitOptions;
 use goose_iceberg_catalog::MANAGED_BY_POSTBERG;
 use goose_iceberg_catalog::MANAGED_BY_PROPERTY;
 use goose_iceberg_catalog::WriteOrigin;
+use goose_iceberg_catalog::entries;
 use goose_iceberg_catalog::s3_cas::Namespace;
 use goose_iceberg_catalog::s3_cas::TableIdent;
+use goose_iceberg_spec::Entry;
 use goose_iceberg_spec::Field;
 use goose_iceberg_spec::Snapshot;
 use goose_iceberg_spec::Summary;
 use goose_iceberg_spec::TableMetadata;
 use goose_iceberg_spec::manifest;
+use goose_iceberg_spec::puffin::Roaring64Bitmap;
 use gooseflow_cli::lambda::run_lambda_runtime;
 use gooseflow_cli::run_cli;
 use gooseflow_flock::HEALTH_DELETE_ROW_RATIO_PROP;
@@ -410,4 +417,224 @@ fn aws_lambda_custom_runtime_handles_partial_policy_eventbridge_chunked_errors_a
     });
     assert!(run_lambda_runtime(&eof_addr.to_string(), Some(1)).is_err());
     eof_server.join().unwrap();
+}
+
+#[test]
+fn optimize_cli_executes_in_place_maintain_and_reports_compact_outcome() {
+    let dir = tempfile::tempdir().unwrap();
+    let wh = S3CasWarehouse::local(dir.path(), "lake", "public").unwrap();
+    let ns = Namespace::single("public").unwrap();
+    wh.catalog().create_namespace(&ns, BTreeMap::new()).unwrap();
+    let ident = TableIdent::new(ns, "metrics").unwrap();
+    let loc = wh.catalog().default_table_location(&ident).unwrap();
+
+    let fields = vec![Field::new(1, "id", "long", true)];
+    let init = TableMetadata::new(
+        3,
+        "99999999-aaaa-4bbb-8ccc-dddddddddddd",
+        &loc,
+        1_000,
+        &fields,
+    )
+    .unwrap();
+    wh.catalog().create_table(&ident, &init).unwrap();
+
+    let opts = CommitOptions::new().with_write_origin(WriteOrigin::Override);
+    let io = wh.catalog().store();
+    let make_parquet = |vals: &[i64]| {
+        let batch = arrow_array::RecordBatch::try_new(
+            arrow_schema(&fields).unwrap(),
+            vec![Arc::new(arrow_array::Int64Array::from(vals.to_vec()))],
+        )
+        .unwrap();
+        write_data_file(&fields, &[batch], ParquetCompression::Zstd).unwrap()
+    };
+
+    // Snapshot 1: file 1 [10, 20]
+    let w1 = make_parquet(&[10, 20]);
+    let p1 = format!("{loc}/data/f1.parquet");
+    io.put(&p1, &w1.bytes).unwrap();
+    let e1 = Entry {
+        content: 0,
+        path: p1.clone(),
+        size: w1.file_size_in_bytes,
+        count: 2,
+        snapshot: 1,
+        sequence: 1,
+        file_sequence: 1,
+        ..Entry::default()
+    };
+    let loaded0 = wh.catalog().load_table(&ident).unwrap();
+    let mut s1 = Snapshot {
+        snapshot_id: 1,
+        parent_snapshot_id: None,
+        sequence_number: 1,
+        timestamp_ms: 10_000,
+        manifest_list: format!("{loc}/metadata/s1.avro"),
+        summary: Summary::from([
+            ("operation".to_owned(), "append".to_owned()),
+            ("total-records".to_owned(), "2".to_owned()),
+        ]),
+        schema_id: Some(0),
+        first_row_id: None,
+        added_rows: None,
+    };
+    let (mf1, b1) = manifest::encode_manifest(
+        &loaded0.metadata,
+        &s1,
+        format!("{loc}/metadata/s1-d.avro"),
+        std::slice::from_ref(&e1),
+        &[],
+        [1; 16],
+    )
+    .unwrap();
+    io.put(&mf1.manifest_path, &b1).unwrap();
+    let mut l1 = vec![mf1];
+    manifest::allocate_list(&loaded0.metadata, &mut s1, &mut l1).unwrap();
+    io.put(
+        &s1.manifest_list,
+        &manifest::encode_list(&s1, &l1, [2; 16]).unwrap(),
+    )
+    .unwrap();
+    let loaded1 = wh
+        .catalog()
+        .commit_table_from_loaded(
+            &ident,
+            &loaded0,
+            &loaded0.metadata.with_snapshot(&s1).unwrap(),
+            &opts,
+        )
+        .unwrap();
+
+    // Snapshot 2: file 2 [30] + Puffin DV deleting pos 0 (value=10) from file 1.
+    let w2 = make_parquet(&[30]);
+    let p2 = format!("{loc}/data/f2.parquet");
+    io.put(&p2, &w2.bytes).unwrap();
+    let e2 = Entry {
+        content: 0,
+        path: p2,
+        size: w2.file_size_in_bytes,
+        count: 1,
+        snapshot: 2,
+        sequence: 2,
+        file_sequence: 2,
+        ..Entry::default()
+    };
+    let dv = write_puffin_dv_for_file(&p1, &[0u64].into_iter().collect::<Roaring64Bitmap>(), 2, 2)
+        .unwrap();
+    let dv_path = format!("{loc}/data/dv1.puffin");
+    io.put(&dv_path, &dv.bytes).unwrap();
+    let mut e_dv = dv.entry;
+    e_dv.path = dv_path;
+    e_dv.snapshot = 2;
+    e_dv.sequence = 2;
+    e_dv.file_sequence = 2;
+    let mut s2 = Snapshot {
+        snapshot_id: 2,
+        parent_snapshot_id: Some(1),
+        sequence_number: 2,
+        timestamp_ms: 20_000,
+        manifest_list: format!("{loc}/metadata/s2.avro"),
+        summary: Summary::from([
+            ("operation".to_owned(), "append".to_owned()),
+            ("total-records".to_owned(), "3".to_owned()),
+            ("total-position-deletes".to_owned(), "1".to_owned()),
+            ("total-delete-files".to_owned(), "1".to_owned()),
+            (HEALTH_SMALL_DATA_FILES_PROP.to_owned(), "2".to_owned()),
+            (HEALTH_PUFFIN_DV_FILES_PROP.to_owned(), "1".to_owned()),
+            (
+                HEALTH_DELETE_ROW_RATIO_PROP.to_owned(),
+                "0.333333".to_owned(),
+            ),
+            (HEALTH_UNCLUSTERED_BYTES_PROP.to_owned(), "1024".to_owned()),
+        ]),
+        schema_id: Some(0),
+        first_row_id: None,
+        added_rows: None,
+    };
+    let (mf2_d, b2_d) = manifest::encode_manifest(
+        &loaded1.metadata,
+        &s2,
+        format!("{loc}/metadata/s2-d.avro"),
+        &[e2],
+        &[],
+        [3; 16],
+    )
+    .unwrap();
+    io.put(&mf2_d.manifest_path, &b2_d).unwrap();
+    let (mf2_p, b2_p) = manifest::encode_manifest(
+        &loaded1.metadata,
+        &s2,
+        format!("{loc}/metadata/s2-p.avro"),
+        &[e_dv],
+        &[],
+        [4; 16],
+    )
+    .unwrap();
+    io.put(&mf2_p.manifest_path, &b2_p).unwrap();
+    let mut alloc2 = vec![mf2_d];
+    manifest::allocate_list(&loaded1.metadata, &mut s2, &mut alloc2).unwrap();
+    let l2 = vec![l1[0].clone(), alloc2[0].clone(), mf2_p];
+    io.put(
+        &s2.manifest_list,
+        &manifest::encode_list(&s2, &l2, [5; 16]).unwrap(),
+    )
+    .unwrap();
+    wh.catalog()
+        .commit_table_from_loaded(
+            &ident,
+            &loaded1,
+            &loaded1.metadata.with_snapshot(&s2).unwrap(),
+            &opts,
+        )
+        .unwrap();
+
+    let goosefile = dir.path().join("Goosefile.toml");
+    std::fs::write(
+        &goosefile,
+        format!(
+            "[defaults]\nuse = \"lake.public\"\n\n[catalogs.lake]\ntype = \"iceberg\"\nuri = \"{}\"\nread_only = false\n",
+            dir.path().display()
+        ),
+    )
+    .unwrap();
+
+    let out = run_cli(
+        "optimize",
+        &format!("--workspace={}", goosefile.display()),
+        &[
+            "--table=metrics".into(),
+            "--small-file-threshold=2".into(),
+            "--puffin-dv-threshold=1".into(),
+            "--min-snapshots=1".into(),
+            "--max-snapshot-age-ms=10000".into(),
+            "--now-ms=100000".into(),
+        ],
+    )
+    .unwrap();
+    assert_eq!(
+        out["tables"][0]["action_taken"],
+        "compacted_in_place_and_expired_snapshots"
+    );
+    assert_eq!(out["tables"][0]["compact_outcome"]["status"], "compacted");
+    assert_eq!(
+        out["tables"][0]["compact_outcome"]["replaced_data_files"],
+        2
+    );
+    assert_eq!(
+        out["tables"][0]["compact_outcome"]["folded_delete_files"],
+        1
+    );
+    assert_eq!(out["tables"][0]["compact_outcome"]["live_rows"], 2);
+    assert_eq!(out["tables"][0]["expired_snapshots"], json!([1, 2]));
+
+    let loaded_final = wh.catalog().load_table(&ident).unwrap();
+    let live_final = entries(
+        io.as_ref(),
+        &loaded_final.metadata,
+        loaded_final.metadata.current().unwrap(),
+    )
+    .unwrap();
+    assert_eq!(live_final.len(), 1);
+    assert_eq!(live_final[0].count, 2);
 }

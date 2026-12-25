@@ -539,7 +539,7 @@ fn four_repo_zero_daemon_e2e_postberg_maintain_occ_and_flow_tables() -> Result<(
     let dir = tempfile::tempdir().unwrap();
     let base_wh = S3CasWarehouse::local(dir.path(), "lake", "default").unwrap();
     let inner: Arc<dyn CasObjectStore> = base_wh.catalog().store().clone();
-    let warehouse_uri = dir.path().display().to_string();
+    let warehouse_uri = base_wh.catalog().warehouse().to_owned();
     let seed_cat = S3CasCatalog::new(&warehouse_uri, inner.clone()).unwrap();
     let ident = seed_postberg_cdc_table(&seed_cat);
 
@@ -1456,6 +1456,7 @@ fn live_four_repo_zero_daemon_e2e_bit_exact_parity() -> Result<()> {
     let dir = tempfile::tempdir().unwrap();
     let wh_dir = dir.path().join("warehouse");
     std::fs::create_dir_all(&wh_dir).unwrap();
+    let wh_dir = std::fs::canonicalize(&wh_dir).unwrap();
     let goosefile = dir.path().join("Goosefile.toml");
     std::fs::write(
         &goosefile,
@@ -1475,7 +1476,7 @@ fn live_four_repo_zero_daemon_e2e_bit_exact_parity() -> Result<()> {
 
     let base_wh = S3CasWarehouse::local(&wh_dir, "lake", "default").unwrap();
     let inner: Arc<dyn CasObjectStore> = base_wh.catalog().store().clone();
-    let warehouse_uri = wh_dir.display().to_string();
+    let warehouse_uri = base_wh.catalog().warehouse().to_owned();
     let seed_cat = S3CasCatalog::new(&warehouse_uri, inner.clone()).unwrap();
     let ident = seed_postberg_cdc_table(&seed_cat);
 

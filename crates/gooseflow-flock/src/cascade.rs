@@ -38,6 +38,10 @@ use crate::error::bail;
 use crate::error::ensure;
 use crate::loader::WarehouseStore;
 use crate::loader::iceberg_schema_column_names;
+use crate::partition_diff::DEFAULT_MAX_AFFECTED_PARTITIONS;
+use crate::partition_diff::PartitionScope;
+use crate::partition_diff::analyze_partition_alignment;
+use crate::partition_diff::build_partition_scoped_recompute_sql;
 use crate::sql_ast::INTERNAL_WEIGHT_COL;
 use crate::sql_ast::TableRewrite;
 use crate::sql_ast::build_algebraic_pure_append_aggregate_publish_sql;
@@ -203,6 +207,10 @@ pub enum CascadeMode {
     /// Upstream DT ran FULL replacement, but diff is small and this DT supports
     /// algebraic IVM: compute two-snapshot diff (`to_snap (+1) UNION ALL from_snap (-1)`).
     IncrementalSnapshotDiff,
+    /// Non-monotonic query over an identity-partitioned source recomputing ONLY
+    /// affected partitions extracted via Iceberg `SnapshotDiff` (preserving untouched
+    /// partitions from the prior target snapshot).
+    AffectedPartitions,
     /// Full recomputation pinned to exact upstream snapshots.
     Full,
 }
@@ -283,6 +291,11 @@ pub struct CascadeWave {
     /// pure-append linear `GROUP BY` merges against `target VERSION AS OF prev`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub algebraic_publish_sql: Option<String>,
+    /// `true` when this `Full` wave degraded strictly due to non-monotonic operators
+    /// (`!capability.incremental_supported`) on an initialized, single-source, unchecked
+    /// model, allowing execution to narrow the refresh to affected identity partitions.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub partition_recompute_eligible: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -321,6 +334,7 @@ impl IcebergLineageSummary {
                 CascadeMode::NoOp => "noop",
                 CascadeMode::IncrementalDelta => "incremental",
                 CascadeMode::IncrementalSnapshotDiff => "incremental_snapshot_diff",
+                CascadeMode::AffectedPartitions => "partition_recompute",
                 CascadeMode::Full => "full",
             }
             .into(),
@@ -869,6 +883,7 @@ pub fn build_cascade_plan(
                 target_prev_snapshot_id: self_state.current_snapshot_id,
                 pure_append_publish: false,
                 algebraic_publish_sql: None,
+                partition_recompute_eligible: false,
             });
             continue;
         }
@@ -974,6 +989,18 @@ pub fn build_cascade_plan(
                 planned_pure_append.insert(name.clone());
             }
         }
+        let partition_recompute_eligible = mode_reason.mode == CascadeMode::Full
+            && self_state.current_snapshot_id.is_some()
+            && !self_state.force_full_recompute
+            && !query_changed
+            && !missing_target_lineage
+            && !has_float_schema
+            && m.refresh_mode != RefreshMode::Full
+            && !m.capability.incremental_supported
+            && m.checks.is_empty()
+            && pinned_sources.len() == 1
+            && pinned_sources[0].from_snapshot_id.is_some();
+
         waves.push(CascadeWave {
             wave_index: waves.len(),
             table: name.clone(),
@@ -993,6 +1020,7 @@ pub fn build_cascade_plan(
             target_prev_snapshot_id: self_state.current_snapshot_id,
             pure_append_publish,
             algebraic_publish_sql,
+            partition_recompute_eligible,
         });
     }
 
@@ -1150,7 +1178,7 @@ pub fn rewrite_refresh_sql(
 
     let parsed = parse_select_query(&model.query_sql);
 
-    if mode == CascadeMode::Full {
+    if matches!(mode, CascadeMode::Full | CascadeMode::AffectedPartitions) {
         let mut rewrites = BTreeMap::new();
         for src in pinned_sources {
             let tok = snap_token(src);
@@ -1573,7 +1601,7 @@ pub fn build_iceberg_publish_sql(
 ) -> Result<String> {
     let quoted_table = quote_sql_relation(table);
     match mode {
-        CascadeMode::Full => Ok(format!(
+        CascadeMode::Full | CascadeMode::AffectedPartitions => Ok(format!(
             "CREATE OR REPLACE TABLE {quoted_table} USING ICEBERG AS SELECT * FROM gf_candidate"
         )),
         CascadeMode::IncrementalDelta | CascadeMode::IncrementalSnapshotDiff => {
@@ -1644,7 +1672,7 @@ fn build_direct_iceberg_publish_sql_with_mode(
 ) -> Result<String> {
     let quoted_table = quote_sql_relation(table);
     match mode {
-        CascadeMode::Full => Ok(format!(
+        CascadeMode::Full | CascadeMode::AffectedPartitions => Ok(format!(
             "CREATE OR REPLACE TABLE {quoted_table} USING ICEBERG AS\n{resolved_query_sql}"
         )),
         CascadeMode::IncrementalDelta | CascadeMode::IncrementalSnapshotDiff => {
@@ -1889,7 +1917,7 @@ impl<E: FlockExecutor> CascadeOrchestrator<E> {
         let tenant_id = self.tenant_map.tenant_for(wave.priority).to_owned();
         let publish_req = FlockJobRequest {
             write_origin: crate::client::gooseflow_origin(),
-            sql: atomic_sql(wave, publish_sql, lineage),
+            sql: atomic_sql(wave, wave.mode.mode, publish_sql, lineage),
             tenant_id: Some(tenant_id),
             idempotency_key: Some(base_idempotency_key.to_owned()),
             wait_ms: Some(5_000),
@@ -2097,11 +2125,27 @@ impl<E: FlockExecutor> CascadeOrchestrator<E> {
 
             // Direct server-side Iceberg CTAS path for unchecked waves: avoids
             // routing all rows through Flock's row-capped `gf_candidate` input.
-            if let ExecutionPublishMode::DirectIceberg { warehouse, .. } = publish_mode
+            if let ExecutionPublishMode::DirectIceberg { warehouse, models } = publish_mode
                 && wave.checks.is_empty()
             {
-                let direct_cols: Option<Vec<String>> = match wave.mode.mode {
-                    CascadeMode::Full => Some(Vec::new()),
+                let mut effective_mode = wave.mode.mode;
+                let mut partition_scoped_sql = None;
+                if wave.partition_recompute_eligible
+                    && let Some(wh) = warehouse
+                    && let Some(model) = models
+                        .iter()
+                        .find(|m| m.name.eq_ignore_ascii_case(&wave.table))
+                {
+                    partition_scoped_sql =
+                        try_build_partition_recompute_sql(wave, model, &watermarks, wh);
+                    if partition_scoped_sql.is_some() {
+                        effective_mode = CascadeMode::AffectedPartitions;
+                        run.mode = CascadeMode::AffectedPartitions;
+                        run.degraded_reason = None;
+                    }
+                }
+                let direct_cols: Option<Vec<String>> = match effective_mode {
+                    CascadeMode::Full | CascadeMode::AffectedPartitions => Some(Vec::new()),
                     CascadeMode::IncrementalDelta | CascadeMode::IncrementalSnapshotDiff => {
                         if let Some(wh) = warehouse {
                             let cols = wh.schema_column_names(&wave.table)?;
@@ -2115,12 +2159,37 @@ impl<E: FlockExecutor> CascadeOrchestrator<E> {
                 };
 
                 if let Some(cols) = direct_cols {
-                    let direct_sql = if let Some(alg_sql) = resolved_algebraic_sql {
+                    let direct_idempotency_key = if effective_mode
+                        == CascadeMode::AffectedPartitions
+                        || wave.recompute_from.is_some()
+                    {
+                        let mode_tag = if effective_mode == CascadeMode::AffectedPartitions {
+                            "partition_recompute"
+                        } else {
+                            "recompute"
+                        };
+                        let mode_digest = crate::sql_ast::fnv1a_hex64(&[
+                            &endpoints,
+                            &wave.query_hash,
+                            &format_root_cut(&wave.aligned_root_cut),
+                            mode_tag,
+                        ]);
+                        format!(
+                            "gf:{}:base={}:cut={mode_digest}",
+                            wave.table,
+                            wave.target_prev_snapshot_id.unwrap_or(0)
+                        )
+                    } else {
+                        idempotency_key.clone()
+                    };
+                    let direct_sql = if let Some(part_sql) = partition_scoped_sql {
+                        part_sql
+                    } else if let Some(alg_sql) = resolved_algebraic_sql {
                         alg_sql
                     } else {
                         build_direct_iceberg_publish_sql_with_mode(
                             &wave.table,
-                            wave.mode.mode,
+                            effective_mode,
                             &resolved_sql,
                             wave.target_prev_snapshot_id,
                             &cols,
@@ -2131,18 +2200,19 @@ impl<E: FlockExecutor> CascadeOrchestrator<E> {
                         write_origin: crate::client::gooseflow_origin(),
                         sql: atomic_sql(
                             wave,
+                            effective_mode,
                             direct_sql,
                             &IcebergLineageSummary::build(
                                 &watermarks,
                                 &wave.aligned_root_cut,
-                                wave.mode.mode,
+                                effective_mode,
                                 "",
-                                &idempotency_key,
+                                &direct_idempotency_key,
                                 &wave.query_hash,
                             ),
                         ),
                         tenant_id: Some(tenant_id),
-                        idempotency_key: Some(idempotency_key.clone()),
+                        idempotency_key: Some(direct_idempotency_key.clone()),
                         wait_ms: Some(5_000),
                         limits: crate::JobLimits {
                             timeout_ms: Some(300_000),
@@ -2180,9 +2250,9 @@ impl<E: FlockExecutor> CascadeOrchestrator<E> {
                     let lineage = IcebergLineageSummary::build(
                         &watermarks,
                         &wave.aligned_root_cut,
-                        wave.mode.mode,
+                        effective_mode,
                         &pub_job.job_id,
-                        &idempotency_key,
+                        &direct_idempotency_key,
                         &wave.query_hash,
                     );
                     let snap_id = match self
@@ -2213,7 +2283,7 @@ impl<E: FlockExecutor> CascadeOrchestrator<E> {
                     }
                     executed.push(ExecutedWave {
                         table: wave.table.clone(),
-                        mode: wave.mode.mode,
+                        mode: effective_mode,
                         job_id: Some(pub_job.job_id),
                         quality_gate: Vec::new(),
                         blocker: None,
@@ -2371,7 +2441,86 @@ fn pinned_schema_survives_concurrent_append() {
     assert!(pinned.active_fields[0].3);
 }
 
-fn atomic_sql(wave: &CascadeWave, sql: String, lineage: &IcebergLineageSummary) -> String {
+fn try_build_partition_recompute_sql(
+    wave: &CascadeWave,
+    model: &FlowTableModel,
+    watermarks: &BTreeMap<String, i64>,
+    warehouse: &WarehouseStore,
+) -> Option<String> {
+    let prev_snap = wave.target_prev_snapshot_id?;
+    if wave.pinned_sources.len() != 1 || wave.recompute_from.is_some() {
+        return None;
+    }
+    let src = &wave.pinned_sources[0];
+    let from_snap = src.from_snapshot_id?;
+    let to_snap = watermarks
+        .get(&src.table)
+        .copied()
+        .unwrap_or(src.to_snapshot_id);
+    let s3 = warehouse.s3_cas_warehouse(&src.table, false).ok()??;
+    let report = s3
+        .diff_affected_partitions(
+            &src.table,
+            Some(from_snap),
+            to_snap,
+            DEFAULT_MAX_AFFECTED_PARTITIONS,
+        )
+        .ok()?;
+    if report.schema_evolved {
+        return None;
+    }
+    let PartitionScope::Affected {
+        source_column,
+        values,
+        ..
+    } = report.scope
+    else {
+        return None;
+    };
+    let (clean_sql, parsed) = crate::sql_ast::slice_select_query_sql(&model.query_sql).ok()?;
+    let alignment = analyze_partition_alignment(&parsed, &src.table, &source_column)?;
+    // If target metadata evolved out-of-band past `prev_snap`'s schema, degrade to Full so
+    // CTAS cleanly resets the target schema instead of failing at SQL column bind time.
+    if let Ok(Some(target_meta)) = warehouse.load_table_metadata(&wave.table) {
+        let cur_schema_id = target_meta
+            .get("current-schema-id")
+            .and_then(serde_json::Value::as_i64);
+        let prev_schema_id = target_meta
+            .get("snapshots")
+            .and_then(serde_json::Value::as_array)
+            .and_then(|snaps| {
+                snaps.iter().find(|s| {
+                    s.get("snapshot-id").and_then(serde_json::Value::as_i64) == Some(prev_snap)
+                })
+            })
+            .and_then(|s| s.get("schema-id").and_then(serde_json::Value::as_i64));
+        if prev_schema_id.is_some() && cur_schema_id != prev_schema_id {
+            return None;
+        }
+    }
+    let target_cols = warehouse.schema_column_names(&wave.table).ok()?;
+    if target_cols.is_empty() {
+        return None;
+    }
+    build_partition_scoped_recompute_sql(
+        &wave.table,
+        prev_snap,
+        &target_cols,
+        &src.table,
+        to_snap,
+        clean_sql,
+        &alignment,
+        &values,
+    )
+    .ok()
+}
+
+fn atomic_sql(
+    wave: &CascadeWave,
+    effective_mode: CascadeMode,
+    sql: String,
+    lineage: &IcebergLineageSummary,
+) -> String {
     let mut options = vec![format!(
         "'expected_snapshot_id' = '{}'",
         wave.target_prev_snapshot_id
@@ -2397,7 +2546,7 @@ fn atomic_sql(wave: &CascadeWave, sql: String, lineage: &IcebergLineageSummary) 
         return format!("{head} WITH ({}){tail}", options.join(", "));
     }
     options.push("'goose.managed_by' = 'gooseflow'".into());
-    if wave.mode.mode == CascadeMode::Full
+    if effective_mode == CascadeMode::Full
         && (wave.target_prev_snapshot_id.is_some() || wave.recompute_from.is_some())
     {
         options.push("'gooseflow.recompute_after_snapshot' = NULL".into());

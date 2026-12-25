@@ -55,7 +55,7 @@ mod loader_tests {
                 {
                     "snapshot-id": 41,
                     "timestamp-ms": 1000,
-                    "summary": { "operation": "append", "total-records": "10", "added-records": "10" }
+                    "summary": { "operation": "append", "total-records": "990", "added-records": "990" }
                 },
                 {
                     "snapshot-id": 42,
@@ -63,7 +63,7 @@ mod loader_tests {
                     "timestamp-ms": 2000,
                     "summary": {
                         "operation": "append",
-                        "total-records": "20",
+                        "total-records": "1000",
                         "added-records": "10"
                     }
                 },

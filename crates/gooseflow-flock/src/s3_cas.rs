@@ -498,6 +498,27 @@ impl S3CasWarehouse {
         root_cut: &BTreeMap<String, i64>,
         query_hash: &str,
     ) -> Result<()> {
+        self.advance_watermark_metadata_with_uuids(
+            table,
+            expected_snapshot_id,
+            upstream_watermarks,
+            root_cut,
+            query_hash,
+            &BTreeMap::new(),
+        )
+    }
+
+    /// Atomically updates GooseFlow watermarks and upstream source `table-uuid`
+    /// lineage on a pure compaction-only NOOP advance via S3-CAS.
+    pub fn advance_watermark_metadata_with_uuids(
+        &self,
+        table: &str,
+        expected_snapshot_id: i64,
+        upstream_watermarks: &BTreeMap<String, i64>,
+        root_cut: &BTreeMap<String, i64>,
+        query_hash: &str,
+        upstream_table_uuids: &BTreeMap<String, String>,
+    ) -> Result<()> {
         let mut updates = BTreeMap::from([
             (
                 LINEAGE_SNAPSHOT_ID_PROP.to_owned(),
@@ -512,7 +533,75 @@ impl S3CasWarehouse {
         if !query_hash.is_empty() {
             updates.insert("gooseflow.query_hash".to_owned(), query_hash.to_owned());
         }
+        if !upstream_table_uuids.is_empty() {
+            updates.insert(
+                "gooseflow.upstream_table_uuids".to_owned(),
+                crate::loader::format_kv_strings(upstream_table_uuids),
+            );
+        }
         self.commit_table_properties(table, expected_snapshot_id, &updates, &[])
+    }
+
+    fn last_run_status_key(&self, table: &str) -> Result<String> {
+        let ident = self.resolve_ident(table)?;
+        let ns_path = ident.namespace.levels().join("/");
+        let wh = self.catalog.warehouse().trim_end_matches('/');
+        Ok(format!(
+            "{wh}/_catalog/status/{ns_path}/{}.last_run.json",
+            ident.name
+        ))
+    }
+
+    /// Persists the latest per-table execution diagnostics (`LastRun`), including
+    /// failed or `quality_blocked` attempts on tables without a committed snapshot.
+    pub fn persist_last_run(&self, table: &str, run: &crate::cascade::LastRun) -> Result<()> {
+        let key = self.last_run_status_key(table)?;
+        let bytes = serde_json::to_vec(run)
+            .or_raise(|| FlockError::new(format!("serializing last_run for `{table}`")))?;
+        let store = self.catalog.store();
+        for _ in 0..8 {
+            let outcome = match store.get_with_etag(&key).map_err(|e| {
+                FlockError::new(format!(
+                    "reading last_run etag for `{table}` at `{key}`: {e:#}"
+                ))
+            })? {
+                Some(existing) => store.put_if_match(&key, &existing.etag, &bytes),
+                None => store.put_if_not_exists(&key, &bytes),
+            }
+            .map_err(|e| {
+                FlockError::new(format!(
+                    "persisting last_run diagnostics for `{table}` at `{key}`: {e:#}"
+                ))
+            })?;
+            if matches!(
+                outcome,
+                goose_iceberg_catalog::ConditionalWrite::Written { .. }
+            ) {
+                return Ok(());
+            }
+        }
+        bail!(FlockError::new(format!(
+            "persisting last_run diagnostics for `{table}` at `{key}`: CAS retry budget exhausted"
+        )))
+    }
+
+    /// Loads previously persisted per-table execution diagnostics (`LastRun`), if any.
+    pub fn load_last_run(&self, table: &str) -> Result<Option<crate::cascade::LastRun>> {
+        let key = self.last_run_status_key(table)?;
+        let Some(obj) = self.catalog.store().get_with_etag(&key).map_err(|e| {
+            FlockError::new(format!(
+                "loading last_run diagnostics for `{table}` at `{key}`: {e:#}"
+            ))
+        })?
+        else {
+            return Ok(None);
+        };
+        let run: crate::cascade::LastRun = serde_json::from_slice(&obj.bytes).or_raise(|| {
+            FlockError::new(format!(
+                "parsing last_run diagnostics for `{table}` at `{key}`"
+            ))
+        })?;
+        Ok(Some(run))
     }
 
     fn commit_table_properties(

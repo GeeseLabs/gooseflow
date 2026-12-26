@@ -1304,22 +1304,21 @@ impl Drop for LiveGooseServer {
     }
 }
 
-fn goose_bin_or_skip() -> Option<PathBuf> {
-    match std::env::var("GOOSE_BIN") {
-        Ok(raw) if !raw.trim().is_empty() => {
-            let p = PathBuf::from(raw.trim());
-            assert!(
-                p.is_file(),
-                "GOOSE_BIN is set to `{}` but the binary does not exist",
-                p.display()
-            );
-            Some(p)
-        }
-        _ => {
-            eprintln!("skipping live four-repo E2E test (GOOSE_BIN not set)");
-            None
-        }
-    }
+fn require_goose_bin() -> PathBuf {
+    let raw = std::env::var("GOOSE_BIN")
+        .expect("GOOSE_BIN must point to a built `goose` binary; silent skipping is forbidden");
+    let trimmed = raw.trim();
+    assert!(
+        !trimmed.is_empty(),
+        "GOOSE_BIN must not be empty; silent skipping is forbidden"
+    );
+    let p = PathBuf::from(trimmed);
+    assert!(
+        p.is_file(),
+        "GOOSE_BIN is set to `{}` but the binary does not exist",
+        p.display()
+    );
+    p
 }
 
 fn pick_free_port() -> u16 {
@@ -1449,10 +1448,9 @@ fn assert_multiset_parity(client: &HttpFlockClient, table: &str, oracle_sql: &st
 /// - Clean `MAINTAIN` compaction -> `WakeTier::L1MetadataOnly` (0 compute jobs)
 /// - Live `OPTIMIZE TABLE` delegation to `goose serve` `/api/v1/jobs`.
 #[test]
+#[ignore = "requires GOOSE_BIN pointing to a live goose binary"]
 fn live_four_repo_zero_daemon_e2e_bit_exact_parity() -> Result<()> {
-    let Some(goose_bin) = goose_bin_or_skip() else {
-        return Ok(());
-    };
+    let goose_bin = require_goose_bin();
     let dir = tempfile::tempdir().unwrap();
     let wh_dir = dir.path().join("warehouse");
     std::fs::create_dir_all(&wh_dir).unwrap();

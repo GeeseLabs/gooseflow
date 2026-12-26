@@ -334,6 +334,7 @@ pub struct Query {
     pub has_with: bool,
     pub ctes: Vec<Cte>,
     pub body: SetExpr,
+    pub order_by: Vec<Expr>,
     pub order_by_span: Option<Span>,
     pub has_limit_or_offset: bool,
     /// Exact byte span of the parsed query tokens (excluding trailing `;` and comments).
@@ -1397,12 +1398,13 @@ impl<'a> Parser<'a> {
 
         let body = self.parse_set_expr()?;
 
+        let mut order_by = Vec::new();
         let order_by_span = if self.is_kw("ORDER") {
             let start = self.cur_start();
             self.pos += 1;
             self.expect_kw("BY")?;
             loop {
-                let _expr = self.parse_expr()?;
+                order_by.push(self.parse_expr()?);
                 let _ = self.eat_kw("ASC") || self.eat_kw("DESC");
                 if self.eat_kw("NULLS") && !self.eat_kw("FIRST") {
                     self.expect_kw("LAST")?;
@@ -1456,6 +1458,7 @@ impl<'a> Parser<'a> {
             has_with,
             ctes,
             body,
+            order_by,
             order_by_span,
             has_limit_or_offset,
             span: Span {
@@ -2724,6 +2727,9 @@ fn collect_query_sources(
         cte_names.push(cte.name.to_ascii_lowercase());
     }
     collect_set_expr_sources(&query.body, cte_names, out);
+    for expr in &query.order_by {
+        collect_expr_sources(expr, cte_names, out);
+    }
     cte_names.truncate(base_len);
 }
 
@@ -2903,6 +2909,16 @@ pub fn classify_query_ast(query: &Query) -> IvmCapability {
     if query.has_limit_or_offset {
         return full_only(
             "global LIMIT/OFFSET/FETCH is non-retractable and degrades to FULL refresh",
+        );
+    }
+    if query.order_by.iter().any(|e| {
+        e.contains_subquery()
+            || e.contains_window()
+            || e.contains_volatile()
+            || e.contains_float_expr()
+    }) {
+        return full_only(
+            "ORDER BY subqueries, windows, volatile, or floating-point expressions degrade to FULL refresh",
         );
     }
 
@@ -3491,6 +3507,9 @@ fn collect_rewrite_edits(
         cte_names.push(cte.name.to_ascii_lowercase());
     }
     collect_set_expr_edits(&query.body, table_rewrites, inject_weight, cte_names, edits);
+    for expr in &query.order_by {
+        collect_expr_edits(expr, table_rewrites, cte_names, edits);
+    }
     cte_names.truncate(base_len);
 }
 
@@ -3996,6 +4015,37 @@ pub fn build_algebraic_pure_append_aggregate_publish_sql(
         delta_selects.join(", "),
         merge_selects.join(",\n  "),
     ))
+}
+
+pub(crate) fn query_uses_wildcard_for_source(sql: &str, source: &SourceReference) -> bool {
+    let Ok(tokens) = lex_sql(sql) else {
+        return true;
+    };
+    let alias = source
+        .alias
+        .as_deref()
+        .unwrap_or_else(|| source.table.rsplit('.').next().unwrap_or_default());
+    for (i, t) in tokens.iter().enumerate() {
+        let prior = i.checked_sub(1).map(|p| &tokens[p]);
+        let dotted = prior.is_some_and(|p| p.is_sym("."));
+        if dotted
+            && i >= 2
+            && tokens[i - 2]
+                .as_ident_text()
+                .is_some_and(|n| !n.eq_ignore_ascii_case(alias))
+        {
+            continue;
+        }
+        if t.is_sym("*")
+            && (dotted
+                || prior.is_some_and(|p| {
+                    p.is_kw("SELECT") || p.is_kw("DISTINCT") || p.is_kw("ALL") || p.is_sym(",")
+                }))
+        {
+            return true;
+        }
+    }
+    false
 }
 
 pub(crate) fn referenced_fields<'a>(

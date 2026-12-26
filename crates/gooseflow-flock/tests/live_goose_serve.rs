@@ -82,22 +82,21 @@ impl Drop for LiveGooseServer {
     }
 }
 
-fn goose_bin_or_skip() -> Option<PathBuf> {
-    match std::env::var("GOOSE_BIN") {
-        Ok(raw) if !raw.trim().is_empty() => {
-            let p = PathBuf::from(raw.trim());
-            assert!(
-                p.is_file(),
-                "GOOSE_BIN is set to `{}` but the binary does not exist",
-                p.display()
-            );
-            Some(p)
-        }
-        _ => {
-            eprintln!("skipping live `goose serve` integration test (GOOSE_BIN not set)");
-            None
-        }
-    }
+fn require_goose_bin() -> PathBuf {
+    let raw = std::env::var("GOOSE_BIN")
+        .expect("GOOSE_BIN must point to a built `goose` binary; silent skipping is forbidden");
+    let trimmed = raw.trim();
+    assert!(
+        !trimmed.is_empty(),
+        "GOOSE_BIN must not be empty; silent skipping is forbidden"
+    );
+    let p = PathBuf::from(trimmed);
+    assert!(
+        p.is_file(),
+        "GOOSE_BIN is set to `{}` but the binary does not exist",
+        p.display()
+    );
+    p
 }
 
 fn pick_free_port() -> u16 {
@@ -219,10 +218,9 @@ fn load_live_state(dir: &Path, table: &str) -> TableCatalogState {
 /// - External `INSERT OVERWRITE` invalidation forcing `FULL` rebuild
 /// - On-disk Iceberg metadata lineage inspection + live SQL result verification
 #[test]
+#[ignore = "requires GOOSE_BIN pointing to a live goose binary"]
 fn live_goose_serve_multihop_checked_compaction_and_overwrite() -> Result<()> {
-    let Some(goose_bin) = goose_bin_or_skip() else {
-        return Ok(());
-    };
+    let goose_bin = require_goose_bin();
     let dir = tempfile::tempdir().unwrap();
     let wh_dir = dir.path().join("warehouse");
     let srv = spawn_live_goose_serve(&goose_bin, &wh_dir);
@@ -418,23 +416,26 @@ fn live_goose_serve_multihop_checked_compaction_and_overwrite() -> Result<()> {
 /// Runs the real `gooseflow` CLI binary (when present in target/debug) against
 /// a live `goose serve` using the exact `examples/` files shipped in the repo.
 #[test]
+#[ignore = "requires GOOSE_BIN pointing to a live goose binary"]
 fn live_goose_serve_examples_cli_end_to_end() -> Result<()> {
-    let Some(goose_bin) = goose_bin_or_skip() else {
-        return Ok(());
-    };
+    let goose_bin = require_goose_bin();
     let root = workspace_root();
     let gf_bin = std::env::var("GOOSEFLOW_BIN")
         .ok()
         .map(|s| PathBuf::from(s.trim()))
         .filter(|p| !p.as_os_str().is_empty())
+        .or_else(|| {
+            std::env::var("CARGO_TARGET_DIR")
+                .ok()
+                .filter(|s| !s.trim().is_empty())
+                .map(|dir| PathBuf::from(dir).join("debug/gooseflow"))
+        })
         .unwrap_or_else(|| root.join("target/debug/gooseflow"));
-    if !gf_bin.is_file() {
-        eprintln!(
-            "skipping CLI subprocess check (`{}` not built; build with `cargo build -p gooseflow-cli`)",
-            gf_bin.display()
-        );
-        return Ok(());
-    }
+    assert!(
+        gf_bin.is_file(),
+        "gooseflow CLI binary missing at `{}`; build with `cargo build -p gooseflow-cli --bin gooseflow` or set GOOSEFLOW_BIN",
+        gf_bin.display()
+    );
 
     let dir = tempfile::tempdir().unwrap();
     let ex_dir = dir.path().join("examples");
@@ -599,10 +600,9 @@ fn assert_multiset_parity(client: &HttpFlockClient, table: &str, oracle_sql: &st
 /// and safely degrade to `CascadeMode::Full` upon schema evolution — matching full-recompute SQL
 /// oracles bit-for-bit at every step.
 #[test]
+#[ignore = "requires GOOSE_BIN pointing to a live goose binary"]
 fn live_goose_serve_affected_partition_recompute_bit_exact_parity() -> Result<()> {
-    let Some(goose_bin) = goose_bin_or_skip() else {
-        return Ok(());
-    };
+    let goose_bin = require_goose_bin();
     let dir = tempfile::tempdir().unwrap();
     let wh_dir = dir.path().join("warehouse");
     let srv = spawn_live_goose_serve(&goose_bin, &wh_dir);

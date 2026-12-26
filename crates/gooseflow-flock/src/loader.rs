@@ -334,6 +334,12 @@ pub fn catalog_state_from_iceberg_metadata(metadata: &Value) -> TableCatalogStat
         .filter(|&id| id > 0);
     let props = &metadata["properties"];
     let mut state = TableCatalogState {
+        table_uuid: metadata
+            .get("table-uuid")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned),
         paused: props["gooseflow.paused"] == "true",
         pause_reason: props["gooseflow.pause_reason"].as_str().map(str::to_owned),
         force_full_recompute: props["gooseflow.recompute_after_snapshot"]
@@ -469,6 +475,12 @@ pub fn catalog_state_from_iceberg_metadata(metadata: &Value) -> TableCatalogStat
         {
             state.query_hash = Some(qh_str.to_owned());
         }
+        if let Some(uuids_str) = summary
+            .get("gooseflow.upstream_table_uuids")
+            .and_then(Value::as_str)
+        {
+            state.upstream_table_uuids = parse_kv_strings(uuids_str);
+        }
     }
 
     // Read table-level GooseFlow lineage properties committed via immutable-snapshot
@@ -503,10 +515,15 @@ pub fn catalog_state_from_iceberg_metadata(metadata: &Value) -> TableCatalogStat
                 .get("gooseflow.refresh_mode")
                 .and_then(Value::as_str)
                 .map(str::to_owned);
-            Some((snap_id, wm, rc, qh, mode))
+            let uuids = props
+                .get("gooseflow.upstream_table_uuids")
+                .and_then(Value::as_str)
+                .map(parse_kv_strings)
+                .unwrap_or_default();
+            Some((snap_id, wm, rc, qh, mode, uuids))
         });
 
-    if let Some((prop_snap_id, prop_wm, prop_rc, prop_qh, prop_mode)) = &prop_lineage {
+    if let Some((prop_snap_id, prop_wm, prop_rc, prop_qh, prop_mode, prop_uuids)) = &prop_lineage {
         // Always upgrade the matching snapshot entry anywhere in history when table-level
         // `gooseflow.refresh_mode` records a logical refresh, even if a subsequent physical
         // compaction advanced `cur_id` while preserving table properties.
@@ -533,6 +550,9 @@ pub fn catalog_state_from_iceberg_metadata(metadata: &Value) -> TableCatalogStat
             }
             if prop_qh.is_some() {
                 state.query_hash = prop_qh.clone();
+            }
+            if !prop_uuids.is_empty() {
+                state.upstream_table_uuids = prop_uuids.clone();
             }
         }
     }
@@ -570,24 +590,33 @@ pub fn catalog_state_from_iceberg_metadata(metadata: &Value) -> TableCatalogStat
                 .and_then(Value::as_str)
                 .filter(|s| !s.is_empty())
                 .map(str::to_owned);
+            let summary_uuids = ancestor_summary
+                .get("gooseflow.upstream_table_uuids")
+                .and_then(Value::as_str)
+                .map(parse_kv_strings)
+                .unwrap_or_default();
             if summary_qh.is_some() || !summary_wm.is_empty() {
                 // When the ancestor snapshot itself carries GooseFlow summary lineage, overlay
                 // property-backed lineage anchored to that exact ancestor so a later external
                 // compaction cannot regress an advanced watermark back to the older summary.
                 let prop_match = prop_lineage
                     .as_ref()
-                    .filter(|(pid, _, _, _, _)| *pid == entry.snapshot_id);
+                    .filter(|(pid, _, _, _, _, _)| *pid == entry.snapshot_id);
                 let ancestor_wm = prop_match
-                    .filter(|(_, wm, _, _, _)| !wm.is_empty())
-                    .map(|(_, wm, _, _, _)| wm.clone())
+                    .filter(|(_, wm, _, _, _, _)| !wm.is_empty())
+                    .map(|(_, wm, _, _, _, _)| wm.clone())
                     .unwrap_or(summary_wm);
                 let ancestor_rc = prop_match
-                    .filter(|(_, _, rc, _, _)| !rc.is_empty())
-                    .map(|(_, _, rc, _, _)| rc.clone())
+                    .filter(|(_, _, rc, _, _, _)| !rc.is_empty())
+                    .map(|(_, _, rc, _, _, _)| rc.clone())
                     .unwrap_or(summary_rc);
                 let ancestor_qh = prop_match
-                    .and_then(|(_, _, _, qh, _)| qh.clone())
+                    .and_then(|(_, _, _, qh, _, _)| qh.clone())
                     .or(summary_qh);
+                let ancestor_uuids = prop_match
+                    .filter(|(_, _, _, _, _, u)| !u.is_empty())
+                    .map(|(_, _, _, _, _, u)| u.clone())
+                    .unwrap_or(summary_uuids);
                 if state.upstream_watermarks.is_empty() {
                     state.upstream_watermarks = ancestor_wm;
                 }
@@ -596,6 +625,9 @@ pub fn catalog_state_from_iceberg_metadata(metadata: &Value) -> TableCatalogStat
                 }
                 if state.query_hash.is_none() {
                     state.query_hash = ancestor_qh;
+                }
+                if state.upstream_table_uuids.is_empty() {
+                    state.upstream_table_uuids = ancestor_uuids;
                 }
                 break;
             }
@@ -672,6 +704,28 @@ pub fn parse_kv_watermarks(raw: &str) -> BTreeMap<String, i64> {
         }
     }
     out
+}
+
+pub fn parse_kv_strings(raw: &str) -> BTreeMap<String, String> {
+    let mut out = BTreeMap::new();
+    for pair in raw.split(',') {
+        let pair = pair.trim();
+        if let Some((k, v)) = pair.split_once('=') {
+            let k = k.trim();
+            let v = v.trim();
+            if !k.is_empty() && !v.is_empty() {
+                out.insert(k.to_owned(), v.to_owned());
+            }
+        }
+    }
+    out
+}
+
+pub fn format_kv_strings(map: &BTreeMap<String, String>) -> String {
+    map.iter()
+        .map(|(k, v)| format!("{k}={v}"))
+        .collect::<Vec<_>>()
+        .join(",")
 }
 
 /// Minimal read-only projection of a warehouse JSON config (`sources`, `tables`,
@@ -781,34 +835,121 @@ impl WarehouseStore {
         root_cut: &BTreeMap<String, i64>,
         query_hash: &str,
     ) -> Result<()> {
+        self.advance_watermark_metadata_with_uuids(
+            table,
+            expected_snapshot_id,
+            upstream_watermarks,
+            root_cut,
+            query_hash,
+            &BTreeMap::new(),
+        )
+    }
+
+    /// Atomically advances upstream watermarks and source table UUID lineage on a
+    /// pure compaction-only NOOP wave.
+    pub fn advance_watermark_metadata_with_uuids(
+        &self,
+        table: &str,
+        expected_snapshot_id: i64,
+        upstream_watermarks: &BTreeMap<String, i64>,
+        root_cut: &BTreeMap<String, i64>,
+        query_hash: &str,
+        upstream_table_uuids: &BTreeMap<String, String>,
+    ) -> Result<()> {
         match self {
             Self::Local(layout) => {
                 if let Some(dir) = layout.table_dir(table) {
-                    advance_iceberg_watermark_metadata(
+                    advance_iceberg_watermark_metadata_with_uuids(
                         &dir,
                         expected_snapshot_id,
                         upstream_watermarks,
                         root_cut,
                         query_hash,
+                        upstream_table_uuids,
                     )?;
                 }
                 Ok(())
             }
-            Self::Registry(r) => r.route(table, true)?.advance_watermark_metadata(
+            Self::Registry(r) => r.route(table, true)?.advance_watermark_metadata_with_uuids(
                 table,
                 expected_snapshot_id,
                 upstream_watermarks,
                 root_cut,
                 query_hash,
+                upstream_table_uuids,
             ),
-            Self::S3Cas(s3) => s3.advance_watermark_metadata(
+            Self::S3Cas(s3) => s3.advance_watermark_metadata_with_uuids(
                 table,
                 expected_snapshot_id,
                 upstream_watermarks,
                 root_cut,
                 query_hash,
+                upstream_table_uuids,
             ),
         }
+    }
+
+    /// Persists per-table `LastRun` execution diagnostics into the warehouse so
+    /// `gooseflow status` observes quality-blocked, failed, and succeeded runs across processes.
+    pub fn persist_last_run(&self, table: &str, run: &crate::cascade::LastRun) -> Result<()> {
+        match self {
+            Self::Local(layout) => {
+                if let Some(dir) = layout.table_dir(table) {
+                    std::fs::create_dir_all(&dir).or_raise(|| {
+                        FlockError::new(format!("creating status directory {}", dir.display()))
+                    })?;
+                    let path = dir.join(".gooseflow-last-run.json");
+                    let tmp = dir.join(".gooseflow-last-run.json.tmp");
+                    let bytes = serde_json::to_vec(run).or_raise(|| {
+                        FlockError::new(format!("serializing last_run for `{table}`"))
+                    })?;
+                    std::fs::write(&tmp, &bytes)
+                        .or_raise(|| FlockError::new(format!("writing {}", tmp.display())))?;
+                    std::fs::rename(&tmp, &path).or_raise(|| {
+                        FlockError::new(format!("renaming {} to {}", tmp.display(), path.display()))
+                    })?;
+                }
+                Ok(())
+            }
+            Self::Registry(r) => r.route(table, true)?.persist_last_run(table, run),
+            Self::S3Cas(s3) => s3.persist_last_run(table, run),
+        }
+    }
+
+    /// Loads persisted per-table `LastRun` diagnostics from the warehouse, if present.
+    pub fn load_last_run(&self, table: &str) -> Result<Option<crate::cascade::LastRun>> {
+        match self {
+            Self::Local(layout) => {
+                let Some(dir) = layout.table_dir(table) else {
+                    return Ok(None);
+                };
+                let path = dir.join(".gooseflow-last-run.json");
+                match std::fs::read(&path) {
+                    Ok(bytes) => {
+                        let run = serde_json::from_slice(&bytes)
+                            .or_raise(|| FlockError::new(format!("parsing {}", path.display())))?;
+                        Ok(Some(run))
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+                    Err(e) => bail!(FlockError::new(format!("reading {}: {e}", path.display()))),
+                }
+            }
+            Self::Registry(r) => r.route(table, false)?.load_last_run(table),
+            Self::S3Cas(s3) => s3.load_last_run(table),
+        }
+    }
+
+    /// Persists `last_run` diagnostics for every table in `catalog` that recorded a run.
+    pub fn persist_catalog_runs(
+        &self,
+        catalog: &BTreeMap<String, TableCatalogState>,
+    ) -> Result<()> {
+        for (table, state) in catalog {
+            if let Some(run) = &state.last_run {
+                self.persist_last_run(table, run)?;
+            }
+        }
+        Ok(())
     }
 }
 
@@ -2630,6 +2771,24 @@ pub fn advance_iceberg_watermark_metadata(
     root_cut: &BTreeMap<String, i64>,
     query_hash: &str,
 ) -> Result<()> {
+    advance_iceberg_watermark_metadata_with_uuids(
+        table_dir,
+        expected_snapshot_id,
+        upstream_watermarks,
+        root_cut,
+        query_hash,
+        &BTreeMap::new(),
+    )
+}
+
+pub fn advance_iceberg_watermark_metadata_with_uuids(
+    table_dir: &Path,
+    expected_snapshot_id: i64,
+    upstream_watermarks: &BTreeMap<String, i64>,
+    root_cut: &BTreeMap<String, i64>,
+    query_hash: &str,
+    upstream_table_uuids: &BTreeMap<String, String>,
+) -> Result<()> {
     let _lock = acquire_table_metadata_lock(table_dir)?;
     let Some((cur_ver, mut meta)) = load_local_iceberg_metadata_versioned(table_dir)? else {
         bail!(FlockError::new(format!(
@@ -2715,6 +2874,12 @@ pub fn advance_iceberg_watermark_metadata(
             props.insert(
                 "gooseflow.query_hash".to_owned(),
                 Value::String(query_hash.to_owned()),
+            );
+        }
+        if !upstream_table_uuids.is_empty() {
+            props.insert(
+                "gooseflow.upstream_table_uuids".to_owned(),
+                Value::String(format_kv_strings(upstream_table_uuids)),
             );
         }
     }

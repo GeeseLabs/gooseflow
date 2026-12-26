@@ -273,11 +273,17 @@ fn partition_group_key(spec_id: i32, partition: &BTreeMap<String, Literal>) -> P
     (spec_id, encoded)
 }
 
+enum LoadedHeadManifests {
+    Loaded(HeadManifests, u64),
+    ExceedsBudget(String),
+}
+
 fn load_head_manifests(
     store: &dyn CasObjectStore,
     table: &TableMetadata,
     head: &Snapshot,
-) -> Result<HeadManifests> {
+    memory_budget_bytes: u64,
+) -> Result<LoadedHeadManifests> {
     store
         .validate_object_path(&head.manifest_list)
         .map_err(|e| FlockError::new(format!("invalid manifest list path: {e:#}")))?;
@@ -287,17 +293,32 @@ fn load_head_manifests(
             head.manifest_list
         ))
     })?;
+    if (list_bytes.len() as u64) > memory_budget_bytes {
+        return Ok(LoadedHeadManifests::ExceedsBudget(
+            "snapshot manifest list exceeds in_place_memory_budget_bytes".to_owned(),
+        ));
+    }
     let prior_manifests = manifest::decode_list(head, &list_bytes)
         .map_err(|e| FlockError::new(format!("decoding manifest list: {e:#}")))?;
     let mut seen_paths = BTreeSet::new();
     let mut unique_paths = Vec::new();
+    let mut manifest_bytes_total = list_bytes.len() as u64;
     for mf in &prior_manifests {
         store
             .validate_object_path(&mf.manifest_path)
             .map_err(|e| FlockError::new(format!("invalid manifest path: {e:#}")))?;
         if seen_paths.insert(mf.manifest_path.as_str()) {
+            manifest_bytes_total = manifest_bytes_total.saturating_add(mf.manifest_length);
             unique_paths.push(mf.manifest_path.as_str());
         }
+    }
+    // Account for both raw Avro manifest buffers and decoded `Entry` records held in memory
+    // before issuing the batch download.
+    let estimated_manifest_mem = manifest_bytes_total.saturating_mul(2);
+    if estimated_manifest_mem > memory_budget_bytes {
+        return Ok(LoadedHeadManifests::ExceedsBudget(
+            "snapshot manifests exceed in_place_memory_budget_bytes".to_owned(),
+        ));
     }
     let fetched = if unique_paths.is_empty() {
         Vec::new()
@@ -350,10 +371,13 @@ fn load_head_manifests(
         })?;
         decoded_manifests.push((mf, decoded.entries));
     }
-    Ok(HeadManifests {
-        manifests: decoded_manifests,
-        entries: validated.entries,
-    })
+    Ok(LoadedHeadManifests::Loaded(
+        HeadManifests {
+            manifests: decoded_manifests,
+            entries: validated.entries,
+        },
+        estimated_manifest_mem,
+    ))
 }
 
 fn select_in_place_batch(
@@ -537,8 +561,9 @@ fn effective_gooseflow_lineage(
     metadata: &TableMetadata,
     head: &Snapshot,
 ) -> BTreeMap<String, String> {
-    const KEYS: [&str; 3] = [
+    const KEYS: [&str; 4] = [
         "gooseflow.upstream_watermarks",
+        "gooseflow.upstream_table_uuids",
         "gooseflow.root_cut",
         "gooseflow.query_hash",
     ];
@@ -566,6 +591,7 @@ fn effective_gooseflow_lineage(
         }
     }
     if !out.contains_key("gooseflow.upstream_watermarks")
+        || !out.contains_key("gooseflow.upstream_table_uuids")
         || !out.contains_key("gooseflow.query_hash")
     {
         let recovered = crate::loader::catalog_state_from_iceberg_metadata(metadata.json());
@@ -575,6 +601,14 @@ fn effective_gooseflow_lineage(
             out.insert(
                 "gooseflow.upstream_watermarks".to_owned(),
                 crate::cascade::format_root_cut(&recovered.upstream_watermarks),
+            );
+        }
+        if !out.contains_key("gooseflow.upstream_table_uuids")
+            && !recovered.upstream_table_uuids.is_empty()
+        {
+            out.insert(
+                "gooseflow.upstream_table_uuids".to_owned(),
+                crate::loader::format_kv_strings(&recovered.upstream_table_uuids),
             );
         }
         if !out.contains_key("gooseflow.root_cut") && !recovered.root_cut.is_empty() {
@@ -1010,10 +1044,23 @@ impl S3CasWarehouse {
                         .to_owned(),
                 });
             }
-            let HeadManifests {
-                manifests: head_manifests,
-                entries: cur_entries,
-            } = load_head_manifests(store.as_ref(), &loaded.metadata, head)?;
+            let (
+                HeadManifests {
+                    manifests: head_manifests,
+                    entries: cur_entries,
+                },
+                manifest_mem_bytes,
+            ) = match load_head_manifests(
+                store.as_ref(),
+                &loaded.metadata,
+                head,
+                policy.in_place_memory_budget_bytes,
+            )? {
+                LoadedHeadManifests::Loaded(hm, mem) => (hm, mem),
+                LoadedHeadManifests::ExceedsBudget(reason) => {
+                    return Ok(InPlaceCompactOutcome::RequiresDelegation { reason });
+                }
+            };
 
             if let Some(prev) = &prepared_guard.prepared {
                 if can_reuse_prepared(prev, &loaded.metadata, head.snapshot_id, &cur_entries) {
@@ -1046,17 +1093,17 @@ impl S3CasWarehouse {
                                 .to_owned(),
                     });
                 }
-                let batch = match select_in_place_batch(
-                    &loaded.metadata,
-                    &cur_entries,
-                    policy.in_place_memory_budget_bytes,
-                )? {
-                    BatchPlan::NoOp => return Ok(InPlaceCompactOutcome::NoOp),
-                    BatchPlan::RequiresDelegation(reason) => {
-                        return Ok(InPlaceCompactOutcome::RequiresDelegation { reason });
-                    }
-                    BatchPlan::Selected(b) => b,
-                };
+                let batch_budget = policy
+                    .in_place_memory_budget_bytes
+                    .saturating_sub(manifest_mem_bytes);
+                let batch =
+                    match select_in_place_batch(&loaded.metadata, &cur_entries, batch_budget)? {
+                        BatchPlan::NoOp => return Ok(InPlaceCompactOutcome::NoOp),
+                        BatchPlan::RequiresDelegation(reason) => {
+                            return Ok(InPlaceCompactOutcome::RequiresDelegation { reason });
+                        }
+                        BatchPlan::Selected(b) => b,
+                    };
                 if loaded.metadata.format() == 3
                     && batch.data_files.iter().any(|f| f.first_row.is_none())
                 {

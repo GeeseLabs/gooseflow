@@ -390,16 +390,20 @@ impl<E: FlockExecutor> FlockController<E> {
                     next_watermarks.insert(src.table.clone(), src.to_snapshot_id);
                 }
                 if let Some(wh) = self.warehouse.as_ref() {
-                    wh.advance_watermark_metadata(
+                    wh.advance_watermark_metadata_with_uuids(
                         &wave.table,
                         expected_snap,
                         &next_watermarks,
                         &wave.aligned_root_cut,
                         &wave.query_hash,
+                        &wave.upstream_table_uuids,
                     )?;
                 }
                 let state = catalog.entry(wave.table.clone()).or_default();
                 state.upstream_watermarks = next_watermarks;
+                if !wave.upstream_table_uuids.is_empty() {
+                    state.upstream_table_uuids = wave.upstream_table_uuids.clone();
+                }
                 state.root_cut = wave.aligned_root_cut.clone();
                 advanced_any_compaction = true;
             }
@@ -481,11 +485,19 @@ impl<E: FlockExecutor> FlockController<E> {
                     .get("gooseflow.root_cut")
                     .map(|s| crate::loader::parse_kv_watermarks(s))
                     .unwrap_or_default();
+                let upstream_table_uuids = lineage
+                    .properties
+                    .get("gooseflow.upstream_table_uuids")
+                    .map(|s| crate::loader::parse_kv_strings(s))
+                    .unwrap_or_default();
 
                 let state = catalog.entry(table.to_owned()).or_default();
                 state.last_run = Some(ctx.run.clone());
                 state.current_snapshot_id = Some(snap_id);
                 state.upstream_watermarks = upstream_watermarks;
+                if !upstream_table_uuids.is_empty() {
+                    state.upstream_table_uuids = upstream_table_uuids;
+                }
                 state.root_cut = root_cut;
                 state.last_transition = transition;
                 state.estimated_change_pct = 0;
@@ -501,6 +513,7 @@ impl<E: FlockExecutor> FlockController<E> {
                 {
                     let live = crate::loader::catalog_state_from_iceberg_metadata(&meta);
                     if live.current_snapshot_id == Some(snap_id) {
+                        state.table_uuid = live.table_uuid;
                         state.schema_columns = live.schema_columns;
                         state.active_fields = live.active_fields;
                         state.schema_id = live.schema_id;

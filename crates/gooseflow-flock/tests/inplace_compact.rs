@@ -2204,3 +2204,109 @@ fn compaction_omits_puffin_dv_files_on_v3_table_with_mixed_legacy_v2_position_de
         head.summary
     );
 }
+
+#[test]
+fn compact_in_place_delegates_before_downloading_manifests_over_memory_budget() {
+    struct CountingGetManyStore {
+        inner: Arc<dyn CasObjectStore>,
+        get_many_calls: Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    impl ObjectIO for CountingGetManyStore {
+        fn validate_object_path(&self, key: &str) -> AnyResult<()> {
+            self.inner.validate_object_path(key)
+        }
+        fn get(&self, key: &str) -> AnyResult<Vec<u8>> {
+            self.inner.get(key)
+        }
+        fn get_many(&self, keys: &[&str]) -> AnyResult<Vec<Vec<u8>>> {
+            self.get_many_calls
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            self.inner.get_many(keys)
+        }
+        fn put(&self, key: &str, bytes: &[u8]) -> AnyResult<()> {
+            self.inner.put(key, bytes)
+        }
+    }
+
+    impl CasObjectStore for CountingGetManyStore {
+        fn get_with_etag(&self, key: &str) -> AnyResult<Option<VersionedObject>> {
+            self.inner.get_with_etag(key)
+        }
+        fn put_if_not_exists(&self, key: &str, bytes: &[u8]) -> AnyResult<ConditionalWrite> {
+            self.inner.put_if_not_exists(key, bytes)
+        }
+        fn put_if_match(&self, key: &str, etag: &str, bytes: &[u8]) -> AnyResult<ConditionalWrite> {
+            self.inner.put_if_match(key, etag, bytes)
+        }
+        fn delete(&self, key: &str) -> AnyResult<()> {
+            self.inner.delete(key)
+        }
+        fn list_prefix(&self, prefix: &str) -> AnyResult<Vec<String>> {
+            self.inner.list_prefix(prefix)
+        }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let local_wh = S3CasWarehouse::local(dir.path(), "lake", "public").unwrap();
+    let ns = Namespace::single("public").unwrap();
+    local_wh
+        .catalog()
+        .create_namespace(&ns, BTreeMap::new())
+        .unwrap();
+    let ident = TableIdent::new(ns.clone(), "big_manifests").unwrap();
+    let loc = local_wh.catalog().default_table_location(&ident).unwrap();
+    let init = TableMetadata::new(
+        3,
+        "77777777-8888-4999-aaaa-bbbbbbbbbbbb",
+        &loc,
+        1_000,
+        &[Field::new(1, "id", "long", true)],
+    )
+    .unwrap();
+    local_wh.catalog().create_table(&ident, &init).unwrap();
+    let opts = CommitOptions::new().with_write_origin(WriteOrigin::Override);
+    append_values(local_wh.catalog(), &ident, &opts, 1, &[1, 2], "m1");
+    append_values(local_wh.catalog(), &ident, &opts, 2, &[3, 4], "m2");
+
+    let raw_store = local_wh.catalog().store().clone();
+    let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let counting: Arc<dyn CasObjectStore> = Arc::new(CountingGetManyStore {
+        inner: raw_store.clone(),
+        get_many_calls: calls.clone(),
+    });
+    let cat = S3CasCatalog::new(local_wh.warehouse(), counting).unwrap();
+    let wh = S3CasWarehouse::from_catalog(cat, ns, Some("lake".into()), BTreeMap::new());
+
+    // Find the manifest list byte length so the budget fits the list itself but NOT the manifests.
+    let loaded = wh.catalog().load_table(&ident).unwrap();
+    let head = loaded.metadata.current().unwrap();
+    let list_len = raw_store.get(&head.manifest_list).unwrap().len() as u64;
+    let tight_policy = AutoOptimizePolicy {
+        in_place_memory_budget_bytes: list_len.saturating_add(16),
+        ..Default::default()
+    };
+    calls.store(0, std::sync::atomic::Ordering::SeqCst);
+    let out = wh
+        .compact_in_place_maintain(
+            "lake.public.big_manifests",
+            &tight_policy,
+            10_000,
+            Some(&WriteOrigin::Override),
+            1,
+        )
+        .unwrap();
+    assert!(
+        matches!(
+            out,
+            InPlaceCompactOutcome::RequiresDelegation { ref reason }
+                if reason.contains("manifests") && reason.contains("in_place_memory_budget_bytes")
+        ),
+        "expected manifest memory-budget delegation, got {out:?}"
+    );
+    assert_eq!(
+        calls.load(std::sync::atomic::Ordering::SeqCst),
+        0,
+        "oversized manifests must trigger RequiresDelegation before calling get_many"
+    );
+}

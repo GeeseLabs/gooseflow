@@ -32,6 +32,8 @@ env:
   RUST_BACKTRACE: 1
   CARGO_INCREMENTAL: "0"
   CARGO_PROFILE_DEV_DEBUG: "0"
+  CARGO_PROFILE_TEST_DEBUG: "0"
+  CARGO_PROFILE_TEST_STRIP: symbols
 
 jobs:
   check:
@@ -106,9 +108,43 @@ jobs:
           cargo +stable test --locked --workspace --all-targets
           cargo +stable test --locked --workspace --doc
 
+  live-goose:
+    name: Live GooseDB Differential
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Checkout GooseDB
+        uses: actions/checkout@v4
+        with:
+          repository: GeeseLabs/goosedb
+          ref: main
+          path: .ci-goosedb
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            . -> target
+            .ci-goosedb -> .ci-goosedb/target
+
+      - name: Build goose and gooseflow binaries
+        run: |
+          cargo +stable build --locked --manifest-path .ci-goosedb/Cargo.toml -p goose-cli --bin goose
+          cargo +stable build --locked -p gooseflow-cli --bin gooseflow
+
+      - name: Run live goose serve differential suite
+        env:
+          GOOSE_BIN: ${{ github.workspace }}/.ci-goosedb/target/debug/goose
+          GOOSEFLOW_BIN: ${{ github.workspace }}/target/debug/gooseflow
+        run: |
+          cargo +stable test --locked -p gooseflow-flock --test live_goose_serve -- --ignored
+          cargo +stable test --locked -p gooseflow-flock --test four_repo_lakehouse_e2e -- --ignored
+
   required:
     if: ${{ always() }}
-    needs: [check, test]
+    needs: [check, test, live-goose]
     runs-on: ubuntu-24.04
     steps:
       - name: Require every gate to pass

@@ -601,6 +601,24 @@ read_only=false
         assert_eq!(result["executed"][0]["blocker"], "quality_blocked");
         let status = run_flock_cli("status", &args)?;
         assert!(status["tables"]["lake.default.a"]["current_snapshot_id"].is_null());
+        assert_eq!(
+            status["tables"]["lake.default.a"]["blocker"],
+            "quality_blocked"
+        );
+        assert_eq!(
+            status["tables"]["lake.default.a"]["error"],
+            "quality_blocked"
+        );
+        assert!(
+            status["tables"]["lake.default.a"]["quality_gate"]
+                .as_array()
+                .is_some_and(|gates| !gates.is_empty()),
+            "persisted quality_gate diagnostics must be visible in `status`: {status}"
+        );
+        assert_eq!(
+            status["tables"]["lake.default.b"]["blocker"],
+            "quality_blocked"
+        );
         Ok(())
     }
 

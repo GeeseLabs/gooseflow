@@ -1877,3 +1877,230 @@ fn untouched_multi_source_missing_schema_id_does_not_block_incremental()
     assert_eq!(plan.waves[0].mode.mode, CascadeMode::IncrementalDelta);
     Ok(())
 }
+
+mod geese45_tests {
+    use std::collections::BTreeMap;
+    use std::collections::BTreeSet;
+
+    use gooseflow_flock::cascade::effective_query_hash;
+    use gooseflow_flock::*;
+
+    #[test]
+    fn top_level_order_by_subquery_discovers_sources_pins_snapshots_and_degrades_full() -> Result<()>
+    {
+        let models = parse_models_sql(
+            "CREATE FLOW TABLE ranked FRESHNESS = '1 minute' AS
+         SELECT id, amt FROM orders
+         ORDER BY (SELECT max(weight) FROM priorities WHERE priorities.id = orders.id) DESC;",
+        )?;
+        assert_eq!(models.len(), 1);
+        let m = &models[0];
+        let sources: BTreeSet<String> = m.source_names().into_iter().collect();
+        assert!(
+            sources.contains("orders") && sources.contains("priorities"),
+            "ORDER BY subquery source must be discovered: {sources:?}"
+        );
+        assert!(
+            !m.capability.incremental_supported,
+            "ORDER BY subquery must degrade to FullOnly, got {:?}",
+            m.capability
+        );
+
+        let cat = BTreeMap::from([
+            (
+                "orders".to_owned(),
+                TableCatalogState {
+                    current_snapshot_id: Some(11),
+                    ..Default::default()
+                },
+            ),
+            (
+                "priorities".to_owned(),
+                TableCatalogState {
+                    current_snapshot_id: Some(22),
+                    ..Default::default()
+                },
+            ),
+        ]);
+        let plan = build_cascade_plan(&["orders", "priorities"], &models, &cat)?;
+        assert_eq!(plan.waves[0].mode.mode, CascadeMode::Full);
+        assert!(
+            plan.waves[0].sql.contains("orders VERSION AS OF 11")
+                && plan.waves[0].sql.contains("priorities VERSION AS OF 22"),
+            "ORDER BY subquery table must be snapshot-pinned: {}",
+            plan.waves[0].sql
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn same_wave_upstream_add_column_degrades_downstream_select_star_to_full() -> Result<()> {
+        let models = parse_models_sql(
+            "CREATE FLOW TABLE mid FRESHNESS = '1 minute' AS SELECT * FROM orders;
+         CREATE FLOW TABLE leaf FRESHNESS = '1 minute' AS SELECT * FROM mid;",
+        )?;
+        let old_fields = vec![
+            (1, "id".to_owned(), "\"long\"".to_owned(), true),
+            (2, "amt".to_owned(), "\"long\"".to_owned(), true),
+        ];
+        let new_fields = vec![
+            (1, "id".to_owned(), "\"long\"".to_owned(), true),
+            (2, "amt".to_owned(), "\"long\"".to_owned(), true),
+            (3, "note".to_owned(), "\"string\"".to_owned(), false),
+        ];
+
+        let initial_cat = BTreeMap::from([
+            (
+                "orders".to_owned(),
+                TableCatalogState {
+                    current_snapshot_id: Some(10),
+                    schema_id: Some(0),
+                    active_fields: old_fields.clone(),
+                    schema_columns: vec!["id".into(), "amt".into()],
+                    ..Default::default()
+                },
+            ),
+            (
+                "mid".to_owned(),
+                TableCatalogState {
+                    current_snapshot_id: Some(20),
+                    schema_id: Some(0),
+                    active_fields: old_fields.clone(),
+                    schema_columns: vec!["id".into(), "amt".into()],
+                    ..Default::default()
+                },
+            ),
+        ]);
+        let mid_old_qh = effective_query_hash(&models[0], &initial_cat)?;
+        let leaf_old_qh = effective_query_hash(&models[1], &initial_cat)?;
+
+        // Upstream `orders` evolves schema to add `note` while `mid` and `leaf` still hold old
+        // schemas.
+        let evolved_cat = BTreeMap::from([
+            (
+                "orders".to_owned(),
+                TableCatalogState {
+                    current_snapshot_id: Some(11),
+                    schema_id: Some(1),
+                    active_fields: new_fields.clone(),
+                    schema_columns: vec!["id".into(), "amt".into(), "note".into()],
+                    all_snapshot_ids: BTreeSet::from([10, 11]),
+                    snapshot_schemas: BTreeMap::from([(10, 0), (11, 1)]),
+                    schemas_by_id: BTreeMap::from([(0, old_fields.clone()), (1, new_fields)]),
+                    ..Default::default()
+                },
+            ),
+            (
+                "mid".to_owned(),
+                TableCatalogState {
+                    current_snapshot_id: Some(20),
+                    upstream_watermarks: BTreeMap::from([("orders".into(), 10)]),
+                    query_hash: Some(mid_old_qh),
+                    schema_id: Some(0),
+                    active_fields: old_fields.clone(),
+                    schema_columns: vec!["id".into(), "amt".into()],
+                    all_snapshot_ids: BTreeSet::from([20]),
+                    ..Default::default()
+                },
+            ),
+            (
+                "leaf".to_owned(),
+                TableCatalogState {
+                    current_snapshot_id: Some(30),
+                    upstream_watermarks: BTreeMap::from([("mid".into(), 20)]),
+                    query_hash: Some(leaf_old_qh),
+                    schema_id: Some(0),
+                    active_fields: old_fields,
+                    schema_columns: vec!["id".into(), "amt".into()],
+                    all_snapshot_ids: BTreeSet::from([30]),
+                    ..Default::default()
+                },
+            ),
+        ]);
+
+        let plan = build_cascade_plan(&["orders"], &models, &evolved_cat)?;
+        assert_eq!(plan.waves[0].table, "mid");
+        assert_eq!(plan.waves[0].mode.mode, CascadeMode::Full);
+        assert_eq!(plan.waves[1].table, "leaf");
+        assert_eq!(
+            plan.waves[1].mode.mode,
+            CascadeMode::Full,
+            "downstream SELECT * must degrade to Full when upstream evolves schema in the same wave, got {:?} ({})",
+            plan.waves[1].mode.mode,
+            plan.waves[1].mode.reason
+        );
+        assert!(
+            plan.waves[1]
+                .sql
+                .contains("SELECT * FROM mid VERSION AS OF ${snap:mid}"),
+            "downstream SELECT * Full SQL must preserve wildcard projection: {}",
+            plan.waves[1].sql
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn recreated_source_table_uuid_invalidates_watermark_even_with_same_snapshot_id() -> Result<()>
+    {
+        let models = parse_models_sql(
+            "CREATE FLOW TABLE out_tbl FRESHNESS = '1 minute' AS SELECT id, amt FROM orders;",
+        )?;
+        let fields = vec![
+            (1, "id".to_owned(), "\"long\"".to_owned(), true),
+            (2, "amt".to_owned(), "\"long\"".to_owned(), true),
+        ];
+        let src_recreated = TableCatalogState {
+            table_uuid: Some("22222222-2222-2222-2222-222222222222".to_owned()),
+            current_snapshot_id: Some(10), // Same snapshot ID as prior watermark!
+            schema_id: Some(0),
+            active_fields: fields.clone(),
+            schema_columns: vec!["id".into(), "amt".into()],
+            all_snapshot_ids: BTreeSet::from([10]),
+            ..Default::default()
+        };
+        let mut cat = BTreeMap::from([("orders".to_owned(), src_recreated)]);
+        let qh = effective_query_hash(&models[0], &cat)?;
+        cat.insert(
+            "out_tbl".to_owned(),
+            TableCatalogState {
+                current_snapshot_id: Some(50),
+                upstream_watermarks: BTreeMap::from([("orders".into(), 10)]),
+                upstream_table_uuids: BTreeMap::from([(
+                    "orders".into(),
+                    "11111111-1111-1111-1111-111111111111".to_owned(),
+                )]),
+                query_hash: Some(qh),
+                schema_id: Some(0),
+                active_fields: fields,
+                schema_columns: vec!["id".into(), "amt".into()],
+                ..Default::default()
+            },
+        );
+
+        let plan = build_cascade_plan(&["orders"], &models, &cat)?;
+        assert_eq!(plan.waves[0].mode.mode, CascadeMode::Full);
+        assert!(
+            plan.waves[0].mode.reason.contains("table-uuid"),
+            "expected table-uuid invalidation reason, got {}",
+            plan.waves[0].mode.reason
+        );
+        assert_eq!(
+            plan.waves[0]
+                .upstream_table_uuids
+                .get("orders")
+                .map(String::as_str),
+            Some("22222222-2222-2222-2222-222222222222")
+        );
+
+        // REFRESH_MODE = INCREMENTAL must fail closed when source table-uuid changed.
+        let inc_models = parse_models_sql(
+            "CREATE FLOW TABLE out_tbl FRESHNESS = '1 minute' REFRESH_MODE = INCREMENTAL AS SELECT id, amt FROM orders;",
+        )?;
+        let err = build_cascade_plan(&["orders"], &inc_models, &cat).unwrap_err();
+        assert!(
+            err.to_string().contains("table-uuid"),
+            "unexpected err: {err}"
+        );
+        Ok(())
+    }
+}

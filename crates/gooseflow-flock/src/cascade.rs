@@ -116,6 +116,14 @@ pub struct SnapshotSummaryEntry {
 pub struct TableCatalogState {
     #[serde(default)]
     pub current_snapshot_id: Option<i64>,
+    /// Active Iceberg `table-uuid` of this table, used to detect drop-and-recreate
+    /// identity transitions across upstream sources.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub table_uuid: Option<String>,
+    /// Recorded upstream source `table-uuid` values from this DT's latest committed
+    /// lineage (`gooseflow.upstream_table_uuids`).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub upstream_table_uuids: BTreeMap<String, String>,
     /// Upstream watermarks recorded in this DT's latest Iceberg snapshot summary
     /// (`gooseflow.upstream_watermarks`), mapping `upstream_table -> snapshot_id`.
     #[serde(default)]
@@ -289,6 +297,9 @@ pub struct CascadeWave {
     /// and should advance `upstream_watermarks` / `root_cut` without compute.
     #[serde(default)]
     pub watermark_advance_only: bool,
+    /// Upstream source `table-uuid` lineage captured for this wave.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub upstream_table_uuids: BTreeMap<String, String>,
     /// Prior committed snapshot ID of this target DT (needed for incremental merge).
     #[serde(default)]
     pub target_prev_snapshot_id: Option<i64>,
@@ -358,6 +369,19 @@ impl IcebergLineageSummary {
             idempotency_key.to_owned(),
         );
         Self { properties }
+    }
+
+    pub fn with_upstream_table_uuids(
+        mut self,
+        upstream_table_uuids: &BTreeMap<String, String>,
+    ) -> Self {
+        if !upstream_table_uuids.is_empty() {
+            self.properties.insert(
+                "gooseflow.upstream_table_uuids".into(),
+                crate::loader::format_kv_strings(upstream_table_uuids),
+            );
+        }
+        self
     }
 }
 
@@ -578,6 +602,15 @@ fn watermark_get_ci(watermarks: &BTreeMap<String, i64>, table: &str) -> Option<i
     })
 }
 
+fn uuid_get_ci<'a>(uuids: &'a BTreeMap<String, String>, table: &str) -> Option<&'a str> {
+    uuids.get(table).map(String::as_str).or_else(|| {
+        uuids
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case(table))
+            .map(|(_, v)| v.as_str())
+    })
+}
+
 pub fn build_cascade_plan(
     base_tables: &[&str],
     models: &[FlowTableModel],
@@ -773,6 +806,7 @@ pub fn build_cascade_plan(
     let mut blockers = BTreeMap::<String, String>::new();
     let mut planned_modes: BTreeMap<String, CascadeMode> = BTreeMap::new();
     let mut planned_pure_append: BTreeSet<String> = BTreeSet::new();
+    let mut planned_schema_changed: BTreeSet<String> = BTreeSet::new();
     let mut compaction_advanced: BTreeSet<String> = BTreeSet::new();
     let mut waves = Vec::new();
     for name in &topo {
@@ -838,10 +872,37 @@ pub fn build_cascade_plan(
         let mut all_large_deltas_pure_append = true;
         let mut expired_watermark: Option<(String, i64)> = None;
         let mut incompatible_schema_source: Option<String> = None;
+        let mut upstream_uuid_changed: Option<String> = None;
+        let mut same_wave_wildcard_schema_change: Option<String> = None;
+        let mut wave_upstream_uuids: BTreeMap<String, String> = BTreeMap::new();
 
         for src in canon_sources {
             let src_state = catalog_get_ci(catalog, src).cloned().unwrap_or_default();
-            let prev_wm = watermark_get_ci(&self_state.upstream_watermarks, src);
+            let mut this_src_uuid_changed = false;
+            if let Some(live_uuid) = src_state.table_uuid.as_deref() {
+                wave_upstream_uuids.insert(src.clone(), live_uuid.to_owned());
+                if let Some(recorded_uuid) = uuid_get_ci(&self_state.upstream_table_uuids, src)
+                    && recorded_uuid != live_uuid
+                {
+                    this_src_uuid_changed = true;
+                    upstream_uuid_changed.get_or_insert_with(|| src.clone());
+                    any_changed = true;
+                    all_compaction_only = false;
+                }
+            }
+            if planned_schema_changed.contains(src)
+                && m.sources.iter().any(|s| {
+                    s.table.eq_ignore_ascii_case(src)
+                        && crate::sql_ast::query_uses_wildcard_for_source(&m.query_sql, s)
+                })
+            {
+                same_wave_wildcard_schema_change.get_or_insert_with(|| src.clone());
+            }
+            let prev_wm = if this_src_uuid_changed {
+                None
+            } else {
+                watermark_get_ci(&self_state.upstream_watermarks, src)
+            };
             let diff_cols = diff_projection_columns(m, src, &src_state);
             let cols_safe = schema_safe_for_iceberg_diff(&diff_cols);
             if let Some(wm) = prev_wm {
@@ -969,6 +1030,7 @@ pub fn build_cascade_plan(
                 recompute_from: None,
                 query_hash: model_hash,
                 watermark_advance_only: false,
+                upstream_table_uuids: wave_upstream_uuids,
                 target_prev_snapshot_id: self_state.current_snapshot_id,
                 pure_append_publish: false,
                 algebraic_publish_sql: None,
@@ -1010,6 +1072,37 @@ pub fn build_cascade_plan(
                 mode: CascadeMode::Full,
                 reason: "operator requested recompute".into(),
             };
+        } else if let Some(recreated_src) = upstream_uuid_changed.as_ref() {
+            if m.refresh_mode == RefreshMode::Incremental {
+                bail!(FlockError::new(format!(
+                    "cannot execute REFRESH_MODE = INCREMENTAL for `{}`: upstream `{recreated_src}` table-uuid changed (source table was recreated); run `gooseflow recompute` or switch to REFRESH_MODE = AUTO/FULL",
+                    m.name
+                )));
+            }
+            mode_reason = CascadeModeReason {
+                mode: CascadeMode::Full,
+                reason: format!(
+                    "upstream `{recreated_src}` table-uuid changed (source table recreated); degrading to FULL"
+                ),
+            };
+        } else if let Some(wildcard_src) = same_wave_wildcard_schema_change.as_ref()
+            && matches!(
+                mode_reason.mode,
+                CascadeMode::IncrementalDelta | CascadeMode::IncrementalSnapshotDiff
+            )
+        {
+            if m.refresh_mode == RefreshMode::Incremental {
+                bail!(FlockError::new(format!(
+                    "cannot execute REFRESH_MODE = INCREMENTAL for `{}`: upstream `{wildcard_src}` is evolving schema in the same wave for a wildcard (SELECT *) query; run `gooseflow recompute` or switch to REFRESH_MODE = AUTO/FULL",
+                    m.name
+                )));
+            }
+            mode_reason = CascadeModeReason {
+                mode: CascadeMode::Full,
+                reason: format!(
+                    "upstream `{wildcard_src}` schema changing in the same wave for SELECT *; degrading to FULL"
+                ),
+            };
         } else if let Some((exp_src, exp_wm)) = expired_watermark
             && matches!(
                 mode_reason.mode,
@@ -1028,7 +1121,7 @@ pub fn build_cascade_plan(
                     "upstream `{exp_src}` watermark snapshot {exp_wm} expired; degrading to FULL"
                 ),
             };
-        } else if let Some(incompat_src) = incompatible_schema_source
+        } else if let Some(ref incompat_src) = incompatible_schema_source
             && matches!(
                 mode_reason.mode,
                 CascadeMode::IncrementalDelta | CascadeMode::IncrementalSnapshotDiff
@@ -1114,6 +1207,14 @@ pub fn build_cascade_plan(
             if pure_append_publish {
                 planned_pure_append.insert(name.clone());
             }
+            if query_changed
+                || self_state.current_snapshot_id.is_none()
+                || incompatible_schema_source.is_some()
+                || upstream_uuid_changed.is_some()
+                || same_wave_wildcard_schema_change.is_some()
+            {
+                planned_schema_changed.insert(name.clone());
+            }
         }
         let partition_recompute_eligible = mode_reason.mode == CascadeMode::Full
             && self_state.current_snapshot_id.is_some()
@@ -1143,6 +1244,7 @@ pub fn build_cascade_plan(
             sql,
             query_hash: model_hash,
             watermark_advance_only,
+            upstream_table_uuids: wave_upstream_uuids,
             target_prev_snapshot_id: self_state.current_snapshot_id,
             pure_append_publish,
             algebraic_publish_sql,
@@ -2199,15 +2301,57 @@ impl<E: FlockExecutor> CascadeOrchestrator<E> {
                 && let Some(model) = models.iter().find(|m| m.name == wave.table)
             {
                 let mut sources = BTreeMap::new();
+                current = wave.clone();
                 for src in &wave.pinned_sources {
                     if let Some(mut meta) = wh.load_table_metadata(&src.table)? {
                         let pinned = watermarks[&src.table];
                         let state = pinned_source_state(&mut meta, pinned);
+                        if let Some(uuid) = state.table_uuid.as_ref() {
+                            current
+                                .upstream_table_uuids
+                                .insert(src.table.clone(), uuid.clone());
+                        }
                         sources.insert(src.table.clone(), state);
                     }
                 }
-                current = wave.clone();
-                current.query_hash = effective_query_hash(model, &sources)?;
+                let updated_hash = effective_query_hash(model, &sources)?;
+                if updated_hash != current.query_hash
+                    && matches!(
+                        current.mode.mode,
+                        CascadeMode::IncrementalDelta | CascadeMode::IncrementalSnapshotDiff
+                    )
+                {
+                    if model.refresh_mode == RefreshMode::Incremental {
+                        bail!(FlockError::new(format!(
+                            "cannot execute REFRESH_MODE = INCREMENTAL for `{}`: upstream schema evolved in the same wave; run `gooseflow recompute` or switch to REFRESH_MODE = AUTO/FULL",
+                            model.name
+                        )));
+                    }
+                    current.mode = CascadeModeReason {
+                        mode: CascadeMode::Full,
+                        reason: "upstream schema changed in same wave; degrading to FULL".into(),
+                    };
+                    current.pure_append_publish = false;
+                    current.algebraic_publish_sql = None;
+                    let pending_empty = Vec::new();
+                    let resolved_pinned: Vec<SnapshotRef> = current
+                        .pinned_sources
+                        .iter()
+                        .map(|s| SnapshotRef {
+                            to_snapshot_id: watermarks[&s.table],
+                            ..s.clone()
+                        })
+                        .collect();
+                    resolved_sql = rewrite_refresh_sql(
+                        model,
+                        CascadeMode::Full,
+                        &resolved_pinned,
+                        &pending_empty,
+                        current.target_prev_snapshot_id,
+                    );
+                    resolved_algebraic_sql = None;
+                }
+                current.query_hash = updated_hash;
                 &current
             } else {
                 wave
@@ -2339,7 +2483,8 @@ impl<E: FlockExecutor> CascadeOrchestrator<E> {
                                 "",
                                 &direct_idempotency_key,
                                 &wave.query_hash,
-                            ),
+                            )
+                            .with_upstream_table_uuids(&wave.upstream_table_uuids),
                         ),
                         tenant_id: Some(tenant_id),
                         idempotency_key: Some(direct_idempotency_key.clone()),
@@ -2384,7 +2529,8 @@ impl<E: FlockExecutor> CascadeOrchestrator<E> {
                         &pub_job.job_id,
                         &direct_idempotency_key,
                         &wave.query_hash,
-                    );
+                    )
+                    .with_upstream_table_uuids(&wave.upstream_table_uuids);
                     let snap_id = match self
                         .finalize_iceberg_publish_commit(wave, &pub_job, &lineage, warehouse, None)
                     {
@@ -2478,6 +2624,7 @@ impl<E: FlockExecutor> CascadeOrchestrator<E> {
                     &idempotency_key,
                     &wave.query_hash,
                 )
+                .with_upstream_table_uuids(&wave.upstream_table_uuids)
             });
             if blocked {
                 run.error = Some("quality_blocked".into());

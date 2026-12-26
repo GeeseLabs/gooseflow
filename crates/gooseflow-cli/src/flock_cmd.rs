@@ -383,8 +383,16 @@ fn overlay_warehouse_store_state(
         }
     }
     for table_name in candidate_tables {
-        if let Some(meta) = store.load_table_metadata(&table_name)? {
-            state.insert(table_name, catalog_state_from_iceberg_metadata(&meta));
+        let mut entry = store
+            .load_table_metadata(&table_name)?
+            .map(|meta| catalog_state_from_iceberg_metadata(&meta));
+        if let Some(run) = store.load_last_run(&table_name)? {
+            entry
+                .get_or_insert_with(TableCatalogState::default)
+                .last_run = Some(run);
+        }
+        if let Some(tbl) = entry {
+            state.insert(table_name, tbl);
         }
     }
     Ok(())
@@ -623,7 +631,7 @@ pub fn run_flock_cli(subcmd: &str, extra: &[String]) -> FlockResult<Value> {
             let mut controller = FlockController::new(orchestrator)
                 .with_views(views)
                 .with_view_scope(scope);
-            if let Some(store) = warehouse_store {
+            if let Some(store) = warehouse_store.clone() {
                 controller = controller.with_warehouse_store(store);
             }
 
@@ -637,7 +645,12 @@ pub fn run_flock_cli(subcmd: &str, extra: &[String]) -> FlockResult<Value> {
                     force_refresh: true,
                     ..Default::default()
                 },
-                |_| Ok(()),
+                |state| {
+                    if let Some(store) = warehouse_store.as_ref() {
+                        store.persist_catalog_runs(state)?;
+                    }
+                    Ok(())
+                },
             )?;
             let executed = report.executed;
             let all_missing_sources = executed.is_empty()
@@ -746,7 +759,12 @@ pub fn run_flock_cli(subcmd: &str, extra: &[String]) -> FlockResult<Value> {
                     )?;
                     Ok((current_utc_ms(), ()))
                 },
-                |_| Ok(()),
+                |state| {
+                    if let Some(store) = warehouse_store.as_ref() {
+                        store.persist_catalog_runs(state)?;
+                    }
+                    Ok(())
+                },
             )?;
 
             Ok(json!({

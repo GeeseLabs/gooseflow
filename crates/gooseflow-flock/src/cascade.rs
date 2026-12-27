@@ -48,6 +48,7 @@ use crate::sql_ast::build_algebraic_pure_append_aggregate_publish_sql;
 use crate::sql_ast::build_linear_aggregate_delta_sql;
 use crate::sql_ast::effective_alias_in_query;
 use crate::sql_ast::parse_select_query;
+use crate::sql_ast::pin_relation_at_version;
 use crate::sql_ast::quote_sql_ident;
 use crate::sql_ast::quote_sql_relation;
 use crate::sql_ast::rewrite_query_spans;
@@ -314,7 +315,7 @@ pub struct CascadeWave {
     #[serde(default, skip_serializing_if = "is_false")]
     pub pure_append_publish: bool,
     /// Optional pre-built direct algebraic `CREATE OR REPLACE TABLE` SQL for
-    /// pure-append linear `GROUP BY` merges against `target VERSION AS OF prev`.
+    /// pure-append linear `GROUP BY` merges against `target AT (VERSION => prev)`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub algebraic_publish_sql: Option<String>,
     /// `true` when this `Full` wave degraded strictly due to non-monotonic operators
@@ -1442,7 +1443,7 @@ fn choose_cascade_mode(
 }
 
 /// Rewrite a Flow Table's SQL into executable GooseDB / Flock SQL pinned to
-/// exact upstream snapshot IDs (`VERSION AS OF <snap_id>`) and signed
+/// exact upstream snapshot IDs (`AT (VERSION => <snap_id>)`) and signed
 /// two-snapshot diff CTEs (`__gf_zset_weight ∈ {+1, -1}`) for incremental execution.
 pub fn rewrite_refresh_sql(
     model: &FlowTableModel,
@@ -1474,8 +1475,9 @@ pub fn rewrite_refresh_sql(
             rewrites.insert(
                 src.table.clone(),
                 TableRewrite {
-                    replacement: format!("{quoted} VERSION AS OF {tok}"),
+                    replacement: pin_relation_at_version(&quoted, tok),
                     preserve_alias: false,
+                    keep_explicit_time_travel: true,
                 },
             );
         }
@@ -1489,7 +1491,7 @@ pub fn rewrite_refresh_sql(
     // Build executable GooseDB Z-set delta CTEs (`__gf_zset_weight ∈ {+1, -1}`),
     // preferring native `iceberg_diff` when unbroken Iceberg ancestry and safe
     // explicit schema columns are known, and falling back to two-snapshot
-    // `VERSION AS OF` diff otherwise.
+    // `AT (VERSION => ...)` diff otherwise.
     let mut ctes = Vec::new();
     for (idx, src) in pinned_sources.iter().enumerate() {
         ctes.push(build_source_delta_cte(idx, src, &pending));
@@ -1527,13 +1529,15 @@ pub fn rewrite_refresh_sql(
                     TableRewrite {
                         replacement: "__gf_delta_0".to_owned(),
                         preserve_alias: true,
+                        keep_explicit_time_travel: true,
                     },
                 );
                 b1_rewrites.insert(
                     b.table.clone(),
                     TableRewrite {
-                        replacement: format!("{b_quoted} VERSION AS OF {b_from}"),
+                        replacement: pin_relation_at_version(&b_quoted, b_from),
                         preserve_alias: false,
+                        keep_explicit_time_travel: true,
                     },
                 );
                 Some(rewrite_query_spans(
@@ -1552,8 +1556,9 @@ pub fn rewrite_refresh_sql(
                 b2_rewrites.insert(
                     a.table.clone(),
                     TableRewrite {
-                        replacement: format!("{a_quoted} VERSION AS OF {a_to}"),
+                        replacement: pin_relation_at_version(&a_quoted, &a_to),
                         preserve_alias: false,
+                        keep_explicit_time_travel: true,
                     },
                 );
                 b2_rewrites.insert(
@@ -1561,6 +1566,7 @@ pub fn rewrite_refresh_sql(
                     TableRewrite {
                         replacement: "__gf_delta_1".to_owned(),
                         preserve_alias: true,
+                        keep_explicit_time_travel: true,
                     },
                 );
                 Some(rewrite_query_spans(
@@ -1611,8 +1617,9 @@ pub fn rewrite_refresh_sql(
                 rewrites.insert(
                     src.table.clone(),
                     TableRewrite {
-                        replacement: format!("{quoted} VERSION AS OF {to_tok}"),
+                        replacement: pin_relation_at_version(&quoted, &to_tok),
                         preserve_alias: false,
+                        keep_explicit_time_travel: true,
                     },
                 );
                 let full_sql = rewrite_query_spans(&model.query_sql, &query, &rewrites, None);
@@ -1627,6 +1634,7 @@ pub fn rewrite_refresh_sql(
                     TableRewrite {
                         replacement: format!("__gf_delta_{idx}"),
                         preserve_alias: true,
+                        keep_explicit_time_travel: true,
                     },
                 );
             }
@@ -1657,10 +1665,11 @@ fn build_source_delta_cte(idx: usize, src: &SnapshotRef, pending: &BTreeSet<&str
             .join(", ")
     });
     let proj = explicit_cols.as_deref().unwrap_or("*");
+    let src_at_to = pin_relation_at_version(&quoted_src, &to_tok);
     match src.from_snapshot_id {
         Some(from_id) if !is_pending && from_id == src.to_snapshot_id => {
             format!(
-                "{cte_name} AS (\n  SELECT {proj}, CAST(1 AS BIGINT) AS {INTERNAL_WEIGHT_COL} FROM {quoted_src} VERSION AS OF {to_tok} WHERE FALSE\n)"
+                "{cte_name} AS (\n  SELECT {proj}, CAST(1 AS BIGINT) AS {INTERNAL_WEIGHT_COL} FROM {src_at_to} WHERE FALSE\n)"
             )
         }
         Some(from_id) if src.use_iceberg_diff && explicit_cols.is_some() => {
@@ -1671,13 +1680,14 @@ fn build_source_delta_cte(idx: usize, src: &SnapshotRef, pending: &BTreeSet<&str
             )
         }
         Some(from_id) => {
+            let src_at_from = pin_relation_at_version(&quoted_src, from_id);
             format!(
-                "{cte_name} AS (\n  SELECT {proj}, CAST(1 AS BIGINT) AS {INTERNAL_WEIGHT_COL} FROM {quoted_src} VERSION AS OF {to_tok}\n  UNION ALL\n  SELECT {proj}, CAST(-1 AS BIGINT) AS {INTERNAL_WEIGHT_COL} FROM {quoted_src} VERSION AS OF {from_id}\n)"
+                "{cte_name} AS (\n  SELECT {proj}, CAST(1 AS BIGINT) AS {INTERNAL_WEIGHT_COL} FROM {src_at_to}\n  UNION ALL\n  SELECT {proj}, CAST(-1 AS BIGINT) AS {INTERNAL_WEIGHT_COL} FROM {src_at_from}\n)"
             )
         }
         None => {
             format!(
-                "{cte_name} AS (\n  SELECT {proj}, CAST(1 AS BIGINT) AS {INTERNAL_WEIGHT_COL} FROM {quoted_src} VERSION AS OF {to_tok}\n)"
+                "{cte_name} AS (\n  SELECT {proj}, CAST(1 AS BIGINT) AS {INTERNAL_WEIGHT_COL} FROM {src_at_to}\n)"
             )
         }
     }
@@ -1913,10 +1923,11 @@ pub fn build_iceberg_publish_sql(
                 .map(|c| quote_sql_ident(c))
                 .collect::<Vec<_>>()
                 .join(", ");
+            let table_at_prev = pin_relation_at_version(&quoted_table, prev_snap);
             Ok(format!(
                 "CREATE OR REPLACE TABLE {quoted_table} USING ICEBERG AS\n\
                  WITH __gf_pos AS (\n  \
-                   SELECT {cols} FROM {quoted_table} VERSION AS OF {prev_snap}\n  \
+                   SELECT {cols} FROM {table_at_prev}\n  \
                    UNION ALL\n  \
                    SELECT {cols} FROM gf_candidate WHERE {INTERNAL_WEIGHT_COL} > 0\n\
                  ),\n\
@@ -2001,11 +2012,12 @@ fn build_direct_iceberg_publish_sql_with_mode(
                 Some((ctes, body)) => format!("WITH {ctes},\n__gf_delta_out AS (\n  {body}\n),"),
                 None => format!("WITH __gf_delta_out AS (\n  {resolved_query_sql}\n),"),
             };
+            let table_at_prev = pin_relation_at_version(&quoted_table, prev_snap);
             Ok(format!(
                 "CREATE OR REPLACE TABLE {quoted_table} USING ICEBERG AS\n\
                  {with_prefix}\n\
                  __gf_pos AS (\n  \
-                   SELECT {cols} FROM {quoted_table} VERSION AS OF {prev_snap}\n  \
+                   SELECT {cols} FROM {table_at_prev}\n  \
                    UNION ALL\n  \
                    SELECT {cols} FROM __gf_delta_out WHERE {INTERNAL_WEIGHT_COL} > 0\n\
                  ),\n\
@@ -2755,7 +2767,7 @@ impl<E: FlockExecutor> CascadeOrchestrator<E> {
     }
 }
 
-// A concurrent append can advance the head after VERSION AS OF was planned.
+// A concurrent append can advance the head after `AT (VERSION => ...)` was planned.
 fn pinned_source_state(meta: &mut serde_json::Value, pinned: i64) -> TableCatalogState {
     if let Some(id) = meta["snapshots"]
         .as_array()

@@ -2,6 +2,8 @@
 
 This directory contains runnable examples for both the Flock Client CLI (`gooseflow`) and the offline discrete-event scheduler simulator (`gooseflow simulate`).
 
+Every model in these examples is standard SQL (`CREATE FLOW TABLE ... AS SELECT ... FROM ...`). ScopeQL pipeline bodies are an Experimental alternative; see [Query Language](../README.md#query-language-standard-sql-first).
+
 ## 1. Validate Models & Run Offline Simulation (No Server Required)
 
 ```bash

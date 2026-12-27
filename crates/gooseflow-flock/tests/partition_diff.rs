@@ -666,7 +666,7 @@ fn partition_alignment_proves_safe_non_monotonic_queries_and_rejects_unsafe_ones
         // LIKE ESCAPE with subquery (P0-3)
         "SELECT region, id FROM orders WHERE region LIKE '%' ESCAPE (SELECT esc FROM other_tbl)",
         // Embedded time travel on source table (P1-4)
-        "SELECT region, MAX(amt) AS hi FROM orders VERSION AS OF 1 GROUP BY region",
+        "SELECT region, MAX(amt) AS hi FROM orders AT (VERSION => 1) GROUP BY region",
         // ROLLUP emits cross-partition super-aggregate rows
         "SELECT region, MAX(amt) AS hi FROM orders GROUP BY ROLLUP(region)",
         // Window without PARTITION BY region
@@ -734,13 +734,14 @@ fn partition_alignment_proves_safe_non_monotonic_queries_and_rejects_unsafe_ones
         &BTreeMap::from([(
             "other_tbl".to_owned(),
             TableRewrite {
-                replacement: "other_tbl VERSION AS OF 77".to_owned(),
+                replacement: "other_tbl AT (VERSION => 77)".to_owned(),
                 preserve_alias: false,
+                keep_explicit_time_travel: false,
             },
         )]),
         None,
     );
-    assert!(pinned.contains("other_tbl VERSION AS OF 77"), "{pinned}");
+    assert!(pinned.contains("other_tbl AT (VERSION => 77)"), "{pinned}");
 
     // Verify generated atomic partition-scoped SQL handles untrimmed SQL + trailing semicolon
     // + trailing `-- comment` (P1-A) and rejects mismatched source and duplicate target columns.
@@ -765,10 +766,10 @@ fn partition_alignment_proves_safe_non_monotonic_queries_and_rejects_unsafe_ones
     assert!(
         generated.contains("CREATE OR REPLACE TABLE lake.public.region_stats USING ICEBERG AS")
     );
-    assert!(generated.contains("VERSION AS OF 42"));
+    assert!(generated.contains("AT (VERSION => 42)"));
     assert!(generated.contains("WHERE (reg IS NULL OR reg NOT IN ('us', 'eu'))"));
     assert!(generated.contains(
-        "(SELECT * FROM lake.public.orders VERSION AS OF 45 WHERE region IN ('us', 'eu')) AS o"
+        "(SELECT * FROM lake.public.orders AT (VERSION => 45) WHERE region IN ('us', 'eu')) AS o"
     ));
     assert!(!generated.contains(';'), "{generated}");
     assert!(!generated.contains("-- trailing comment"), "{generated}");
@@ -1200,8 +1201,9 @@ fn flock_controller_uses_affected_partitions_for_non_monotonic_queries_and_falls
         "{region_sql}"
     );
     assert!(
-        region_sql
-            .contains("(SELECT * FROM lake.public.orders VERSION AS OF 3 WHERE region IN ('us'))"),
+        region_sql.contains(
+            "(SELECT * FROM lake.public.orders AT (VERSION => 3) WHERE region IN ('us'))"
+        ),
         "{region_sql}"
     );
     assert!(
@@ -1763,8 +1765,8 @@ fn round2_logical_replace_never_short_circuits_and_ast_agg_over_subqueries() {
     }
 
     // 4. `[P1-B]` & `[P1-1]`: `OVER (...)` fallback, frame clauses, named `WINDOW w AS (...)`, and
-    //    `QUALIFY` must preserve nested subqueries for source extraction, VERSION AS OF pinning,
-    //    and fail-closed alignment/IVM classification.
+    //    `QUALIFY` must preserve nested subqueries for source extraction, AT (VERSION => ...)
+    //    pinning, and fail-closed alignment/IVM classification.
     for win_sql in [
         "SELECT region, SUM(amt) OVER (w ORDER BY (SELECT MAX(x) FROM lake.public.aux)) AS s FROM lake.public.orders",
         "SELECT region, SUM(amt) OVER (PARTITION BY region ROWS BETWEEN (SELECT MIN(n) FROM lake.public.aux) PRECEDING AND CURRENT ROW) AS s FROM lake.public.orders",
@@ -1790,14 +1792,15 @@ fn round2_logical_replace_never_short_circuits_and_ast_agg_over_subqueries() {
             &BTreeMap::from([(
                 "lake.public.aux".to_owned(),
                 TableRewrite {
-                    replacement: "lake.public.aux VERSION AS OF 99".to_owned(),
+                    replacement: "lake.public.aux AT (VERSION => 99)".to_owned(),
                     preserve_alias: false,
+                    keep_explicit_time_travel: false,
                 },
             )]),
             None,
         );
         assert!(
-            rewritten.contains("lake.public.aux VERSION AS OF 99"),
+            rewritten.contains("lake.public.aux AT (VERSION => 99)"),
             "failed to pin nested window subquery in `{win_sql}`: {rewritten}"
         );
     }

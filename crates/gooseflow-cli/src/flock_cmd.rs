@@ -84,7 +84,15 @@ Options:
   --metrics-addr ADDR    Serve /healthz, /readyz, and /metrics in --watch mode
                          (GOOSEFLOW_METRICS_ADDR)
   --reason TEXT          Reason for pause
-  --cascade              Recompute downstream tables too";
+  --cascade              Recompute downstream tables too
+
+Models (MODELS_PATH, a .sql file or directory):
+  CREATE FLOW TABLE clean_orders FRESHNESS = '1m' AS
+    SELECT id, uid, amt FROM orders WHERE amt > 0;
+  CREATE OR REPLACE VIEW big_orders AS
+    SELECT id, amt FROM clean_orders WHERE amt > 100;
+  Bodies are standard SQL. Time travel uses AT (VERSION => <snapshot_id>).
+  ScopeQL bodies (FROM orders WHERE ... SELECT ...) are Experimental.";
 
 #[derive(Default)]
 struct FlockFlags {

@@ -876,7 +876,7 @@ mod client_tests {
             .estimated_change_pct = 80;
         let plan_big = build_cascade_plan(&["upstream_dt"], &models, &cat_small).unwrap();
         assert_eq!(plan_big.waves[0].mode.mode, CascadeMode::Full);
-        assert!(plan_big.waves[0].sql.contains("VERSION AS OF 20"));
+        assert!(plan_big.waves[0].sql.contains("AT (VERSION => 20)"));
     }
 
     #[test]
@@ -1066,7 +1066,7 @@ mod client_tests {
             !init_sql.contains("UNION ALL"),
             "initial bilinear join must omit empty branch1: {init_sql}"
         );
-        assert!(init_sql.contains("orders VERSION AS OF 10"), "{init_sql}");
+        assert!(init_sql.contains("orders AT (VERSION => 10)"), "{init_sql}");
         assert!(init_sql.contains("__gf_delta_1 AS users"), "{init_sql}");
         assert!(init_sql.contains("orders.uid = users.id"), "{init_sql}");
         assert!(init_sql.contains("'中文订单'"), "{init_sql}");
@@ -1124,9 +1124,9 @@ mod client_tests {
         let inc_sql = &inc_plan.waves[0].sql;
         assert!(inc_sql.contains("UNION ALL"), "{inc_sql}");
         assert!(inc_sql.contains("__gf_delta_0 AS orders"), "{inc_sql}");
-        assert!(inc_sql.contains("users VERSION AS OF 19"), "{inc_sql}");
+        assert!(inc_sql.contains("users AT (VERSION => 19)"), "{inc_sql}");
         assert!(inc_sql.contains("__gf_delta_1 AS users"), "{inc_sql}");
-        assert!(inc_sql.contains("orders VERSION AS OF 10"), "{inc_sql}");
+        assert!(inc_sql.contains("orders AT (VERSION => 10)"), "{inc_sql}");
         assert!(
             inc_sql.contains("orders.__gf_zset_weight AS __gf_zset_weight"),
             "{inc_sql}"
@@ -1934,8 +1934,8 @@ mod geese45_tests {
         let plan = build_cascade_plan(&["orders", "priorities"], &models, &cat)?;
         assert_eq!(plan.waves[0].mode.mode, CascadeMode::Full);
         assert!(
-            plan.waves[0].sql.contains("orders VERSION AS OF 11")
-                && plan.waves[0].sql.contains("priorities VERSION AS OF 22"),
+            plan.waves[0].sql.contains("orders AT (VERSION => 11)")
+                && plan.waves[0].sql.contains("priorities AT (VERSION => 22)"),
             "ORDER BY subquery table must be snapshot-pinned: {}",
             plan.waves[0].sql
         );
@@ -2041,7 +2041,7 @@ mod geese45_tests {
         assert!(
             plan.waves[1]
                 .sql
-                .contains("SELECT * FROM mid VERSION AS OF ${snap:mid}"),
+                .contains("SELECT * FROM mid AT (VERSION => ${snap:mid})"),
             "downstream SELECT * Full SQL must preserve wildcard projection: {}",
             plan.waves[1].sql
         );

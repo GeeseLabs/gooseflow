@@ -45,6 +45,7 @@ GROUP BY o.order_id, o.cust_id;
 2. **Atomic Snapshot Watermarks**: Every target Iceberg snapshot atomically embeds the consumed upstream watermark vector (`gooseflow.upstream_watermarks`), aligned root cut (`gooseflow.root_cut`), query fingerprint (`gooseflow.query_hash`), and refresh mode (`gooseflow.refresh_mode`) inside the Iceberg snapshot summary committed via non-overwriting catalog CAS. Local state is a disposable acceleration cache; Iceberg metadata is always the single source of truth.
 3. **Cascading Flow Table DAGs**: A Flow Table may reference one or more upstream Flow Tables. The scheduler refreshes the DAG in topological order using the exact same Iceberg snapshot-lineage protocol.
 4. **Compaction preserves logical rows** but can change physical row locations. A compaction-only refresh can advance watermarks without recomputation only for an invariant query with valid metadata.
+5. **Standard SQL Contract with GooseDB**: Model bodies are standard SQL by default; ScopeQL pipelines are an Experimental alternative that GooseFlow lowers to standard SQL when the pipeline is linear. Every snapshot-pinned read GooseFlow emits uses GooseDB's canonical `<table> AT (VERSION => <snapshot_id>)` (one helper, `pin_relation_at_version`, owns the format), publication uses `CREATE OR REPLACE TABLE ... USING ICEBERG [WITH (...)] AS`, views use `CREATE OR REPLACE VIEW ... WITH (...) AS`, and delegated re-clustering uses `OPTIMIZE TABLE <table>`. Legacy `VERSION AS OF` / `TIMESTAMP AS OF` in model SQL is rejected during validation; an explicit `AT (...)` pin in model SQL is kept as written and the model refreshes with `FULL`.
 
 ---
 
@@ -228,7 +229,7 @@ Window, TopK, Min, Max and Locations use full execution on logical changes. Gene
 
 ## 3. Empirical Validation (Phase 0 PoC Summary)
 
-Before opening this repository, a zero-mock Iceberg v2 PoC (real Avro manifests + Parquet `FIELD_IDS` + Position Deletes, natively cross-verified by both **DuckDB 2.0.1** and **GooseDB** `iceberg_scan()`) validated:
+Before opening this repository, a zero-mock Iceberg v2 PoC (real Avro manifests + Parquet `FIELD_IDS` + Position Deletes, natively cross-verified by both **DuckDB 2.0.1** `iceberg_scan()` and **GooseDB** `read_iceberg()`) validated:
 
 - **Lifecycle Correctness**: 6 sequential snapshots (`500K initial load` → `1% append` → `MoR update + full group deletion` → `upstream replace compaction (0.0 ms NOOP)` → `35% churn AUTO->FULL` → `upstream overwrite`) across 3 Flow Tables (including cascading Flow Table chaining and window-function `AUTO->FULL` fallback) achieved **100% bit-exact parity** against full recomputation on both DuckDB and GooseDB.
 - **10M-Row Multi-File Scaling (20 Parquet files, local NVMe)**:
@@ -263,7 +264,7 @@ GooseFlow integrates `GeeseLabs/goose-iceberg` (`goose-iceberg-catalog`, `goose-
   - `gooseflow-zset`: exact Z-set algebra + `Filter`, `Project`, `UnionAll`, `LinearAggregate` (`COUNT`/`SUM`/`AVG` with zero-count retraction), `EquiJoin` (`ΔA ⋈ B_prev + A_prev ⋈ ΔB + ΔA ⋈ ΔB`), and property-based differential oracle tests.
   - `gooseflow-plan`: DAG topological scheduler + `AUTO` planner (`NOOP` / `INCREMENTAL` / `FULL`).
   - `gooseflow-iceberg`: Iceberg v2/v3 snapshot lineage changelog extractor (append, net visibility across overlapping position deletes, `replace` with zero logical delta, full overwrite or uncertain visibility → `ForceFullRefresh`) + target Parquet/Position Delete/Puffin DV writer with explicit `field_id`s and atomic watermark summaries.
-  - `gooseflow-engine` + `gooseflow-cli`: End-to-end local & S3/MinIO refresh loop with bit-exact oracle verification and native DuckDB/GooseDB `iceberg_scan()` E2E tests.
+  - `gooseflow-engine` + `gooseflow-cli`: End-to-end local & S3/MinIO refresh loop with bit-exact oracle verification and native DuckDB `iceberg_scan()` / GooseDB `read_iceberg()` E2E tests.
 - **Phase 2 (Production Durability & Postberg/GooseDB Integration)**:
   - Persistent Fjall-backed local state with cold rebuild from Iceberg snapshots, aligned multi-table Postberg watermark consumption, and background target compaction (`operation = replace`).
 - **Phase 3 (Cloud-Native Scaling)**:

@@ -314,9 +314,15 @@ fn live_goose_serve_multihop_checked_compaction_and_overwrite() -> Result<()> {
     );
 
     // 5. Pure compaction (`OPTIMIZE TABLE orders`) -> NOOP watermark advance with 0 compute jobs!
-    run_sql_on_server(&client, "OPTIMIZE TABLE orders (DATA, FORCE)");
+    let pre_compact_snap = state["orders"].current_snapshot_id;
+    run_sql_on_server(&client, "OPTIMIZE TABLE orders");
     let ord_compacted = load_live_state(&wh_dir, "orders");
     let comp_snap = ord_compacted.current_snapshot_id.unwrap();
+    assert_ne!(
+        Some(comp_snap),
+        pre_compact_snap,
+        "OPTIMIZE TABLE orders must commit a new compaction snapshot"
+    );
     state.insert("orders".to_owned(), ord_compacted);
     let r3 = controller.run_tick(
         3,

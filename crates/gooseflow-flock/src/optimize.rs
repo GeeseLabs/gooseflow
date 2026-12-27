@@ -41,6 +41,9 @@ pub const HEALTH_PUFFIN_DV_FILES_PROP: &str = goose_iceberg_spec::SUMMARY_PUFFIN
 pub const HEALTH_DELETE_ROW_RATIO_PROP: &str = goose_iceberg_spec::SUMMARY_DELETE_ROW_RATIO;
 /// Snapshot summary key for bytes in unclustered or overlapping files.
 pub const HEALTH_UNCLUSTERED_BYTES_PROP: &str = goose_iceberg_spec::SUMMARY_UNCLUSTERED_BYTES;
+/// Target small data file byte ceiling (`64 MiB`) shared between metadata health evaluation
+/// and bounded-memory in-place compaction.
+pub const SMALL_DATA_FILE_BYTES: u64 = 64 << 20;
 
 const MAX_RATIO_BPS: u32 = 10_000;
 const DEFAULT_IN_PLACE_BUDGET: u64 = 256 << 20;
@@ -270,9 +273,23 @@ pub fn evaluate_table_health(
         .get(HEALTH_DELETE_ROW_RATIO_PROP)
         .map(|s| parse_ratio_to_bps(s))
         .transpose()?;
+    let total_data_files = summary_u64(summary, "total-data-files")?;
+    let total_files_size = summary_u64(summary, "total-files-size")?;
     health.has_goose_watermarks =
         small.is_some() || dv.is_some() || unclustered.is_some() || ratio.is_some();
-    health.small_data_files = small.unwrap_or(0);
+    health.small_data_files = match small {
+        Some(n) => n,
+        None => match (total_data_files, total_files_size) {
+            (Some(files), Some(bytes))
+                if policy.small_file_threshold > 0
+                    && files >= policy.small_file_threshold
+                    && (bytes / files) < SMALL_DATA_FILE_BYTES =>
+            {
+                files
+            }
+            _ => 0,
+        },
+    };
     health.unclustered_bytes = unclustered.unwrap_or(0);
     let total_del = summary_u64(summary, "total-delete-files")?.unwrap_or(0);
     health.puffin_dv_files = if table.format() < 3 {

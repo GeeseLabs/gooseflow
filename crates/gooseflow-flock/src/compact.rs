@@ -77,9 +77,9 @@ use crate::optimize::HEALTH_DELETE_ROW_RATIO_PROP;
 use crate::optimize::HEALTH_PUFFIN_DV_FILES_PROP;
 use crate::optimize::HEALTH_SMALL_DATA_FILES_PROP;
 use crate::optimize::HEALTH_UNCLUSTERED_BYTES_PROP;
+use crate::optimize::SMALL_DATA_FILE_BYTES;
 use crate::s3_cas::S3CasWarehouse;
 
-const SMALL_DATA_FILE_BYTES: u64 = 64 << 20;
 const MAX_BATCH_FILES: usize = 64;
 const DECOMPRESSION_HEADROOM_FACTOR: u64 = 4;
 const RATIO_SCALE: u128 = 1_000_000;
@@ -750,6 +750,7 @@ fn build_replace_summary(
     removed_pos: u64,
 ) -> Summary {
     let mut total_records = 0u64;
+    let mut total_files_size = 0u64;
     let mut total_pos_deletes = 0u64;
     let mut total_data_files = 0u64;
     let mut total_delete_files = 0u64;
@@ -758,6 +759,7 @@ fn build_replace_summary(
     let mut puffin_paths = BTreeSet::<&str>::new();
 
     for e in live {
+        total_files_size = total_files_size.saturating_add(e.size);
         if e.content == 0 {
             total_data_files = total_data_files.saturating_add(1);
             total_records = total_records.saturating_add(e.count);
@@ -795,6 +797,7 @@ fn build_replace_summary(
     let mut summary = Summary::from([
         ("operation".to_owned(), "replace".to_owned()),
         ("total-records".to_owned(), total_records.to_string()),
+        ("total-files-size".to_owned(), total_files_size.to_string()),
         ("total-data-files".to_owned(), total_data_files.to_string()),
         (
             "total-position-deletes".to_owned(),

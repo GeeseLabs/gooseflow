@@ -26,6 +26,7 @@ use gooseflow_flock::HEALTH_SMALL_DATA_FILES_PROP;
 use gooseflow_flock::HEALTH_UNCLUSTERED_BYTES_PROP;
 use gooseflow_flock::OptimizeTrigger;
 use gooseflow_flock::S3CasWarehouse;
+use gooseflow_flock::SMALL_DATA_FILE_BYTES;
 use gooseflow_flock::evaluate_table_health_json;
 use gooseflow_flock::parse_ratio_to_bps;
 use gooseflow_flock::plan_auto_optimize;
@@ -323,4 +324,187 @@ fn v2_zero_puffin_watermark_does_not_mask_delete_files_and_recluster_always_dele
         AutoOptimizeDecision::DelegateRecluster { unclustered_bytes, .. }
             if unclustered_bytes == (150 << 20)
     ));
+}
+
+#[test]
+fn standard_iceberg_summary_fallback_and_goose_fast_path_threshold_matrix() {
+    let policy = AutoOptimizePolicy {
+        small_file_threshold: 4,
+        puffin_dv_file_threshold: 3,
+        delete_row_ratio_bps: 2_000,
+        unclustered_bytes_threshold: 100 << 20,
+        in_place_memory_budget_bytes: 256 << 20,
+        min_snapshots_to_keep: 1,
+        max_snapshot_age_ms: 10_000,
+    };
+
+    // Matrix over pure standard Apache Iceberg summaries (ZERO `goose.*` keys):
+    // (total_data_files, total_files_size, expected_small_files, should_trigger_small)
+    let target = SMALL_DATA_FILE_BYTES;
+    for (files, bytes, expected_small, expect_trigger) in [
+        (0u64, 0u64, 0u64, false),
+        (3, 3 * 1024, 0, false),   // below small_file_threshold (3 < 4)
+        (4, 4 * target, 0, false), // exact 64 MiB avg -> not small
+        (4, 4 * target + 1_048_576, 0, false), // > 64 MiB avg -> not small
+        (4, 4 * target - 1, 4, true), // (4*64MiB - 1)/4 == 64MiB - 1 < 64 MiB -> small!
+        (4, 0, 4, true),           // 4 zero-byte files -> small!
+        (20, 20 * (2 << 20), 20, true), // 20 files @ 2 MiB avg -> small!
+    ] {
+        let meta = base_meta(
+            vec![snap(
+                1,
+                None,
+                1,
+                99_000,
+                json!({
+                    "operation": "append",
+                    "total-data-files": files.to_string(),
+                    "total-files-size": bytes.to_string(),
+                    "total-records": "1000"
+                }),
+            )],
+            Some(1),
+            1,
+            None,
+        );
+        let h = evaluate_table_health_json(&meta, 100_000, &policy).unwrap();
+        assert!(!h.has_goose_watermarks);
+        assert_eq!(
+            h.small_data_files, expected_small,
+            "files={files}, bytes={bytes}"
+        );
+        let decision = plan_auto_optimize("lake.public.events", &h, &policy).unwrap();
+        if expect_trigger {
+            assert!(
+                matches!(
+                    decision,
+                    AutoOptimizeDecision::InPlaceMaintain { ref triggers, .. }
+                        if triggers == &[OptimizeTrigger::SmallFiles]
+                ),
+                "expected SmallFiles trigger for files={files}, bytes={bytes}, got {decision:?}"
+            );
+        } else {
+            assert!(
+                matches!(decision, AutoOptimizeDecision::NoOp { .. }),
+                "expected NoOp for files={files}, bytes={bytes}, got {decision:?}"
+            );
+        }
+    }
+
+    // Combined standard Spark/Flink commit with small data files, delete files, and
+    // position + equality deletes (plus clamping when overlapping deletes exceed total-records).
+    let combined_std = base_meta(
+        vec![snap(
+            2,
+            None,
+            1,
+            99_000,
+            json!({
+                "operation": "overwrite",
+                "total-data-files": "6",
+                "total-files-size": (6u64 << 20).to_string(),
+                "total-delete-files": "4",
+                "total-position-deletes": "150",
+                "total-equality-deletes": "100",
+                "total-records": "1000"
+            }),
+        )],
+        Some(2),
+        1,
+        None,
+    );
+    let h_comb = evaluate_table_health_json(&combined_std, 100_000, &policy).unwrap();
+    assert!(!h_comb.has_goose_watermarks);
+    assert_eq!(h_comb.small_data_files, 6);
+    assert_eq!(h_comb.puffin_dv_files, 4);
+    assert_eq!(h_comb.delete_row_ratio_bps, 2_500);
+    assert!(matches!(
+        plan_auto_optimize("lake.public.events", &h_comb, &policy).unwrap(),
+        AutoOptimizeDecision::InPlaceMaintain { triggers, .. }
+            if triggers == vec![
+                OptimizeTrigger::SmallFiles,
+                OptimizeTrigger::PuffinDvFiles,
+                OptimizeTrigger::DeleteRowRatio,
+            ]
+    ));
+
+    let clamped_std = base_meta(
+        vec![snap(
+            3,
+            None,
+            1,
+            99_000,
+            json!({
+                "operation": "overwrite",
+                "total-position-deletes": "800",
+                "total-equality-deletes": "500",
+                "total-records": "1000"
+            }),
+        )],
+        Some(3),
+        1,
+        None,
+    );
+    assert_eq!(
+        evaluate_table_health_json(&clamped_std, 100_000, &policy)
+            .unwrap()
+            .delete_row_ratio_bps,
+        10_000
+    );
+
+    // Fast-path `goose.small_data_files` hint takes exact precedence over average file size.
+    let fast_path = base_meta(
+        vec![snap(
+            4,
+            None,
+            1,
+            99_000,
+            json!({
+                "operation": "append",
+                "total-data-files": "10",
+                "total-files-size": "10240",
+                "total-records": "100",
+                HEALTH_SMALL_DATA_FILES_PROP: "1"
+            }),
+        )],
+        Some(4),
+        1,
+        None,
+    );
+    let h_fast = evaluate_table_health_json(&fast_path, 100_000, &policy).unwrap();
+    assert!(h_fast.has_goose_watermarks);
+    assert_eq!(h_fast.small_data_files, 1);
+    assert!(matches!(
+        plan_auto_optimize("lake.public.events", &h_fast, &policy).unwrap(),
+        AutoOptimizeDecision::NoOp { .. }
+    ));
+
+    // Malformed standard summary integers fail closed.
+    for (key, bad_val) in [
+        ("total-data-files", "+4"),
+        ("total-data-files", "-1"),
+        ("total-files-size", "abc"),
+        ("total-files-size", "9999999999999999999999999999"),
+    ] {
+        let bad = base_meta(
+            vec![snap(
+                5,
+                None,
+                1,
+                99_000,
+                json!({
+                    "operation": "append",
+                    key: bad_val,
+                    "total-records": "10"
+                }),
+            )],
+            Some(5),
+            1,
+            None,
+        );
+        assert!(
+            evaluate_table_health_json(&bad, 100_000, &policy).is_err(),
+            "expected error for {key}={bad_val}"
+        );
+    }
 }

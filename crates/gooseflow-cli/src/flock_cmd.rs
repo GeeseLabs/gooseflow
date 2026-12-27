@@ -22,6 +22,7 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use gooseflow_flock::CascadeOrchestrator;
+use gooseflow_flock::ControlStateStore;
 use gooseflow_flock::FlockClientConfig;
 use gooseflow_flock::FlockControlOptions;
 use gooseflow_flock::FlockController;
@@ -38,7 +39,6 @@ use gooseflow_flock::TenantPriorityMap;
 use gooseflow_flock::WarehouseStore;
 use gooseflow_flock::WatchMetrics;
 use gooseflow_flock::build_cascade_plan;
-use gooseflow_flock::catalog_state_from_iceberg_metadata;
 use gooseflow_flock::current_utc_ms;
 use gooseflow_flock::error::OptionExt;
 use gooseflow_flock::error::ResultExt;
@@ -70,6 +70,8 @@ pub const FLOCK_HELP: &str = "Usage:
 Options:
   -w, --workspace PATH   Goosefile.toml (GOOSE_WORKSPACE)
   --profile NAME         Workspace profile (GOOSE_PROFILE)
+  --state-uri URI        External control-state root URI/path (GOOSEFLOW_STATE_URI;
+                         default: <warehouse>/_gooseflow)
   --base TABLE           Declare a source (repeatable)
   -C, --connect TARGET   Coordinator URL or named connection (GOOSE_CONNECT)
   --connection NAME      Named connection in goose.toml/config.toml (GOOSE_CONNECTION)
@@ -102,6 +104,7 @@ struct FlockFlags {
     tenant: Option<String>,
     watch: bool,
     goosefile: Option<PathBuf>,
+    state_uri: Option<String>,
 
     connect: Option<String>,
     connection: Option<String>,
@@ -188,6 +191,19 @@ fn parse_flock_flags(args: &[String]) -> FlockResult<FlockFlags> {
             flags.goosefile = Some(take_val(arg, &mut i)?.into());
         } else if let Some(v) = arg.strip_prefix("--workspace=") {
             flags.goosefile = Some(v.into());
+        } else if arg == "--state-uri" {
+            let val = take_val("--state-uri", &mut i)?;
+            ensure!(
+                !val.trim().is_empty(),
+                FlockError::new("empty value for --state-uri")
+            );
+            flags.state_uri = Some(val);
+        } else if let Some(v) = arg.strip_prefix("--state-uri=") {
+            ensure!(
+                !v.trim().is_empty(),
+                FlockError::new("empty value for --state-uri")
+            );
+            flags.state_uri = Some(v.to_owned());
         } else if arg == "-C" || arg == "--connect" {
             flags.connect = Some(take_val(arg, &mut i)?);
         } else if let Some(v) = arg.strip_prefix("--connect=") {
@@ -250,6 +266,9 @@ fn parse_flock_flags(args: &[String]) -> FlockResult<FlockFlags> {
                 .then(|| PathBuf::from("Goosefile.toml"))
         });
     flags.profile = flags.profile.or_else(|| non_empty_env("GOOSE_PROFILE"));
+    flags.state_uri = flags
+        .state_uri
+        .or_else(|| non_empty_env("GOOSEFLOW_STATE_URI"));
     Ok(flags)
 }
 
@@ -360,15 +379,39 @@ impl LoadedGoosefile {
 }
 
 fn load_warehouse_store_from_flags(
-    _flags: &FlockFlags,
+    flags: &FlockFlags,
     loaded: Option<&LoadedGoosefile>,
 ) -> FlockResult<Option<WarehouseStore>> {
-    if let Some(gf) = loaded
+    let mut store = if let Some(gf) = loaded
         && let Some(spec) = &gf.spec
     {
-        return warehouse_from_spec(&gf.path, spec);
+        warehouse_from_spec(&gf.path, spec)?
+    } else {
+        None
+    };
+    if let Some(raw_uri) = flags.state_uri.as_deref() {
+        let spec_ctx = loaded.and_then(|gf| {
+            let base = gf
+                .path
+                .parent()
+                .filter(|p| !p.as_os_str().is_empty())
+                .unwrap_or_else(|| Path::new("."));
+            gf.spec.as_ref().map(|s| (s, base))
+        });
+        let cs = std::sync::Arc::new(ControlStateStore::open_uri(
+            raw_uri,
+            Path::new("."),
+            spec_ctx,
+            None,
+        )?);
+        store = Some(match store {
+            Some(existing) => existing.with_control_store(cs),
+            None => {
+                WarehouseStore::LocalWithControl(gooseflow_flock::WarehouseLayout::default(), cs)
+            }
+        });
     }
-    Ok(None)
+    Ok(store)
 }
 
 fn build_http_client_from_resolved(conn: &ResolvedFlockConnection) -> FlockResult<HttpFlockClient> {
@@ -424,15 +467,7 @@ fn overlay_warehouse_store_state(
         }
     }
     for table_name in candidate_tables {
-        let mut entry = store
-            .load_table_metadata(&table_name)?
-            .map(|meta| catalog_state_from_iceberg_metadata(&meta));
-        if let Some(run) = store.load_last_run(&table_name)? {
-            entry
-                .get_or_insert_with(TableCatalogState::default)
-                .last_run = Some(run);
-        }
-        if let Some(tbl) = entry {
+        if let Some(tbl) = store.load_table_catalog_state(&table_name)? {
             state.insert(table_name, tbl);
         }
     }
@@ -514,13 +549,9 @@ fn intervene(
     models: &[FlowTableModel],
     loaded: Option<&LoadedGoosefile>,
 ) -> FlockResult<Value> {
-    let store = load_warehouse_store_from_flags(flags, loaded)?;
-    let Some(WarehouseStore::Registry(ref reg)) = store else {
-        bail!(FlockError::new(
-            "table operations require an Iceberg workspace"
-        ))
-    };
-    let state = load_combined_catalog_state_with_store(flags, models, store.as_ref())?;
+    let store = load_warehouse_store_from_flags(flags, loaded)?
+        .ok_or_raise(|| FlockError::new("table operations require an Iceberg workspace"))?;
+    let state = load_combined_catalog_state_with_store(flags, models, Some(&store))?;
     let bases = resolve_base_tables(&flags.base_tables, models, &state);
     let refs: Vec<_> = bases.iter().map(String::as_str).collect();
     let plan = build_cascade_plan(&refs, models, &state)?;
@@ -542,9 +573,11 @@ fn intervene(
         }
     }
     for name in &changed {
-        let wh = reg.route(name, true)?;
+        if let WarehouseStore::Registry(ref reg) = store {
+            let _ = reg.route(name, true)?;
+        }
         if !flags.dry_run {
-            wh.control(name, op, flags.reason.as_deref())?;
+            store.control(name, op, flags.reason.as_deref())?;
         }
     }
     Ok(json!({"operation":op,"tables":changed,"dry_run":flags.dry_run}))

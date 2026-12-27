@@ -1229,3 +1229,177 @@ fn s3_cas_commit_from_loaded_o1_validation_get_many_and_nested_iceberg_types() -
     );
     Ok(())
 }
+
+#[test]
+fn s3_cas_control_state_retries_occ_conflicts_preserves_concurrent_edits_and_fails_closed()
+-> Result<()> {
+    use std::sync::atomic::AtomicBool;
+    use std::sync::atomic::Ordering;
+
+    use goose_iceberg_catalog::CasObjectStore;
+    use goose_iceberg_catalog::ConditionalWrite;
+    use goose_iceberg_catalog::S3CasError;
+    use goose_iceberg_catalog::VersionedObject;
+    use gooseflow_flock::ControlStateStore;
+    use gooseflow_flock::WarehouseStore;
+
+    struct RacingControlCasStore {
+        inner: Arc<dyn CasObjectStore>,
+        inject_conflict_once: AtomicBool,
+    }
+
+    impl ObjectIO for RacingControlCasStore {
+        fn validate_object_path(&self, path: &str) -> anyhow::Result<()> {
+            self.inner.validate_object_path(path)
+        }
+        fn get(&self, path: &str) -> anyhow::Result<Vec<u8>> {
+            self.inner.get(path)
+        }
+        fn get_many(&self, paths: &[&str]) -> anyhow::Result<Vec<Vec<u8>>> {
+            self.inner.get_many(paths)
+        }
+        fn put(&self, path: &str, bytes: &[u8]) -> anyhow::Result<()> {
+            self.inner.put(path, bytes)
+        }
+    }
+
+    impl CasObjectStore for RacingControlCasStore {
+        fn exists(&self, key: &str) -> std::result::Result<bool, S3CasError> {
+            self.inner.exists(key)
+        }
+        fn get_with_etag(&self, key: &str) -> anyhow::Result<Option<VersionedObject>> {
+            self.inner.get_with_etag(key)
+        }
+        fn put_if_not_exists(&self, key: &str, bytes: &[u8]) -> anyhow::Result<ConditionalWrite> {
+            if key.contains("/control/") && self.inject_conflict_once.swap(false, Ordering::SeqCst)
+            {
+                // Simulate a concurrent operator pausing the table just before `recompute` writes!
+                let concurrent = serde_json::to_vec(&serde_json::json!({
+                    "schema_version": 1,
+                    "paused": true,
+                    "pause_reason": "concurrent-operator",
+                    "updated_utc_ms": 1234
+                }))
+                .unwrap();
+                let _ = self.inner.put_if_not_exists(key, &concurrent)?;
+            }
+            self.inner.put_if_not_exists(key, bytes)
+        }
+        fn put_if_match(
+            &self,
+            key: &str,
+            expected_etag: &str,
+            bytes: &[u8],
+        ) -> anyhow::Result<ConditionalWrite> {
+            self.inner.put_if_match(key, expected_etag, bytes)
+        }
+        fn delete(&self, key: &str) -> anyhow::Result<()> {
+            self.inner.delete(key)
+        }
+        fn delete_if_match(
+            &self,
+            key: &str,
+            expected_etag: &str,
+        ) -> anyhow::Result<ConditionalWrite> {
+            self.inner.delete_if_match(key, expected_etag)
+        }
+        fn list_prefix(&self, prefix: &str) -> anyhow::Result<Vec<String>> {
+            self.inner.list_prefix(prefix)
+        }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let base_wh = S3CasWarehouse::local(dir.path(), "lake", "public")?;
+    let ns = Namespace::single("public").unwrap();
+    base_wh
+        .catalog()
+        .create_namespace(&ns, BTreeMap::new())
+        .unwrap();
+    let ident = TableIdent::new(ns.clone(), "orders_dt").unwrap();
+    let loc = base_wh.catalog().default_table_location(&ident).unwrap();
+    let init = TableMetadata::new(
+        3,
+        "44444444-5555-4666-8777-888888888888",
+        &loc,
+        1_000,
+        &[Field::new(1, "id", "long", true)],
+    )
+    .unwrap();
+    let created = base_wh.catalog().create_table(&ident, &init).unwrap();
+    let snap_meta = append_dummy_snapshot(
+        base_wh.catalog().store().as_ref(),
+        &created.metadata,
+        100,
+        "append",
+        10_000,
+    );
+    let committed = base_wh
+        .catalog()
+        .commit_table(&ident, &created.etag, &snap_meta)
+        .unwrap();
+
+    let racing_store: Arc<dyn CasObjectStore> = Arc::new(RacingControlCasStore {
+        inner: Arc::clone(base_wh.catalog().store()),
+        inject_conflict_once: AtomicBool::new(true),
+    });
+    let racing_cat =
+        goose_iceberg_catalog::S3CasCatalog::new(base_wh.warehouse(), Arc::clone(&racing_store))
+            .unwrap();
+    let s3_wh =
+        S3CasWarehouse::from_catalog(racing_cat, ns, Some("lake".to_owned()), BTreeMap::new());
+    let store = WarehouseStore::S3Cas(Arc::new(s3_wh.clone()));
+
+    // `recompute` encounters injected `put_if_not_exists` race from concurrent `pause`,
+    // retries via `get_with_etag` + `put_if_match`, and preserves BOTH `paused` and `recompute`
+    // with ZERO business table `metadata.json` mutations!
+    store.control("lake.public.orders_dt", "recompute", None)?;
+    let loaded_after = base_wh.catalog().load_table(&ident).unwrap();
+    assert_eq!(
+        loaded_after.pointer.metadata_version,
+        committed.pointer.metadata_version
+    );
+    assert_eq!(loaded_after.etag, committed.etag);
+
+    let st = store
+        .load_table_catalog_state("orders_dt")?
+        .expect("table state");
+    assert!(st.paused);
+    assert_eq!(st.pause_reason.as_deref(), Some("concurrent-operator"));
+    assert!(st.force_full_recompute);
+
+    // Clearing a stale/non-matching snapshot ID (`99`) leaves `recompute_after_snapshot: 100`
+    // intact.
+    assert!(!store.clear_recompute("orders_dt", Some(99))?);
+    assert!(
+        store
+            .load_table_catalog_state("orders_dt")?
+            .unwrap()
+            .force_full_recompute
+    );
+
+    // Clearing the matching snapshot ID (`100`) clears `recompute_after_snapshot` while preserving
+    // `paused`!
+    assert!(store.clear_recompute("orders_dt", Some(100))?);
+    let st_after_clear = store
+        .load_table_catalog_state("orders_dt")?
+        .expect("table state");
+    assert!(st_after_clear.paused);
+    assert!(!st_after_clear.force_full_recompute);
+
+    // Resuming deletes the clean external control record completely.
+    store.control("orders_dt", "resume", None)?;
+    assert!(s3_wh.load_control("orders_dt")?.is_none());
+
+    // Corrupt JSON or unsupported `schema_version` in control record fails closed.
+    let cs: ControlStateStore = s3_wh.control_state_store();
+    let key = cs.record_key("lake.public.orders_dt")?;
+    racing_store
+        .put(&key, br#"{"schema_version": 99, "paused": true}"#)
+        .unwrap();
+    assert!(store.load_table_catalog_state("orders_dt").is_err());
+    racing_store.delete(&key).unwrap();
+    racing_store.put(&key, b"{corrupt").unwrap();
+    assert!(store.load_table_catalog_state("orders_dt").is_err());
+
+    Ok(())
+}

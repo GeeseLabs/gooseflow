@@ -60,9 +60,9 @@ Single-shot metadata-only Auto-Optimize evaluator & MAINTAIN driver:
   --table TABLE                Target table to evaluate (repeatable; env: GOOSEFLOW_OPTIMIZE_TABLES)
   --dry-run                    Evaluate metadata and emit plan without mutating tables
   --override-ownership         Authorize cross-manager MAINTAIN (e.g. Postberg-owned tables)
-  --small-file-threshold N     Trigger threshold for goose.small_data_files
-  --puffin-dv-threshold N      Trigger threshold for goose.puffin_dv_files
-  --delete-ratio-bps N         Trigger threshold for goose.delete_row_ratio in bps (0..=10000)
+  --small-file-threshold N     Trigger threshold for small data files (standard summary or goose.small_data_files)
+  --puffin-dv-threshold N      Trigger threshold for delete/DV files (total-delete-files or goose.puffin_dv_files)
+  --delete-ratio-bps N         Trigger threshold for delete row ratio in bps (0..=10000)
   --unclustered-mb N           Trigger threshold for goose.unclustered_bytes in MiB
   --memory-budget-mb N         In-place serverless memory budget in MiB before delegating
   --min-snapshots N            Minimum snapshots retained per branch

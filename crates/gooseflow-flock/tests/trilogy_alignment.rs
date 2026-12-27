@@ -77,26 +77,32 @@ fn generate_test_tls_certs(dir: &Path) -> (String, String, String) {
 
     let ca_key = dir.join("ca.key");
     let ca_cert = dir.join("ca.pem");
+    let ca_cnf = dir.join("ca.cnf");
     let srv_key = dir.join("srv.key");
     let srv_csr = dir.join("srv.csr");
     let srv_cert = dir.join("srv.pem");
     let ext = dir.join("ext.cnf");
 
     std::fs::write(
+        &ca_cnf,
+        "[req]\ndistinguished_name = dn\nx509_extensions = v3_ca\nprompt = no\n[dn]\nCN = GooseFlow Test CA\n[v3_ca]\nbasicConstraints = critical,CA:TRUE\nkeyUsage = critical,keyCertSign,cRLSign\nsubjectKeyIdentifier = hash\nauthorityKeyIdentifier = keyid:always,issuer\n",
+    )
+    .unwrap();
+    std::fs::write(
         &ext,
-        "basicConstraints=CA:FALSE\nkeyUsage=digitalSignature,keyEncipherment\nextendedKeyUsage=serverAuth\nsubjectAltName=IP:127.0.0.1,DNS:localhost\n",
+        "basicConstraints=critical,CA:FALSE\nkeyUsage=critical,digitalSignature,keyEncipherment\nextendedKeyUsage=serverAuth\nsubjectKeyIdentifier=hash\nauthorityKeyIdentifier=keyid,issuer\nsubjectAltName=IP:127.0.0.1,DNS:localhost\n",
     )
     .unwrap();
 
-    // 1. Self-signed root CA (365 days, CA:TRUE).
+    // 1. Self-signed root CA (RSA-2048, SHA-256, 365 days, RFC 5280 v3 CA extensions; portable
+    //    across LibreSSL on macOS and OpenSSL 3.x on Linux).
     let st = Command::new("openssl")
         .args([
             "req",
             "-x509",
+            "-sha256",
             "-newkey",
-            "ec",
-            "-pkeyopt",
-            "ec_paramgen_curve:prime256v1",
+            "rsa:2048",
             "-keyout",
             ca_key.to_str().unwrap(),
             "-out",
@@ -104,25 +110,22 @@ fn generate_test_tls_certs(dir: &Path) -> (String, String, String) {
             "-days",
             "365",
             "-nodes",
-            "-subj",
-            "/CN=GooseFlow Test CA",
-            "-addext",
-            "basicConstraints=critical,CA:TRUE",
-            "-addext",
-            "keyUsage=critical,keyCertSign,cRLSign",
+            "-config",
+            ca_cnf.to_str().unwrap(),
+            "-extensions",
+            "v3_ca",
         ])
         .status()
         .expect("run openssl for CA cert");
     assert!(st.success(), "openssl CA generation failed");
 
-    // 2. Server key + CSR.
+    // 2. Server key + CSR (RSA-2048, SHA-256).
     let st = Command::new("openssl")
         .args([
             "req",
+            "-sha256",
             "-newkey",
-            "ec",
-            "-pkeyopt",
-            "ec_paramgen_curve:prime256v1",
+            "rsa:2048",
             "-keyout",
             srv_key.to_str().unwrap(),
             "-out",
@@ -135,11 +138,12 @@ fn generate_test_tls_certs(dir: &Path) -> (String, String, String) {
         .expect("run openssl for server CSR");
     assert!(st.success(), "openssl CSR generation failed");
 
-    // 3. Sign server leaf cert with CA (365 days <= Apple 398-day limit).
+    // 3. Sign server leaf cert with CA (SHA-256, 365 days <= Apple 398-day limit).
     let st = Command::new("openssl")
         .args([
             "x509",
             "-req",
+            "-sha256",
             "-in",
             srv_csr.to_str().unwrap(),
             "-CA",

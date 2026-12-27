@@ -34,13 +34,13 @@ use crate::s3_cas::S3CasWarehouse;
 use crate::sql_ast::quote_sql_relation;
 
 /// Snapshot summary key for count of small live data files (`< 64 MiB`).
-pub const HEALTH_SMALL_DATA_FILES_PROP: &str = "goose.small_data_files";
+pub const HEALTH_SMALL_DATA_FILES_PROP: &str = goose_iceberg_spec::SUMMARY_SMALL_DATA_FILES;
 /// Snapshot summary key for distinct count of live Puffin DV files.
-pub const HEALTH_PUFFIN_DV_FILES_PROP: &str = "goose.puffin_dv_files";
+pub const HEALTH_PUFFIN_DV_FILES_PROP: &str = goose_iceberg_spec::SUMMARY_PUFFIN_DV_FILES;
 /// Snapshot summary key for deleted-row ratio (`0.000000`..=`1.000000`).
-pub const HEALTH_DELETE_ROW_RATIO_PROP: &str = "goose.delete_row_ratio";
+pub const HEALTH_DELETE_ROW_RATIO_PROP: &str = goose_iceberg_spec::SUMMARY_DELETE_ROW_RATIO;
 /// Snapshot summary key for bytes in unclustered or overlapping files.
-pub const HEALTH_UNCLUSTERED_BYTES_PROP: &str = "goose.unclustered_bytes";
+pub const HEALTH_UNCLUSTERED_BYTES_PROP: &str = goose_iceberg_spec::SUMMARY_UNCLUSTERED_BYTES;
 
 const MAX_RATIO_BPS: u32 = 10_000;
 const DEFAULT_IN_PLACE_BUDGET: u64 = 256 << 20;

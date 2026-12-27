@@ -18,6 +18,7 @@ use std::path::PathBuf;
 
 use gooseflow_flock::Result;
 use gooseflow_flock::loader::FlockConnectionRequest;
+use gooseflow_flock::loader::GoosefileSpecExt;
 use gooseflow_flock::loader::goosefile_compute_connection;
 use gooseflow_flock::loader::goosefile_has_host_bound_resources;
 use gooseflow_flock::loader::goosefile_warehouse_read_only;
@@ -68,7 +69,7 @@ fn goosefile_iceberg_s3_and_auth_resolution() -> Result<()> {
 
     let toml_text = r#"
 [defaults]
-use = "lake.public"
+catalog = "lake.public"
 
 [auth.s3_lake]
 type = "s3"
@@ -84,14 +85,17 @@ type = "iceberg-s3"
 uri = "s3://warehouse/postberg"
 auth = "s3_lake"
 read_only = false
-compute = "analytics"
+
+[catalogs.coord]
+type = "remote"
+endpoint = "https://analytics.goose.internal:8443/"
 "#;
 
     let spec = parse_goosefile_spec(toml_text)?;
     assert!(goosefile_has_host_bound_resources(&spec));
     assert_eq!(
         goosefile_compute_connection(&spec).as_deref(),
-        Some("analytics")
+        Some("https://analytics.goose.internal:8443")
     );
 
     let env = env_map(&[("TEST_S3_KEY", "ak-from-env")]);
@@ -191,13 +195,13 @@ uri = "./wh_b"
     let store = load_warehouse_store_from_goosefile(&multi_no_default)?;
     assert!(store.load_table_metadata("orders").is_err());
 
-    // Selecting via [defaults].use opens the chosen local warehouse.
+    // Selecting via [defaults].catalog opens the chosen local warehouse.
     let selected = dir.path().join("Goosefile.toml");
     std::fs::write(
         &selected,
         r#"
 [defaults]
-use = "b"
+catalog = "b"
 
 [catalogs.a]
 type = "iceberg"
@@ -256,6 +260,8 @@ auth = "does_not_exist"
 type = "s3"
 region = "us-east-1"
 url_style = "invalid_style"
+access_key_id = { literal = "ak" }
+secret_access_key = { literal = "sk" }
 
 [catalogs.lake]
 type = "iceberg-s3"
@@ -307,7 +313,7 @@ auth = "s3_lake"
 
     // Defaults-only Goosefile: try_load returns Ok(None), strict load returns clear error
     let defaults_only = dir.path().join("defaults_only.toml");
-    std::fs::write(&defaults_only, "[defaults]\nuse = \"main\"\n").unwrap();
+    std::fs::write(&defaults_only, "[defaults]\ncatalog = \"main\"\n").unwrap();
     assert!(
         try_load_warehouse_store_from_goosefile(&defaults_only)
             .unwrap()
@@ -316,7 +322,7 @@ auth = "s3_lake"
     let err = load_warehouse_store_from_goosefile(&defaults_only).unwrap_err();
     assert!(err.to_string().contains("no supported warehouse catalog"));
 
-    // REST-only Goosefile gives helpful error
+    // REST-only Goosefile opens cleanly via CatalogRegistry (RestWarehouse).
     let rest_only = dir.path().join("rest_only.toml");
     std::fs::write(
         &rest_only,
@@ -327,8 +333,12 @@ uri = "http://127.0.0.1:8181"
 "#,
     )
     .unwrap();
-    let err = load_warehouse_store_from_goosefile(&rest_only).unwrap_err();
-    assert!(err.to_string().contains("iceberg_rest"));
+    let rest_store = load_warehouse_store_from_goosefile(&rest_only)
+        .expect("iceberg_rest Goosefile should open cleanly");
+    assert!(matches!(
+        rest_store,
+        gooseflow_flock::WarehouseStore::Registry(_)
+    ));
 }
 
 #[test]
@@ -383,7 +393,7 @@ fn examples_iceberg_s3_goosefile_and_client_toml_are_valid_and_warehouse_json_re
     // config.toml example must load and select the default local connection.
     let client_path = ex_dir.join("config.toml");
     let client_cfg = load_client_config(&client_path)?;
-    assert_eq!(client_cfg.default_connection(), Some("local"));
+    assert_eq!(client_cfg.default_connect(), Some("local"));
     let resolved = resolve_flock_connection_with_env(
         &FlockConnectionRequest {
             explicit_client_config: Some(&client_path),
@@ -422,11 +432,11 @@ fn client_toml_discovery_selection_and_flag_precedence() -> Result<()> {
     );
     assert_eq!(
         resolve_client_config_path_with_env(None, None, Some("/xdg"), Some("/home/u")),
-        Some(PathBuf::from("/xdg/goose/config.toml"))
+        Some(PathBuf::from("/xdg/goose/goose.toml"))
     );
     assert_eq!(
         resolve_client_config_path_with_env(None, None, None, Some("/home/u")),
-        Some(PathBuf::from("/home/u/.config/goose/config.toml"))
+        Some(PathBuf::from("/home/u/.config/goose/goose.toml"))
     );
 
     let dir = tempfile::tempdir().unwrap();
@@ -586,7 +596,7 @@ fn client_toml_errors_for_missing_or_invalid_config() {
     )
     .unwrap_err();
     assert!(err.to_string().contains("prod"));
-    assert!(err.to_string().contains("config.toml"));
+    assert!(err.to_string().contains("goose.toml"));
 
     // Unknown connection name lists available connections.
     let cfg_path = dir.path().join("config.toml");
@@ -631,7 +641,11 @@ endpoint = "http://127.0.0.1:8081"
 "#,
     )
     .unwrap_err();
-    assert!(err.to_string().contains("duplicate connection"));
+    assert!(
+        err.to_string()
+            .to_ascii_lowercase()
+            .contains("duplicate connection")
+    );
 
     // Missing token_env variable fails clearly.
     let env_cfg = dir.path().join("env_config.toml");
@@ -709,13 +723,25 @@ fn goosefile_warehouse_read_only_resolves_catalog_and_defaults() {
         Some(("lake".to_owned(), false))
     );
 
-    let defaults_spec = parse_goosefile_spec(
+    // `[defaults].read_only = true` acts as a global kill-switch overriding writable catalogs,
+    // while `[defaults].read_only = false` does NOT unlock a catalog that omitted `read_only`
+    // (matching GooseDB fail-closed `goose-iceberg-workspace` semantics).
+    let defaults_kill_switch = parse_goosefile_spec(
+        "[defaults]\nread_only = true\n[catalogs.lake]\ntype = \"iceberg\"\nuri = \"./wh\"\nread_only = false\n",
+    )
+    .unwrap();
+    assert_eq!(
+        goosefile_warehouse_read_only(&defaults_kill_switch).unwrap(),
+        Some(("lake".to_owned(), true))
+    );
+
+    let defaults_cannot_unlock = parse_goosefile_spec(
         "[defaults]\nread_only = false\n[catalogs.lake]\ntype = \"iceberg\"\nuri = \"./wh\"\n",
     )
     .unwrap();
     assert_eq!(
-        goosefile_warehouse_read_only(&defaults_spec).unwrap(),
-        Some(("lake".to_owned(), false))
+        goosefile_warehouse_read_only(&defaults_cannot_unlock).unwrap(),
+        Some(("lake".to_owned(), true))
     );
 }
 
@@ -759,22 +785,36 @@ bearer_token="from-config"
 }
 
 #[test]
-fn goosefile_defaults_accepts_catalog_use_database_and_rejects_duplicates() {
-    for key in ["catalog", "use", "database"] {
-        let spec = parse_goosefile_spec(&format!(
-            "[defaults]\n{key} = \"lake.analytics\"\n[catalogs.lake]\ntype = \"iceberg\"\nuri = \"./wh\"\nread_only = false\n"
+fn goosefile_defaults_uses_canonical_catalog_key_and_rejects_private_drift_keys() {
+    let spec = parse_goosefile_spec(
+        "[defaults]\ncatalog = \"lake.analytics\"\n[catalogs.lake]\ntype = \"iceberg\"\nuri = \"./wh\"\nread_only = false\n",
+    )
+    .unwrap();
+    assert_eq!(spec.defaults.catalog.as_deref(), Some("lake.analytics"));
+    assert_eq!(
+        spec.qualify("orders", true).unwrap(),
+        "lake.analytics.orders"
+    );
+
+    for bad_key in ["use", "database"] {
+        let err = parse_goosefile_spec(&format!(
+            "[defaults]\n{bad_key} = \"lake.analytics\"\n[catalogs.lake]\ntype = \"iceberg\"\nuri = \"./wh\"\n"
         ))
-        .unwrap();
-        assert_eq!(spec.defaults.database.as_deref(), Some("lake.analytics"));
-        assert_eq!(
-            spec.qualify("orders", true).unwrap(),
-            "lake.analytics.orders"
+        .unwrap_err();
+        assert!(
+            err.to_string().contains("unknown field"),
+            "legacy `[defaults].{bad_key}` must be rejected for GooseDB SSOT parity: {err}"
         );
     }
-    let dup = parse_goosefile_spec(
-        "[defaults]\ncatalog = \"lake\"\nuse = \"lake\"\n[catalogs.lake]\ntype = \"iceberg\"\nuri = \"./wh\"\n",
+
+    let role_err = parse_goosefile_spec(
+        "[catalogs.lake]\ntype = \"iceberg\"\nuri = \"./wh\"\nallow_roles = [\"analyst\"]\n",
+    )
+    .unwrap_err();
+    assert!(
+        role_err.to_string().contains("goose.toml"),
+        "allow_roles rejection should point to goose.toml: {role_err}"
     );
-    assert!(dup.is_err(), "duplicate catalog + use must be rejected");
 }
 
 #[test]

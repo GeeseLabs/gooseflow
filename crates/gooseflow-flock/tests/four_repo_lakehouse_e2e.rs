@@ -513,6 +513,9 @@ impl CasObjectStore for RacingPostbergCdcStore {
     fn delete(&self, path: &str) -> AnyResult<()> {
         self.inner.delete(path)
     }
+    fn delete_if_match(&self, path: &str, expected_etag: &str) -> AnyResult<ConditionalWrite> {
+        self.inner.delete_if_match(path, expected_etag)
+    }
     fn list_prefix(&self, prefix: &str) -> AnyResult<Vec<String>> {
         self.inner.list_prefix(prefix)
     }

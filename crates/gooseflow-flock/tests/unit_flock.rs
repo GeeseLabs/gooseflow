@@ -200,6 +200,7 @@ mod controller_tests {
             dry_run: false,
             stop_when_idle: false,
             force_refresh: false,
+            ..Default::default()
         };
 
         // Tick 1 at t=100_000ms: both DTs uninitialized -> both execute immediately.
@@ -312,6 +313,7 @@ mod controller_tests {
             dry_run: true,
             stop_when_idle: true,
             force_refresh: false,
+            ..Default::default()
         };
         let dry_reports = ctrl.run_loop(
             &["orders"],
@@ -333,6 +335,7 @@ mod controller_tests {
             dry_run: false,
             stop_when_idle: true,
             force_refresh: false,
+            ..Default::default()
         };
         let mut persisted_commits = 0usize;
         let reports = ctrl.run_loop(
@@ -412,6 +415,7 @@ mod controller_tests {
             dry_run: false,
             stop_when_idle: false,
             force_refresh: false,
+            ..Default::default()
         };
 
         // Tick 1 fails on wave 2 (`daily_totals`) after wave 1 (`clean_orders`) committed.
@@ -485,6 +489,7 @@ mod controller_tests {
             dry_run: false,
             stop_when_idle: false,
             force_refresh: false,
+            ..Default::default()
         };
 
         // Tick 1: `empty_dt` stays NoOp waiting on first snapshot; `active_dt` refreshes cleanly!
@@ -883,7 +888,10 @@ mod client_tests {
             let (mut s1, _) = listener.accept().unwrap();
             let req1 = read_http_request(&mut s1);
             assert!(req1.starts_with("POST /api/v1/jobs HTTP/1.1"));
-            assert!(!req1.contains("X-Tenant-Id") && !req1.contains("X-Goose-Tenant"));
+            assert!(
+                req1.contains("X-Goose-Tenant: gooseflow-p0"),
+                "expected per-request tenant header, got: {req1}"
+            );
             let body1 = r#"{"job_id":42,"state":"RUNNING","tenant_id":"gooseflow-p0"}"#;
             write_http_response(
                 &mut s1,
@@ -898,6 +906,7 @@ mod client_tests {
             let (mut s2, _) = listener.accept().unwrap();
             let req2 = read_http_request(&mut s2);
             assert!(req2.contains("X-Goose-Coordinator-Id: node-7"));
+            assert!(req2.contains("X-Goose-Tenant: gooseflow-p0"));
             assert!(req2.starts_with("GET /api/v1/jobs/42?wait_ms="));
             let body2 = r#"{"job_id":42,"state":"SUCCEEDED","tenant_id":"gooseflow-p0","total_rows":128,"wall_ms":12.5}"#;
             write_http_response(

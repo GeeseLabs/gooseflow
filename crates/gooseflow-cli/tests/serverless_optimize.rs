@@ -120,7 +120,7 @@ fn seed_postberg_table(root: &Path, unclustered_bytes: u64, read_only: bool) -> 
     std::fs::write(
         &goosefile,
         format!(
-            "[defaults]\nuse = \"lake.public\"\n\n[catalogs.lake]\ntype = \"iceberg\"\nuri = \"{wh_uri}\"\nread_only = {read_only}\n"
+            "[defaults]\ncatalog = \"lake.public\"\n\n[catalogs.lake]\ntype = \"iceberg\"\nuri = \"{wh_uri}\"\nread_only = {read_only}\n"
         ),
     )
     .unwrap();
@@ -601,7 +601,7 @@ fn optimize_cli_executes_in_place_maintain_and_reports_compact_outcome() {
     std::fs::write(
         &goosefile,
         format!(
-            "[defaults]\nuse = \"lake.public\"\n\n[catalogs.lake]\ntype = \"iceberg\"\nuri = \"{}\"\nread_only = false\n",
+            "[defaults]\ncatalog = \"lake.public\"\n\n[catalogs.lake]\ntype = \"iceberg\"\nuri = \"{}\"\nread_only = false\n",
             dir.path().display()
         ),
     )
@@ -1333,13 +1333,13 @@ fn in_place_maintain_succeeds_when_shared_goosefile_compute_connection_is_unreso
         )
         .unwrap();
 
-    // Shared Goosefile declares a catalog `compute` connection that does NOT exist in client
-    // config; pure local in-place compaction MUST still succeed without failing in Phase 1.
+    // Client specifies a named compute connection that does NOT exist in client config;
+    // pure local in-place compaction MUST still succeed without failing in Phase 1.
     let gf = dir.path().join("Goosefile.toml");
     std::fs::write(
         &gf,
         format!(
-            "[defaults]\ncatalog = \"lake\"\n\n[catalogs.lake]\ntype = \"iceberg\"\nuri = \"{}\"\ncompute = \"nonexistent_prod_cluster\"\nread_only = false\n",
+            "[defaults]\ncatalog = \"lake\"\n\n[catalogs.lake]\ntype = \"iceberg\"\nuri = \"{}\"\nread_only = false\n",
             dir.path().display()
         ),
     )
@@ -1350,6 +1350,7 @@ fn in_place_maintain_succeeds_when_shared_goosefile_compute_connection_is_unreso
         &format!("--workspace={}", gf.display()),
         &[
             "--table=lake.public.local_small".into(),
+            "--connection=nonexistent_prod_cluster".into(),
             "--small-file-threshold=2".into(),
             "--override-ownership".into(),
             "--now-ms=20000".into(),

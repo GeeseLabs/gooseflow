@@ -31,10 +31,12 @@ use gooseflow_flock::FlockJobRecord;
 use gooseflow_flock::FlockJobRequest;
 use gooseflow_flock::FlowTableModel;
 use gooseflow_flock::HttpFlockClient;
+use gooseflow_flock::MetricsServer;
 use gooseflow_flock::Result as FlockResult;
 use gooseflow_flock::TableCatalogState;
 use gooseflow_flock::TenantPriorityMap;
 use gooseflow_flock::WarehouseStore;
+use gooseflow_flock::WatchMetrics;
 use gooseflow_flock::build_cascade_plan;
 use gooseflow_flock::catalog_state_from_iceberg_metadata;
 use gooseflow_flock::current_utc_ms;
@@ -43,14 +45,16 @@ use gooseflow_flock::error::ResultExt;
 use gooseflow_flock::error::bail;
 use gooseflow_flock::error::ensure;
 use gooseflow_flock::load_goosefile;
+use gooseflow_flock::load_goosefile_spec_with_profile;
 use gooseflow_flock::load_model_decls_from_path;
 use gooseflow_flock::loader::FlockConnectionRequest;
 use gooseflow_flock::loader::GoosefileSpec;
+use gooseflow_flock::loader::GoosefileSpecExt;
 use gooseflow_flock::loader::ResolvedFlockConnection;
 use gooseflow_flock::loader::goosefile_compute_connection;
-use gooseflow_flock::loader::parse_workspace;
 use gooseflow_flock::loader::resolve_flock_connection;
 use gooseflow_flock::loader::warehouse_from_spec;
+use gooseflow_flock::non_empty_env;
 use serde_json::Value;
 use serde_json::json;
 use serde_json::to_value;
@@ -67,13 +71,18 @@ Options:
   -w, --workspace PATH   Goosefile.toml (GOOSE_WORKSPACE)
   --profile NAME         Workspace profile (GOOSE_PROFILE)
   --base TABLE           Declare a source (repeatable)
-  --connection NAME      Connection in config.toml (GOOSE_CONFIG)
+  -C, --connect TARGET   Coordinator URL or named connection (GOOSE_CONNECT)
+  --connection NAME      Named connection in goose.toml/config.toml (GOOSE_CONNECTION)
   --endpoint URL         Override compute endpoint (GOOSE_ENDPOINT)
   --tenant ID            Explicit gateway tenant
+  --token SECRET         Explicit bearer token (GOOSE_TOKEN)
+  --token-file PATH      Read bearer token from file (GOOSE_TOKEN_FILE)
   --token-env VAR        Read bearer token from VAR
   --timeout-ms N         HTTP timeout
   --watch                Reconcile continuously (--max-ticks N, --poll-interval-ms N,
-                         --stop-when-idle, --force, --once)
+                         --stop-when-idle, --force, --once, --metrics-addr HOST:PORT)
+  --metrics-addr ADDR    Serve /healthz, /readyz, and /metrics in --watch mode
+                         (GOOSEFLOW_METRICS_ADDR)
   --reason TEXT          Reason for pause
   --cascade              Recompute downstream tables too";
 
@@ -86,10 +95,14 @@ struct FlockFlags {
     watch: bool,
     goosefile: Option<PathBuf>,
 
+    connect: Option<String>,
     connection: Option<String>,
     endpoint: Option<String>,
+    token: Option<String>,
+    token_file: Option<PathBuf>,
     token_env: Option<String>,
     timeout_ms: Option<u64>,
+    metrics_addr: Option<String>,
     dry_run: bool,
     once: bool,
     max_ticks: Option<u64>,
@@ -167,6 +180,10 @@ fn parse_flock_flags(args: &[String]) -> FlockResult<FlockFlags> {
             flags.goosefile = Some(take_val(arg, &mut i)?.into());
         } else if let Some(v) = arg.strip_prefix("--workspace=") {
             flags.goosefile = Some(v.into());
+        } else if arg == "-C" || arg == "--connect" {
+            flags.connect = Some(take_val(arg, &mut i)?);
+        } else if let Some(v) = arg.strip_prefix("--connect=") {
+            flags.connect = Some(v.to_owned());
         } else if arg == "--connection" {
             flags.connection = Some(take_val("--connection", &mut i)?);
         } else if let Some(v) = arg.strip_prefix("--connection=") {
@@ -175,10 +192,22 @@ fn parse_flock_flags(args: &[String]) -> FlockResult<FlockFlags> {
             flags.endpoint = Some(take_val("--endpoint", &mut i)?);
         } else if let Some(v) = arg.strip_prefix("--endpoint=") {
             flags.endpoint = Some(v.to_owned());
+        } else if arg == "--token" {
+            flags.token = Some(take_val("--token", &mut i)?);
+        } else if let Some(v) = arg.strip_prefix("--token=") {
+            flags.token = Some(v.to_owned());
+        } else if arg == "--token-file" {
+            flags.token_file = Some(take_val("--token-file", &mut i)?.into());
+        } else if let Some(v) = arg.strip_prefix("--token-file=") {
+            flags.token_file = Some(v.into());
         } else if arg == "--token-env" {
             flags.token_env = Some(take_val("--token-env", &mut i)?);
         } else if let Some(v) = arg.strip_prefix("--token-env=") {
             flags.token_env = Some(v.to_owned());
+        } else if arg == "--metrics-addr" {
+            flags.metrics_addr = Some(take_val("--metrics-addr", &mut i)?);
+        } else if let Some(v) = arg.strip_prefix("--metrics-addr=") {
+            flags.metrics_addr = Some(v.to_owned());
         } else if arg == "--timeout-ms" {
             let raw = take_val("--timeout-ms", &mut i)?;
             flags.timeout_ms = Some(
@@ -206,21 +235,13 @@ fn parse_flock_flags(args: &[String]) -> FlockResult<FlockFlags> {
     }
     flags.goosefile = flags
         .goosefile
-        .or_else(|| {
-            std::env::var_os("GOOSE_WORKSPACE")
-                .filter(|v| !v.is_empty())
-                .map(PathBuf::from)
-        })
+        .or_else(|| non_empty_env("GOOSE_WORKSPACE").map(PathBuf::from))
         .or_else(|| {
             Path::new("Goosefile.toml")
                 .is_file()
                 .then(|| PathBuf::from("Goosefile.toml"))
         });
-    flags.profile = flags.profile.or_else(|| {
-        std::env::var("GOOSE_PROFILE")
-            .ok()
-            .filter(|v| !v.trim().is_empty())
-    });
+    flags.profile = flags.profile.or_else(|| non_empty_env("GOOSE_PROFILE"));
     Ok(flags)
 }
 
@@ -254,12 +275,20 @@ fn validate_flags_for_subcommand(subcmd: &str, flags: &FlockFlags) -> FlockResul
         !flags.force || is_control,
         FlockError::new(format!("--force is not valid for `{subcmd}`"))
     );
+    ensure!(
+        flags.metrics_addr.is_none() || is_control,
+        FlockError::new(format!("--metrics-addr is not valid for `{subcmd}`"))
+    );
     let allows_dry_run = matches!(subcmd, "up" | "control" | "pause" | "resume" | "recompute");
     ensure!(
         !flags.dry_run || allows_dry_run,
         FlockError::new(format!("--dry-run is not valid for `{subcmd}`"))
     );
     let allows_endpoint = matches!(subcmd, "validate" | "up" | "control");
+    ensure!(
+        flags.connect.is_none() || allows_endpoint,
+        FlockError::new(format!("--connect is not valid for `{subcmd}`"))
+    );
     ensure!(
         flags.endpoint.is_none() || allows_endpoint,
         FlockError::new(format!("--endpoint is not valid for `{subcmd}`"))
@@ -272,7 +301,14 @@ fn validate_flags_for_subcommand(subcmd: &str, flags: &FlockFlags) -> FlockResul
         flags.connection.is_none() || allows_endpoint,
         FlockError::new(format!("--connection is not valid for `{subcmd}`"))
     );
-
+    ensure!(
+        flags.token.is_none() || allows_endpoint,
+        FlockError::new(format!("--token is not valid for `{subcmd}`"))
+    );
+    ensure!(
+        flags.token_file.is_none() || allows_endpoint,
+        FlockError::new(format!("--token-file is not valid for `{subcmd}`"))
+    );
     ensure!(
         flags.token_env.is_none() || allows_endpoint,
         FlockError::new(format!("--token-env is not valid for `{subcmd}`"))
@@ -298,14 +334,11 @@ impl LoadedGoosefile {
                 .trim_start()
                 .get(..8)
                 .is_some_and(|prefix| prefix.eq_ignore_ascii_case("CATALOG "));
-        let spec =
-            if is_legacy_sql {
-                None
-            } else {
-                Some(parse_workspace(&raw_text, profile).or_raise(|| {
-                    FlockError::new(format!("loading Goosefile {}", path.display()))
-                })?)
-            };
+        let spec = if is_legacy_sql {
+            None
+        } else {
+            Some(load_goosefile_spec_with_profile(path, profile)?)
+        };
         Ok(Self {
             path: path.to_path_buf(),
 
@@ -699,6 +732,7 @@ pub fn run_flock_cli(subcmd: &str, extra: &[String]) -> FlockResult<Value> {
                 dry_run: flags.dry_run,
                 stop_when_idle: flags.stop_when_idle,
                 force_refresh: flags.force,
+                isolate_incremental_errors: true,
             };
 
             if flags.dry_run {
@@ -734,6 +768,18 @@ pub fn run_flock_cli(subcmd: &str, extra: &[String]) -> FlockResult<Value> {
                 client: Default::default(),
             };
 
+            let metrics_addr = flags.metrics_addr.clone().or_else(|| {
+                std::env::var("GOOSEFLOW_METRICS_ADDR")
+                    .ok()
+                    .map(|v| v.trim().to_owned())
+                    .filter(|v| !v.is_empty())
+            });
+            let metrics = WatchMetrics::new();
+            let _metrics_server = metrics_addr
+                .as_deref()
+                .map(|addr| MetricsServer::start(addr, std::sync::Arc::clone(&metrics)))
+                .transpose()?;
+
             let mut controller = FlockController::new(CascadeOrchestrator {
                 executor: client,
                 tenant_map: TenantPriorityMap::default(),
@@ -742,7 +788,8 @@ pub fn run_flock_cli(subcmd: &str, extra: &[String]) -> FlockResult<Value> {
                     .map(|gf| gf.path.display().to_string()),
             })
             .with_views(views)
-            .with_view_scope(scope);
+            .with_view_scope(scope)
+            .with_metrics(metrics);
             if let Some(store) = warehouse_store.clone() {
                 controller = controller.with_warehouse_store(store);
             }
@@ -810,7 +857,8 @@ impl Server {
                 .filter(|p| !p.is_empty())
                 .unwrap_or_else(|| "goose".into()),
         );
-        cmd.env_remove("GOOSE_TOKEN")
+        cmd.env_remove("GOOSE_CONNECT")
+            .env_remove("GOOSE_TOKEN")
             .env_remove("GOOSE_TOKEN_FILE")
             .env_remove("GOOSE_INSECURE_NO_AUTH")
             .args(["serve", "--dev-token", "-w"])
@@ -819,7 +867,7 @@ impl Server {
             cmd.arg("--profile").arg(profile);
         }
         let mut server = Server(
-            cmd.args(["--http", "127.0.0.1:0", "--idle-exit-secs", "300"])
+            cmd.args(["--http", "127.0.0.1:0", "--idle-exit", "300s"])
                 .stdin(Stdio::null())
                 .stdout(Stdio::null())
                 .stderr(Stdio::piped())
@@ -894,10 +942,13 @@ impl LazyClient<'_> {
         if session.is_none() {
             let flags = self.flags;
             let conn = resolve_flock_connection(&FlockConnectionRequest {
+                explicit_connect: flags.connect.as_deref(),
                 explicit_endpoint: flags.endpoint.as_deref(),
                 explicit_connection: flags.connection.as_deref(),
                 goosefile_compute: self.compute,
                 explicit_client_config: None,
+                explicit_token: flags.token.as_deref(),
+                explicit_token_file: flags.token_file.as_deref(),
                 explicit_token_env: flags.token_env.as_deref(),
                 explicit_timeout_ms: flags.timeout_ms,
                 allow_default_connection: true,
@@ -918,6 +969,12 @@ impl LazyClient<'_> {
     }
 }
 impl FlockExecutor for LazyClient<'_> {
+    fn max_poll_rounds(&self) -> usize {
+        self.get().map_or(150, |c| c.max_poll_rounds())
+    }
+    fn default_poll_wait_ms(&self) -> u64 {
+        self.get().map_or(2_000, |c| c.default_poll_wait_ms())
+    }
     fn submit(&self, req: &FlockJobRequest) -> FlockResult<FlockJobRecord> {
         self.get()?.submit(req)
     }

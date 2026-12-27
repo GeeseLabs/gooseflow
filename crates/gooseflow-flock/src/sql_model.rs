@@ -35,6 +35,7 @@ use crate::sql_ast::fnv1a_hex64;
 use crate::sql_ast::normalize_sql_tokens;
 use crate::sql_ast::parse_select_query;
 use crate::sql_ast::parse_view_header;
+use crate::sql_ast::try_desugar_scope_query;
 use crate::sql_ast::validate_predicate_expr;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
@@ -652,9 +653,24 @@ pub fn parse_flow_table(statement: &str) -> Result<FlowTableModel> {
         }
     }
 
-    // Parse & strictly validate the SELECT query body with the SQL AST parser.
-    let parsed_query = parse_select_query(&query_sql)
-        .or_raise(|| FlockError::new(format!("invalid SELECT query in flow table `{name}`")))?;
+    // Parse & strictly validate the SELECT or ScopeQL query body with the SQL AST parser.
+    let parsed_query = parse_select_query(&query_sql).or_raise(|| {
+        FlockError::new(format!(
+            "invalid SELECT or ScopeQL query in flow table `{name}`"
+        ))
+    })?;
+
+    // Lower linear single-stage ScopeQL pipelines into canonical SQL when incremental
+    // IVM applies so downstream Z-set/algebraic rewriters operate on one uniform AST.
+    let (query_sql, parsed_query) = if let Some(desugared) =
+        try_desugar_scope_query(&query_sql, &parsed_query)
+        && let Ok(reparsed) = parse_select_query(&desugared)
+        && classify_query_ast(&reparsed).incremental_supported
+    {
+        (desugared, reparsed)
+    } else {
+        (query_sql, parsed_query)
+    };
 
     let freshness = freshness.unwrap_or(FreshnessSpec::Downstream);
     let sources = extract_sources_from_query(&parsed_query);

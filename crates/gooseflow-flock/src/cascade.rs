@@ -288,6 +288,11 @@ pub struct CascadeWave {
     pub checks: Vec<QualityCheck>,
     #[serde(default)]
     pub blocker: Option<String>,
+    /// Per-model isolated error message (e.g. expired watermark on a strict
+    /// `REFRESH_MODE = INCREMENTAL` table in `--watch` mode) recorded without
+    /// aborting independent healthy models.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub isolated_error: Option<String>,
     #[serde(default)]
     pub recompute_from: Option<i64>,
     /// Deterministic fingerprint of this model's SQL + quality checks.
@@ -616,6 +621,22 @@ pub fn build_cascade_plan(
     models: &[FlowTableModel],
     catalog: &BTreeMap<String, TableCatalogState>,
 ) -> Result<CascadePlan> {
+    build_cascade_plan_with_options(base_tables, models, catalog, false)
+}
+
+/// Build a validated cascading refresh plan with optional per-model isolation
+/// of expired-watermark errors on `REFRESH_MODE = INCREMENTAL` tables.
+///
+/// When `isolate_incremental_errors` is `true` (used by `gooseflow up --watch`),
+/// a strict `INCREMENTAL` model whose upstream watermark snapshot has expired
+/// produces a blocked `NoOp` wave carrying [`CascadeWave::isolated_error`]
+/// instead of aborting planning for unrelated healthy models.
+pub fn build_cascade_plan_with_options(
+    base_tables: &[&str],
+    models: &[FlowTableModel],
+    catalog: &BTreeMap<String, TableCatalogState>,
+    isolate_incremental_errors: bool,
+) -> Result<CascadePlan> {
     let mut base_by_lower: BTreeMap<String, String> = BTreeMap::new();
     let mut base_set: BTreeSet<String> = BTreeSet::new();
     for &base in base_tables {
@@ -843,6 +864,13 @@ pub fn build_cascade_plan(
                 )
         }) {
             Some("upstream_paused".to_owned())
+        } else if canon_sources.iter().any(|s| {
+            matches!(
+                blockers.get(s).map(String::as_str),
+                Some("expired_watermark" | "upstream_expired_watermark")
+            )
+        }) {
+            Some("upstream_expired_watermark".to_owned())
         } else if canon_sources.iter().any(|s| blockers.contains_key(s)) {
             Some("missing_source".to_owned())
         } else {
@@ -1026,6 +1054,7 @@ pub fn build_cascade_plan(
                 aligned_root_cut,
                 sql: String::new(),
                 blocker: Some(reason),
+                isolated_error: None,
                 checks: m.checks.clone(),
                 recompute_from: None,
                 query_hash: model_hash,
@@ -1110,10 +1139,40 @@ pub fn build_cascade_plan(
             )
         {
             if m.refresh_mode == RefreshMode::Incremental {
-                bail!(FlockError::new(format!(
+                let err_msg = format!(
                     "cannot execute REFRESH_MODE = INCREMENTAL for `{}`: upstream `{exp_src}` watermark snapshot {exp_wm} has expired and is no longer present in table metadata; run `gooseflow recompute` or switch to REFRESH_MODE = AUTO/FULL",
                     m.name
-                )));
+                );
+                if isolate_incremental_errors {
+                    let reason = "expired_watermark".to_owned();
+                    blockers.insert(name.clone(), reason.clone());
+                    waves.push(CascadeWave {
+                        wave_index: waves.len(),
+                        table: name.clone(),
+                        priority: policies[name].effective_priority,
+                        mode: CascadeModeReason {
+                            mode: CascadeMode::NoOp,
+                            reason: err_msg.clone(),
+                        },
+                        pinned_sources: Vec::new(),
+                        depends_on_waves: Vec::new(),
+                        aligned_root_cut,
+                        sql: String::new(),
+                        blocker: Some(reason),
+                        isolated_error: Some(err_msg),
+                        checks: m.checks.clone(),
+                        recompute_from: None,
+                        query_hash: model_hash,
+                        watermark_advance_only: false,
+                        upstream_table_uuids: wave_upstream_uuids,
+                        target_prev_snapshot_id: self_state.current_snapshot_id,
+                        pure_append_publish: false,
+                        algebraic_publish_sql: None,
+                        partition_recompute_eligible: false,
+                    });
+                    continue;
+                }
+                bail!(FlockError::new(err_msg));
             }
             mode_reason = CascadeModeReason {
                 mode: CascadeMode::Full,
@@ -1235,6 +1294,7 @@ pub fn build_cascade_plan(
             mode: mode_reason,
             checks: m.checks.clone(),
             blocker: None,
+            isolated_error: None,
             recompute_from: self_state
                 .force_full_recompute
                 .then_some(self_state.current_snapshot_id.unwrap_or(0)),

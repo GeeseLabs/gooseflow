@@ -18,7 +18,9 @@
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;
 use std::collections::VecDeque;
+use std::sync::Arc;
 use std::time::Duration;
+use std::time::Instant;
 
 use jiff::Timestamp;
 use serde::Deserialize;
@@ -30,15 +32,17 @@ use crate::cascade::CascadePlan;
 use crate::cascade::CascadeWave;
 use crate::cascade::ExecutedWave;
 use crate::cascade::ExecutionPublishMode;
+use crate::cascade::LastRun;
 use crate::cascade::TableCatalogState;
 use crate::cascade::UpstreamTransition;
-use crate::cascade::build_cascade_plan;
+use crate::cascade::build_cascade_plan_with_options;
 use crate::client::FlockExecutor;
 use crate::error::FlockError;
 use crate::error::OptionExt;
 use crate::error::Result;
 use crate::loader::WarehouseLayout;
 use crate::loader::WarehouseStore;
+use crate::metrics::WatchMetrics;
 use crate::sql_model::FlowTableModel;
 
 const MAX_RETAINED_TICK_REPORTS: usize = 1024;
@@ -55,6 +59,10 @@ pub struct FlockControlOptions {
     pub stop_when_idle: bool,
     /// Ignore `FRESHNESS` cooldown and refresh any non-`NoOp` wave immediately.
     pub force_refresh: bool,
+    /// Isolate per-model expired-watermark errors on strict `REFRESH_MODE = INCREMENTAL`
+    /// tables (recording the error in status/metrics while continuing healthy models).
+    #[serde(default)]
+    pub isolate_incremental_errors: bool,
 }
 
 impl Default for FlockControlOptions {
@@ -65,6 +73,7 @@ impl Default for FlockControlOptions {
             dry_run: false,
             stop_when_idle: false,
             force_refresh: false,
+            isolate_incremental_errors: false,
         }
     }
 }
@@ -128,6 +137,7 @@ pub struct FlockController<E: FlockExecutor> {
     pub warehouse: Option<WarehouseStore>,
     views: Vec<crate::ViewModel>,
     view_scope: Option<(String, String)>,
+    metrics: Option<Arc<WatchMetrics>>,
 }
 
 impl<E: FlockExecutor> FlockController<E> {
@@ -137,7 +147,14 @@ impl<E: FlockExecutor> FlockController<E> {
             warehouse: None,
             views: vec![],
             view_scope: None,
+            metrics: None,
         }
+    }
+
+    /// Attach a shared Prometheus [`WatchMetrics`] registry updated on every control tick.
+    pub fn with_metrics(mut self, metrics: Arc<WatchMetrics>) -> Self {
+        self.metrics = Some(metrics);
+        self
     }
 
     /// Views in dependency-first order, as returned by the mixed model loader.
@@ -178,7 +195,25 @@ impl<E: FlockExecutor> FlockController<E> {
         now_ms: i64,
         force_refresh: bool,
     ) -> Result<(CascadePlan, FlockTickPlan)> {
-        let full_plan = build_cascade_plan(base_tables, models, catalog)?;
+        Self::plan_tick_with_options(base_tables, models, catalog, now_ms, force_refresh, false)
+    }
+
+    /// Computes which waves are due at `now_ms`, optionally isolating per-model
+    /// expired-watermark errors on `REFRESH_MODE = INCREMENTAL` tables.
+    pub fn plan_tick_with_options(
+        base_tables: &[&str],
+        models: &[FlowTableModel],
+        catalog: &BTreeMap<String, TableCatalogState>,
+        now_ms: i64,
+        force_refresh: bool,
+        isolate_incremental_errors: bool,
+    ) -> Result<(CascadePlan, FlockTickPlan)> {
+        let full_plan = build_cascade_plan_with_options(
+            base_tables,
+            models,
+            catalog,
+            isolate_incremental_errors,
+        )?;
         let policy_map: BTreeMap<&str, i64> = full_plan
             .policies
             .iter()
@@ -316,8 +351,15 @@ impl<E: FlockExecutor> FlockController<E> {
     where
         H: FnMut(&BTreeMap<String, TableCatalogState>) -> Result<()>,
     {
-        let (full_plan, tick_plan) =
-            Self::plan_tick(base_tables, models, catalog, now_ms, options.force_refresh)?;
+        let tick_started = Instant::now();
+        let (full_plan, tick_plan) = Self::plan_tick_with_options(
+            base_tables,
+            models,
+            catalog,
+            now_ms,
+            options.force_refresh,
+            options.isolate_incremental_errors,
+        )?;
 
         if options.dry_run {
             return Ok(FlockTickReport {
@@ -331,13 +373,80 @@ impl<E: FlockExecutor> FlockController<E> {
             });
         }
 
-        let publish_views = || -> Result<Vec<_>> {
-            Ok(if self.views.is_empty() {
+        // Persist and record metrics for any per-model isolated incremental errors
+        // (for example, expired watermarks under `REFRESH_MODE = INCREMENTAL` in `--watch`).
+        let mut recorded_isolated_errors = false;
+        for wave in &full_plan.waves {
+            if let Some(err_msg) = &wave.isolated_error {
+                let state = catalog.entry(wave.table.clone()).or_default();
+                state.last_run = Some(LastRun {
+                    started_ms: now_ms,
+                    wall_ms: 0,
+                    mode: CascadeMode::NoOp,
+                    degraded_reason: None,
+                    quality_gate: Vec::new(),
+                    error: Some(err_msg.clone()),
+                });
+                if let Some(metrics) = self.metrics.as_ref() {
+                    metrics.record_model_error(&wave.table);
+                }
+                recorded_isolated_errors = true;
+            }
+        }
+        if recorded_isolated_errors {
+            on_wave_committed(catalog)?;
+        }
+
+        let declared_flow_tables: BTreeSet<String> =
+            models.iter().map(|m| m.name.to_ascii_lowercase()).collect();
+        let ready_views_for =
+            |cat: &BTreeMap<String, TableCatalogState>| -> Result<Vec<crate::ViewModel>> {
+                let mut skipped: BTreeSet<String> = BTreeSet::new();
+                let mut ready = Vec::with_capacity(self.views.len());
+                for view in &self.views {
+                    let mut waiting = false;
+                    for src in view.source_names() {
+                        let sl = src.to_ascii_lowercase();
+                        if skipped.contains(&sl) {
+                            waiting = true;
+                            break;
+                        }
+                        if declared_flow_tables.contains(&sl) {
+                            let has_snap = cat
+                                .iter()
+                                .find(|(k, _)| k.eq_ignore_ascii_case(&src))
+                                .and_then(|(_, s)| s.current_snapshot_id)
+                                .is_some();
+                            let has_meta = if has_snap {
+                                true
+                            } else if let Some(wh) = self.warehouse.as_ref() {
+                                wh.load_table_metadata(&src)?.is_some()
+                            } else {
+                                false
+                            };
+                            if !has_meta {
+                                waiting = true;
+                                break;
+                            }
+                        }
+                    }
+                    if waiting {
+                        skipped.insert(view.name.to_ascii_lowercase());
+                    } else {
+                        ready.push(view.clone());
+                    }
+                }
+                Ok(ready)
+            };
+
+        let publish_views = |cat: &BTreeMap<String, TableCatalogState>| -> Result<Vec<_>> {
+            let views_to_publish = ready_views_for(cat)?;
+            Ok(if views_to_publish.is_empty() {
                 vec![]
             } else if let Some(WarehouseStore::Registry(reg)) = &self.warehouse {
                 let mut outcomes = vec![];
                 let mut hashes = BTreeMap::new();
-                for mut view in self.views.clone() {
+                for mut view in views_to_publish {
                     for source in view.source_names() {
                         let schema = if let Some(h) = hashes.get(&source) {
                             String::clone(h)
@@ -358,14 +467,14 @@ impl<E: FlockExecutor> FlockController<E> {
                 }
                 outcomes
             } else if let Some(WarehouseStore::S3Cas(wh)) = &self.warehouse {
-                wh.publish_views(&self.views, &self.orchestrator.executor)?
+                wh.publish_views(&views_to_publish, &self.orchestrator.executor)?
             } else if let Some(WarehouseStore::Local(layout)) = &self.warehouse
                 && let Some(root) = &layout.warehouse_root
             {
                 crate::s3_cas::publish_local(
                     root,
                     self.view_scope.as_ref(),
-                    &self.views,
+                    &views_to_publish,
                     &self.orchestrator.executor,
                 )?
             } else {
@@ -413,8 +522,8 @@ impl<E: FlockExecutor> FlockController<E> {
         }
 
         if tick_plan.due_waves.is_empty() {
-            let published_views = publish_views()?;
-            return Ok(FlockTickReport {
+            let published_views = publish_views(catalog)?;
+            let report = FlockTickReport {
                 tick,
                 now_ms,
                 wake_tier: if published_views
@@ -431,7 +540,12 @@ impl<E: FlockExecutor> FlockController<E> {
                 dry_run: false,
                 plan: tick_plan,
                 executed: Vec::new(),
-            });
+            };
+            if let Some(metrics) = self.metrics.as_ref() {
+                let tick_ms = u64::try_from(tick_started.elapsed().as_millis()).unwrap_or(u64::MAX);
+                metrics.record_tick(now_ms, tick_ms, catalog, &report);
+            }
+            return Ok(report);
         }
 
         let filtered_plan = CascadePlan {
@@ -525,8 +639,8 @@ impl<E: FlockExecutor> FlockController<E> {
             },
         )?;
 
-        let published_views = publish_views()?;
-        Ok(FlockTickReport {
+        let published_views = publish_views(catalog)?;
+        let report = FlockTickReport {
             tick,
             now_ms,
             dry_run: false,
@@ -538,7 +652,12 @@ impl<E: FlockExecutor> FlockController<E> {
             },
             published_views,
             executed,
-        })
+        };
+        if let Some(metrics) = self.metrics.as_ref() {
+            let tick_ms = u64::try_from(tick_started.elapsed().as_millis()).unwrap_or(u64::MAX);
+            metrics.record_tick(now_ms, tick_ms, catalog, &report);
+        }
+        Ok(report)
     }
 
     /// Runs the continuous control loop until `max_ticks` is reached or

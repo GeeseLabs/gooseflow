@@ -755,7 +755,7 @@ dependencies = [
 [[package]]
 name = "goose-iceberg-arrow"
 version = "0.1.0"
-source = "git+https://github.com/GeeseLabs/goose-iceberg.git?rev=ce075054c251c027eeb17b3e84145c83d4e5974c#ce075054c251c027eeb17b3e84145c83d4e5974c"
+source = "git+https://github.com/GeeseLabs/goose-iceberg.git?rev=451295d4ccd3531b03574ccd83bebc11e9a3f161#451295d4ccd3531b03574ccd83bebc11e9a3f161"
 dependencies = [
  "anyhow",
  "arrow-array",
@@ -770,11 +770,12 @@ dependencies = [
 [[package]]
 name = "goose-iceberg-catalog"
 version = "0.1.0"
-source = "git+https://github.com/GeeseLabs/goose-iceberg.git?rev=ce075054c251c027eeb17b3e84145c83d4e5974c#ce075054c251c027eeb17b3e84145c83d4e5974c"
+source = "git+https://github.com/GeeseLabs/goose-iceberg.git?rev=451295d4ccd3531b03574ccd83bebc11e9a3f161#451295d4ccd3531b03574ccd83bebc11e9a3f161"
 dependencies = [
  "anyhow",
  "goose-iceberg-spec",
  "percent-encoding",
+ "reqwest",
  "serde",
  "serde_json",
  "tempfile",
@@ -784,7 +785,7 @@ dependencies = [
 [[package]]
 name = "goose-iceberg-spec"
 version = "0.1.0"
-source = "git+https://github.com/GeeseLabs/goose-iceberg.git?rev=ce075054c251c027eeb17b3e84145c83d4e5974c#ce075054c251c027eeb17b3e84145c83d4e5974c"
+source = "git+https://github.com/GeeseLabs/goose-iceberg.git?rev=451295d4ccd3531b03574ccd83bebc11e9a3f161#451295d4ccd3531b03574ccd83bebc11e9a3f161"
 dependencies = [
  "anyhow",
  "apache-avro",
@@ -800,13 +801,23 @@ dependencies = [
 [[package]]
 name = "goose-iceberg-storage"
 version = "0.1.0"
-source = "git+https://github.com/GeeseLabs/goose-iceberg.git?rev=ce075054c251c027eeb17b3e84145c83d4e5974c#ce075054c251c027eeb17b3e84145c83d4e5974c"
+source = "git+https://github.com/GeeseLabs/goose-iceberg.git?rev=451295d4ccd3531b03574ccd83bebc11e9a3f161#451295d4ccd3531b03574ccd83bebc11e9a3f161"
 dependencies = [
  "anyhow",
  "goose-iceberg-catalog",
  "goose-iceberg-spec",
  "opendal",
  "tokio",
+]
+
+[[package]]
+name = "goose-iceberg-workspace"
+version = "0.1.0"
+source = "git+https://github.com/GeeseLabs/goose-iceberg.git?rev=451295d4ccd3531b03574ccd83bebc11e9a3f161#451295d4ccd3531b03574ccd83bebc11e9a3f161"
+dependencies = [
+ "serde",
+ "serde_json",
+ "toml",
 ]
 
 [[package]]
@@ -835,14 +846,17 @@ dependencies = [
  "goose-iceberg-catalog",
  "goose-iceberg-spec",
  "goose-iceberg-storage",
+ "goose-iceberg-workspace",
  "gooseflow-plan",
  "jiff 1.1.1",
  "percent-encoding",
+ "reqwest",
+ "rustls",
+ "rustls-pki-types",
  "serde",
  "serde_json",
  "sha2",
  "tempfile",
- "toml",
 ]
 
 [[package]]
@@ -1909,6 +1923,7 @@ checksum = "16a1cfa75cc186dd73d5818e510e042e40927bccc9c236b061cea97e1eb08029"
 dependencies = [
  "base64",
  "bytes",
+ "futures-channel",
  "futures-core",
  "futures-util",
  "http",

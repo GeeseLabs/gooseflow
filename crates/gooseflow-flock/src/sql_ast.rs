@@ -355,8 +355,88 @@ pub enum SetOpKind {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ScopeGroupItem {
+    pub expr: Expr,
+    pub expr_span: Span,
+    pub alias: Option<String>,
+    pub raw_span: Span,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ScopeClause {
+    Where {
+        expr: Expr,
+        span: Span,
+    },
+    Select {
+        distinct: bool,
+        distinct_on: Vec<Expr>,
+        select_list_start: usize,
+        select_list_end: usize,
+        items: Vec<SelectItem>,
+        span: Span,
+    },
+    Join {
+        join: JoinClause,
+        span: Span,
+    },
+    Aggregate {
+        group_by: Vec<ScopeGroupItem>,
+        group_by_has_modifiers: bool,
+        within_group: Vec<Expr>,
+        items: Vec<SelectItem>,
+        span: Span,
+    },
+    Window {
+        partition_by: Vec<Expr>,
+        within_group: Vec<Expr>,
+        items: Vec<SelectItem>,
+        subqueries: Vec<Query>,
+        span: Span,
+    },
+    Distinct {
+        span: Span,
+    },
+    DistinctOn {
+        keys: Vec<Expr>,
+        by: Vec<Expr>,
+        span: Span,
+    },
+    OrderBy {
+        exprs: Vec<Expr>,
+        span: Span,
+    },
+    Limit {
+        span: Span,
+    },
+    Sample {
+        span: Span,
+    },
+    Having {
+        expr: Expr,
+        span: Span,
+    },
+    Qualify {
+        expr: Expr,
+        span: Span,
+    },
+    Summarize {
+        span: Span,
+    },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ScopePipeline {
+    pub from: Vec<TableWithJoins>,
+    pub from_span: Span,
+    pub clauses: Vec<ScopeClause>,
+    pub span: Span,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum SetExpr {
     Select(Box<SelectCore>),
+    ScopePipeline(Box<ScopePipeline>),
     SetOperation {
         op: SetOpKind,
         all: bool,
@@ -431,6 +511,7 @@ pub enum JoinType {
     Natural,
     Semi,
     Anti,
+    Asof,
     Comma,
 }
 
@@ -1517,7 +1598,587 @@ impl<'a> Parser<'a> {
             self.expect_sym(")")?;
             return Ok(SetExpr::Query(Box::new(q)));
         }
+        if self.is_kw("FROM") {
+            return Ok(SetExpr::ScopePipeline(Box::new(
+                self.parse_scope_pipeline()?,
+            )));
+        }
         Ok(SetExpr::Select(Box::new(self.parse_select_core()?)))
+    }
+
+    fn is_sql_named_window_ahead(&self) -> bool {
+        self.is_kw("WINDOW")
+            && self.peek_at(1).and_then(Token::as_ident_text).is_some()
+            && self.peek_at(2).is_some_and(|t| t.is_kw("AS"))
+            && self.peek_at(3).is_some_and(|t| t.is_sym("("))
+    }
+
+    fn is_scope_sample_ahead(&self) -> bool {
+        if self.is_kw("TABLESAMPLE") {
+            return true;
+        }
+        if !self.is_kw("SAMPLE") {
+            return false;
+        }
+        self.peek_at(2)
+            .is_some_and(|t| t.is_kw("PERCENT") || t.is_kw("ROWS"))
+    }
+
+    fn starts_scope_clause(&self) -> bool {
+        if self.is_kw("SAMPLE") {
+            return self.is_scope_sample_ahead();
+        }
+        self.is_kw("WHERE")
+            || self.is_kw("SELECT")
+            || self.is_kw("GROUP")
+            || self.is_kw("WITHIN")
+            || self.is_kw("AGGREGATE")
+            || self.is_kw("WINDOW")
+            || self.is_kw("DISTINCT")
+            || self.is_kw("HAVING")
+            || self.is_kw("QUALIFY")
+            || self.is_kw("ORDER")
+            || self.is_kw("LIMIT")
+            || self.is_kw("OFFSET")
+            || self.is_kw("FETCH")
+            || self.is_kw("TABLESAMPLE")
+            || self.is_kw("SUMMARIZE")
+            || self.starts_join_clause()
+    }
+
+    fn starts_join_clause(&self) -> bool {
+        self.is_kw("JOIN")
+            || self.is_kw("INNER")
+            || self.is_kw("LEFT")
+            || self.is_kw("RIGHT")
+            || self.is_kw("FULL")
+            || self.is_kw("CROSS")
+            || self.is_kw("SEMI")
+            || self.is_kw("ANTI")
+            || self.is_kw("NATURAL")
+            || self.is_kw("ASOF")
+    }
+
+    fn parse_order_list(&mut self) -> Result<Vec<Expr>> {
+        let mut exprs = Vec::new();
+        if self.is_kw("ALL")
+            && self.peek_at(1).is_none_or(|t| {
+                t.is_kw("ASC")
+                    || t.is_kw("DESC")
+                    || t.is_kw("NULLS")
+                    || t.is_sym(";")
+                    || t.is_sym(")")
+                    || is_reserved_clause_kw(t.as_ident_text().unwrap_or(""))
+            })
+        {
+            self.pos += 1;
+            let _ = self.eat_kw("ASC") || self.eat_kw("DESC");
+            if self.eat_kw("NULLS") && !self.eat_kw("FIRST") {
+                self.expect_kw("LAST")?;
+            }
+            return Ok(exprs);
+        }
+        loop {
+            exprs.push(self.parse_expr()?);
+            let _ = self.eat_kw("ASC") || self.eat_kw("DESC");
+            if self.eat_kw("NULLS") && !self.eat_kw("FIRST") {
+                self.expect_kw("LAST")?;
+            }
+            if !self.eat_sym(",") {
+                break;
+            }
+        }
+        Ok(exprs)
+    }
+
+    fn parse_within_group_order_by(&mut self) -> Result<Vec<Expr>> {
+        self.expect_kw("WITHIN")?;
+        self.expect_kw("GROUP")?;
+        self.expect_kw("ORDER")?;
+        self.expect_kw("BY")?;
+        self.parse_order_list()
+    }
+
+    fn parse_scope_group_by(&mut self) -> Result<(Vec<ScopeGroupItem>, bool)> {
+        self.expect_kw("GROUP")?;
+        self.expect_kw("BY")?;
+        if self.eat_kw("ALL") {
+            return Ok((Vec::new(), true));
+        }
+        let mut items = Vec::new();
+        let mut has_modifiers = false;
+        loop {
+            if self.is_kw("ROLLUP") || self.is_kw("CUBE") {
+                has_modifiers = true;
+                self.pos += 1;
+                self.expect_sym("(")?;
+                if !self.is_sym(")") {
+                    loop {
+                        let _ = self.parse_expr()?;
+                        if !self.eat_sym(",") {
+                            break;
+                        }
+                    }
+                }
+                self.expect_sym(")")?;
+            } else if self.is_kw("GROUPING") && self.peek_at(1).is_some_and(|t| t.is_kw("SETS")) {
+                has_modifiers = true;
+                self.pos += 2;
+                self.expect_sym("(")?;
+                self.skip_balanced_parens_inner()?;
+            } else {
+                let raw_start = self.cur_start();
+                let expr = self.parse_expr()?;
+                let expr_end = self.prev_end();
+                let alias = if self.eat_kw("AS") {
+                    Some(self.parse_alias_ident()?)
+                } else {
+                    None
+                };
+                let raw_end = self.prev_end();
+                items.push(ScopeGroupItem {
+                    expr,
+                    expr_span: Span {
+                        start: raw_start,
+                        end: expr_end,
+                    },
+                    alias,
+                    raw_span: Span {
+                        start: raw_start,
+                        end: raw_end,
+                    },
+                });
+            }
+            if !self.eat_sym(",") {
+                break;
+            }
+        }
+        Ok((items, has_modifiers))
+    }
+
+    fn parse_select_item_list(&mut self, context: &str) -> Result<(usize, usize, Vec<SelectItem>)> {
+        ensure!(
+            self.peek().is_some()
+                && !self.is_kw("FROM")
+                && !self.is_kw("WHERE")
+                && !self.is_sym(";"),
+            FlockError::new(format!("{context} has an empty projection list"))
+        );
+        let list_start = self.cur_start();
+        let mut items = Vec::new();
+        loop {
+            items.push(self.parse_select_item()?);
+            if !self.eat_sym(",") {
+                break;
+            }
+        }
+        let list_end = self.prev_end();
+        Ok((list_start, list_end, items))
+    }
+
+    fn parse_scope_pipeline(&mut self) -> Result<ScopePipeline> {
+        let start = self.cur_start();
+        self.expect_kw("FROM")?;
+        let from_start = self.cur_start();
+        let mut from = Vec::new();
+        loop {
+            from.push(self.parse_table_with_joins()?);
+            if !self.eat_sym(",") {
+                break;
+            }
+        }
+        let from_end = self.prev_end();
+        let mut clauses = Vec::new();
+
+        while self.starts_scope_clause() {
+            let clause_start = self.cur_start();
+            if self.eat_kw("WHERE") {
+                let pred_start = self.cur_start();
+                let expr = self.parse_expr()?;
+                let pred_end = self.prev_end();
+                clauses.push(ScopeClause::Where {
+                    expr,
+                    span: Span {
+                        start: pred_start,
+                        end: pred_end,
+                    },
+                });
+            } else if self.eat_kw("SELECT") {
+                let mut distinct = false;
+                let mut distinct_on = Vec::new();
+                if self.eat_kw("DISTINCT") {
+                    distinct = true;
+                    if self.eat_kw("ON") {
+                        self.expect_sym("(")?;
+                        loop {
+                            distinct_on.push(self.parse_expr()?);
+                            if !self.eat_sym(",") {
+                                break;
+                            }
+                        }
+                        self.expect_sym(")")?;
+                    }
+                } else {
+                    let _ = self.eat_kw("ALL");
+                }
+                let (select_list_start, select_list_end, items) =
+                    self.parse_select_item_list("ScopeQL SELECT")?;
+                let end = self.prev_end();
+                clauses.push(ScopeClause::Select {
+                    distinct,
+                    distinct_on,
+                    select_list_start,
+                    select_list_end,
+                    items,
+                    span: Span {
+                        start: clause_start,
+                        end,
+                    },
+                });
+            } else if self.starts_join_clause() {
+                let join = self.parse_one_join_clause()?;
+                let end = self.prev_end();
+                clauses.push(ScopeClause::Join {
+                    join,
+                    span: Span {
+                        start: clause_start,
+                        end,
+                    },
+                });
+            } else if self.eat_kw("AGGREGATE") {
+                let (_, _, items) = self.parse_select_item_list("ScopeQL AGGREGATE")?;
+                let end = self.prev_end();
+                clauses.push(ScopeClause::Aggregate {
+                    group_by: Vec::new(),
+                    group_by_has_modifiers: false,
+                    within_group: Vec::new(),
+                    items,
+                    span: Span {
+                        start: clause_start,
+                        end,
+                    },
+                });
+            } else if self.is_sql_named_window_ahead() {
+                self.expect_kw("WINDOW")?;
+                let mut subqueries = Vec::new();
+                loop {
+                    let _name = self.parse_ident_text()?;
+                    self.expect_kw("AS")?;
+                    self.expect_sym("(")?;
+                    subqueries.extend(self.skip_window_parens_capturing_subqueries()?);
+                    if !self.eat_sym(",") {
+                        break;
+                    }
+                }
+                let end = self.prev_end();
+                clauses.push(ScopeClause::Window {
+                    partition_by: Vec::new(),
+                    within_group: Vec::new(),
+                    items: Vec::new(),
+                    subqueries,
+                    span: Span {
+                        start: clause_start,
+                        end,
+                    },
+                });
+            } else if self.eat_kw("WINDOW") {
+                let (_, _, items) = self.parse_select_item_list("ScopeQL WINDOW")?;
+                let end = self.prev_end();
+                clauses.push(ScopeClause::Window {
+                    partition_by: Vec::new(),
+                    within_group: Vec::new(),
+                    items,
+                    subqueries: Vec::new(),
+                    span: Span {
+                        start: clause_start,
+                        end,
+                    },
+                });
+            } else if self.is_kw("WITHIN") {
+                let within_group = self.parse_within_group_order_by()?;
+                if self.eat_kw("AGGREGATE") {
+                    let (_, _, items) = self.parse_select_item_list("ScopeQL AGGREGATE")?;
+                    let end = self.prev_end();
+                    clauses.push(ScopeClause::Aggregate {
+                        group_by: Vec::new(),
+                        group_by_has_modifiers: false,
+                        within_group,
+                        items,
+                        span: Span {
+                            start: clause_start,
+                            end,
+                        },
+                    });
+                } else if self.is_kw("WINDOW") && !self.is_sql_named_window_ahead() {
+                    self.pos += 1;
+                    let (_, _, items) = self.parse_select_item_list("ScopeQL WINDOW")?;
+                    let end = self.prev_end();
+                    clauses.push(ScopeClause::Window {
+                        partition_by: Vec::new(),
+                        within_group,
+                        items,
+                        subqueries: Vec::new(),
+                        span: Span {
+                            start: clause_start,
+                            end,
+                        },
+                    });
+                } else {
+                    bail!(FlockError::new(
+                        "WITHIN GROUP ORDER BY must be followed by AGGREGATE or WINDOW"
+                    ));
+                }
+            } else if self.is_kw("GROUP") {
+                let (group_by, group_by_has_modifiers) = self.parse_scope_group_by()?;
+                let within_group = if self.is_kw("WITHIN") {
+                    Some(self.parse_within_group_order_by()?)
+                } else {
+                    None
+                };
+                if self.eat_kw("AGGREGATE") {
+                    let (_, _, items) = self.parse_select_item_list("ScopeQL AGGREGATE")?;
+                    let end = self.prev_end();
+                    clauses.push(ScopeClause::Aggregate {
+                        group_by,
+                        group_by_has_modifiers,
+                        within_group: within_group.unwrap_or_default(),
+                        items,
+                        span: Span {
+                            start: clause_start,
+                            end,
+                        },
+                    });
+                } else if self.is_kw("WINDOW") && !self.is_sql_named_window_ahead() {
+                    ensure!(
+                        !group_by_has_modifiers,
+                        FlockError::new(
+                            "GROUP BY ALL/ROLLUP/CUBE/GROUPING SETS cannot be combined with WINDOW"
+                        )
+                    );
+                    ensure!(
+                        group_by.iter().all(|g| g.alias.is_none()),
+                        FlockError::new("GROUP BY alias is not allowed before WINDOW")
+                    );
+                    self.pos += 1;
+                    let (_, _, items) = self.parse_select_item_list("ScopeQL WINDOW")?;
+                    let end = self.prev_end();
+                    clauses.push(ScopeClause::Window {
+                        partition_by: group_by.into_iter().map(|g| g.expr).collect(),
+                        within_group: within_group.unwrap_or_default(),
+                        items,
+                        subqueries: Vec::new(),
+                        span: Span {
+                            start: clause_start,
+                            end,
+                        },
+                    });
+                } else {
+                    ensure!(
+                        within_group.is_none(),
+                        FlockError::new(
+                            "WITHIN GROUP ORDER BY must be followed by AGGREGATE or WINDOW"
+                        )
+                    );
+                    let end = self.prev_end();
+                    clauses.push(ScopeClause::Aggregate {
+                        group_by,
+                        group_by_has_modifiers,
+                        within_group: Vec::new(),
+                        items: Vec::new(),
+                        span: Span {
+                            start: clause_start,
+                            end,
+                        },
+                    });
+                }
+            } else if self.eat_kw("DISTINCT") {
+                if self.eat_kw("ON") {
+                    let mut keys = Vec::new();
+                    if self.eat_sym("(") {
+                        loop {
+                            keys.push(self.parse_expr()?);
+                            if !self.eat_sym(",") {
+                                break;
+                            }
+                        }
+                        self.expect_sym(")")?;
+                    } else {
+                        loop {
+                            keys.push(self.parse_expr()?);
+                            if !self.eat_sym(",") {
+                                break;
+                            }
+                        }
+                    }
+                    let by = if self.eat_kw("BY") {
+                        self.parse_order_list()?
+                    } else {
+                        Vec::new()
+                    };
+                    let end = self.prev_end();
+                    clauses.push(ScopeClause::DistinctOn {
+                        keys,
+                        by,
+                        span: Span {
+                            start: clause_start,
+                            end,
+                        },
+                    });
+                } else {
+                    let end = self.prev_end();
+                    clauses.push(ScopeClause::Distinct {
+                        span: Span {
+                            start: clause_start,
+                            end,
+                        },
+                    });
+                }
+            } else if self.eat_kw("HAVING") {
+                let expr = self.parse_expr()?;
+                let end = self.prev_end();
+                clauses.push(ScopeClause::Having {
+                    expr,
+                    span: Span {
+                        start: clause_start,
+                        end,
+                    },
+                });
+            } else if self.eat_kw("QUALIFY") {
+                let expr = self.parse_expr()?;
+                let end = self.prev_end();
+                clauses.push(ScopeClause::Qualify {
+                    expr,
+                    span: Span {
+                        start: clause_start,
+                        end,
+                    },
+                });
+            } else if self.eat_kw("ORDER") {
+                self.expect_kw("BY")?;
+                let exprs = self.parse_order_list()?;
+                let end = self.prev_end();
+                clauses.push(ScopeClause::OrderBy {
+                    exprs,
+                    span: Span {
+                        start: clause_start,
+                        end,
+                    },
+                });
+            } else if self.eat_kw("LIMIT") {
+                if !self.eat_kw("ALL") {
+                    let _ = self.parse_expr()?;
+                    if self.eat_sym(",") {
+                        let _ = self.parse_expr()?;
+                    }
+                }
+                if self.eat_kw("OFFSET") {
+                    let _ = self.parse_expr()?;
+                    let _ = self.eat_kw("ROW") || self.eat_kw("ROWS");
+                }
+                let end = self.prev_end();
+                clauses.push(ScopeClause::Limit {
+                    span: Span {
+                        start: clause_start,
+                        end,
+                    },
+                });
+            } else if self.eat_kw("OFFSET") {
+                let _ = self.parse_expr()?;
+                let _ = self.eat_kw("ROW") || self.eat_kw("ROWS");
+                if self.eat_kw("LIMIT") && !self.eat_kw("ALL") {
+                    let _ = self.parse_expr()?;
+                }
+                let end = self.prev_end();
+                clauses.push(ScopeClause::Limit {
+                    span: Span {
+                        start: clause_start,
+                        end,
+                    },
+                });
+            } else if self.eat_kw("FETCH") {
+                if !self.eat_kw("FIRST") {
+                    self.expect_kw("NEXT")?;
+                }
+                if !self.is_kw("ROW") && !self.is_kw("ROWS") && !self.is_kw("PERCENT") {
+                    let _ = self.parse_expr()?;
+                }
+                let _ = self.eat_kw("PERCENT");
+                if !self.eat_kw("ROW") {
+                    self.expect_kw("ROWS")?;
+                }
+                if self.eat_kw("WITH") {
+                    self.expect_kw("TIES")?;
+                } else {
+                    self.expect_kw("ONLY")?;
+                }
+                let end = self.prev_end();
+                clauses.push(ScopeClause::Limit {
+                    span: Span {
+                        start: clause_start,
+                        end,
+                    },
+                });
+            } else if self.eat_kw("TABLESAMPLE") {
+                let _ = self.eat_kw("BERNOULLI")
+                    || self.eat_kw("ROW")
+                    || self.eat_kw("SYSTEM")
+                    || self.eat_kw("BLOCK");
+                self.expect_sym("(")?;
+                let _ = self.parse_expr()?;
+                let _ = self.eat_kw("PERCENT") || self.eat_kw("ROWS");
+                self.expect_sym(")")?;
+                if self.eat_kw("REPEATABLE") || self.eat_kw("SEED") {
+                    self.expect_sym("(")?;
+                    let _ = self.parse_expr()?;
+                    self.expect_sym(")")?;
+                }
+                let end = self.prev_end();
+                clauses.push(ScopeClause::Sample {
+                    span: Span {
+                        start: clause_start,
+                        end,
+                    },
+                });
+            } else if self.eat_kw("SAMPLE") {
+                let _ = self.parse_expr()?;
+                if !self.eat_kw("PERCENT") {
+                    self.expect_kw("ROWS")?;
+                }
+                if self.eat_kw("REPEATABLE") || self.eat_kw("SEED") {
+                    self.expect_sym("(")?;
+                    let _ = self.parse_expr()?;
+                    self.expect_sym(")")?;
+                }
+                let end = self.prev_end();
+                clauses.push(ScopeClause::Sample {
+                    span: Span {
+                        start: clause_start,
+                        end,
+                    },
+                });
+            } else if self.eat_kw("SUMMARIZE") {
+                let end = self.prev_end();
+                clauses.push(ScopeClause::Summarize {
+                    span: Span {
+                        start: clause_start,
+                        end,
+                    },
+                });
+            } else {
+                break;
+            }
+        }
+
+        let end = self.prev_end();
+        Ok(ScopePipeline {
+            from,
+            from_span: Span {
+                start: from_start,
+                end: from_end,
+            },
+            clauses,
+            span: Span { start, end },
+        })
     }
 
     fn parse_select_core(&mut self) -> Result<SelectCore> {
@@ -1730,85 +2391,100 @@ impl<'a> Parser<'a> {
         }
     }
 
-    fn parse_table_with_joins(&mut self) -> Result<TableWithJoins> {
-        let relation = self.parse_table_factor()?;
-        let mut joins = Vec::new();
-        loop {
-            let join_type = if self.eat_kw("JOIN") {
-                JoinType::Inner
-            } else if self.eat_kw("INNER") {
+    fn parse_one_join_clause(&mut self) -> Result<JoinClause> {
+        let join_type = if self.eat_kw("JOIN") {
+            JoinType::Inner
+        } else if self.eat_kw("INNER") {
+            self.expect_kw("JOIN")?;
+            JoinType::Inner
+        } else if self.eat_kw("ASOF") {
+            let _ = self.eat_kw("LEFT") || self.eat_kw("INNER");
+            let _ = self.eat_kw("OUTER");
+            self.expect_kw("JOIN")?;
+            JoinType::Asof
+        } else if self.eat_kw("LEFT") {
+            if self.eat_kw("ASOF") {
                 self.expect_kw("JOIN")?;
-                JoinType::Inner
-            } else if self.eat_kw("LEFT") {
-                if self.eat_kw("SEMI") {
-                    self.expect_kw("JOIN")?;
-                    JoinType::Semi
-                } else if self.eat_kw("ANTI") {
-                    self.expect_kw("JOIN")?;
-                    JoinType::Anti
-                } else {
-                    let _ = self.eat_kw("OUTER");
-                    self.expect_kw("JOIN")?;
-                    JoinType::LeftOuter
-                }
-            } else if self.eat_kw("RIGHT") {
-                if self.eat_kw("SEMI") {
-                    self.expect_kw("JOIN")?;
-                    JoinType::Semi
-                } else if self.eat_kw("ANTI") {
-                    self.expect_kw("JOIN")?;
-                    JoinType::Anti
-                } else {
-                    let _ = self.eat_kw("OUTER");
-                    self.expect_kw("JOIN")?;
-                    JoinType::RightOuter
-                }
-            } else if self.eat_kw("FULL") {
-                let _ = self.eat_kw("OUTER");
-                self.expect_kw("JOIN")?;
-                JoinType::FullOuter
-            } else if self.eat_kw("CROSS") {
-                self.expect_kw("JOIN")?;
-                JoinType::Cross
+                JoinType::Asof
             } else if self.eat_kw("SEMI") {
                 self.expect_kw("JOIN")?;
                 JoinType::Semi
             } else if self.eat_kw("ANTI") {
                 self.expect_kw("JOIN")?;
                 JoinType::Anti
-            } else if self.eat_kw("NATURAL") {
-                let _ = self.eat_kw("INNER")
-                    || self.eat_kw("LEFT")
-                    || self.eat_kw("RIGHT")
-                    || self.eat_kw("FULL");
+            } else {
                 let _ = self.eat_kw("OUTER");
                 self.expect_kw("JOIN")?;
-                JoinType::Natural
-            } else {
-                break;
-            };
-
-            let right = self.parse_table_factor()?;
-            let mut on_expr = None;
-            let mut using_cols = Vec::new();
-            if self.eat_kw("ON") {
-                on_expr = Some(self.parse_expr()?);
-            } else if self.eat_kw("USING") {
-                self.expect_sym("(")?;
-                loop {
-                    using_cols.push(self.parse_ident_text()?);
-                    if !self.eat_sym(",") {
-                        break;
-                    }
-                }
-                self.expect_sym(")")?;
+                JoinType::LeftOuter
             }
-            joins.push(JoinClause {
-                join_type,
-                relation: right,
-                on_expr,
-                using_cols,
-            });
+        } else if self.eat_kw("RIGHT") {
+            if self.eat_kw("SEMI") {
+                self.expect_kw("JOIN")?;
+                JoinType::Semi
+            } else if self.eat_kw("ANTI") {
+                self.expect_kw("JOIN")?;
+                JoinType::Anti
+            } else {
+                let _ = self.eat_kw("OUTER");
+                self.expect_kw("JOIN")?;
+                JoinType::RightOuter
+            }
+        } else if self.eat_kw("FULL") {
+            let _ = self.eat_kw("OUTER");
+            self.expect_kw("JOIN")?;
+            JoinType::FullOuter
+        } else if self.eat_kw("CROSS") {
+            self.expect_kw("JOIN")?;
+            JoinType::Cross
+        } else if self.eat_kw("SEMI") {
+            self.expect_kw("JOIN")?;
+            JoinType::Semi
+        } else if self.eat_kw("ANTI") {
+            self.expect_kw("JOIN")?;
+            JoinType::Anti
+        } else if self.eat_kw("NATURAL") {
+            let _ = self.eat_kw("INNER")
+                || self.eat_kw("LEFT")
+                || self.eat_kw("RIGHT")
+                || self.eat_kw("FULL");
+            let _ = self.eat_kw("OUTER");
+            self.expect_kw("JOIN")?;
+            JoinType::Natural
+        } else {
+            bail!(FlockError::new(format!(
+                "expected JOIN clause, found `{}`",
+                self.peek_display()
+            )));
+        };
+
+        let right = self.parse_table_factor()?;
+        let mut on_expr = None;
+        let mut using_cols = Vec::new();
+        if self.eat_kw("ON") {
+            on_expr = Some(self.parse_expr()?);
+        } else if self.eat_kw("USING") {
+            self.expect_sym("(")?;
+            loop {
+                using_cols.push(self.parse_ident_text()?);
+                if !self.eat_sym(",") {
+                    break;
+                }
+            }
+            self.expect_sym(")")?;
+        }
+        Ok(JoinClause {
+            join_type,
+            relation: right,
+            on_expr,
+            using_cols,
+        })
+    }
+
+    fn parse_table_with_joins(&mut self) -> Result<TableWithJoins> {
+        let relation = self.parse_table_factor()?;
+        let mut joins = Vec::new();
+        while self.starts_join_clause() {
+            joins.push(self.parse_one_join_clause()?);
         }
         Ok(TableWithJoins { relation, joins })
     }
@@ -1829,6 +2505,14 @@ impl<'a> Parser<'a> {
         }
 
         let name_start = self.cur_start();
+        if let Some(tok) = self.peek()
+            && let TokenKind::Word(w) = &tok.kind
+            && is_reserved_table_clause_kw(w)
+        {
+            bail!(FlockError::new(format!(
+                "expected table name, found keyword `{w}`"
+            )));
+        }
         let mut parts = vec![self.parse_ident_text()?];
         while self.eat_sym(".") {
             parts.push(self.parse_ident_text()?);
@@ -1898,6 +2582,9 @@ impl<'a> Parser<'a> {
         let Some(tok) = self.peek() else {
             return false;
         };
+        if self.is_scope_sample_ahead() {
+            return false;
+        }
         match &tok.kind {
             TokenKind::QuotedIdent(_) => true,
             TokenKind::Word(w) => !is_reserved_clause_kw(w),
@@ -1909,6 +2596,9 @@ impl<'a> Parser<'a> {
         let Some(tok) = self.peek() else {
             return false;
         };
+        if self.is_scope_sample_ahead() {
+            return false;
+        }
         match &tok.kind {
             TokenKind::QuotedIdent(_) => true,
             TokenKind::Word(w) => !is_reserved_table_clause_kw(w),
@@ -1996,7 +2686,7 @@ impl<'a> Parser<'a> {
 
             if self.eat_kw("IN") {
                 self.expect_sym("(")?;
-                if self.is_kw("SELECT") || self.is_kw("WITH") {
+                if self.is_kw("SELECT") || self.is_kw("FROM") || self.is_kw("WITH") {
                     let q = self.parse_query()?;
                     self.expect_sym(")")?;
                     expr = Expr::InSubquery {
@@ -2238,7 +2928,7 @@ impl<'a> Parser<'a> {
             });
         }
         if self.eat_sym("(") {
-            if self.is_kw("SELECT") || self.is_kw("WITH") {
+            if self.is_kw("SELECT") || self.is_kw("FROM") || self.is_kw("WITH") {
                 let q = self.parse_query()?;
                 self.expect_sym(")")?;
                 return Ok(Expr::Subquery(Box::new(q)));
@@ -2495,7 +3185,7 @@ impl<'a> Parser<'a> {
                 bail!(FlockError::new("unterminated `(` in SQL window clause"));
             };
             if tok.is_sym("(") {
-                if self.is_kw("SELECT") || self.is_kw("WITH") {
+                if self.is_kw("SELECT") || self.is_kw("FROM") || self.is_kw("WITH") {
                     subqueries.push(self.parse_query()?);
                     self.expect_sym(")")?;
                 } else {
@@ -2514,7 +3204,10 @@ fn is_reserved_clause_kw(w: &str) -> bool {
         w.to_ascii_uppercase().as_str(),
         "FROM"
             | "WHERE"
+            | "SELECT"
             | "GROUP"
+            | "WITHIN"
+            | "AGGREGATE"
             | "HAVING"
             | "ORDER"
             | "LIMIT"
@@ -2525,6 +3218,19 @@ fn is_reserved_clause_kw(w: &str) -> bool {
             | "EXCEPT"
             | "WINDOW"
             | "QUALIFY"
+            | "DISTINCT"
+            | "SUMMARIZE"
+            | "TABLESAMPLE"
+            | "JOIN"
+            | "INNER"
+            | "LEFT"
+            | "RIGHT"
+            | "FULL"
+            | "CROSS"
+            | "NATURAL"
+            | "SEMI"
+            | "ANTI"
+            | "ASOF"
             | "INTO"
             | "FOR"
     )
@@ -2640,9 +3346,10 @@ pub(crate) fn parse_view_header(header: &str) -> Result<ViewHeader> {
     Ok(ViewHeader { name, or_replace })
 }
 
-/// Parses and strictly validates a single read-only SQL `SELECT` query
-/// (including `WITH ... SELECT ...` and set operations). Rejects DML/DDL,
-/// malformed syntax, empty projections, unbalanced parens, and trailing tokens.
+/// Parses and strictly validates a single read-only SQL `SELECT` or ScopeQL
+/// `FROM ...` pipeline query (including `WITH ...` and set operations). Rejects
+/// DML/DDL, malformed syntax, empty projections, unbalanced parens, `|>`, and
+/// trailing tokens.
 ///
 /// Preserves exact byte spans relative to `sql` (without pre-trimming) so callers can
 /// slice `&sql[query.span.start..query.span.end]` to strip trailing `;` and comments safely.
@@ -2652,16 +3359,29 @@ pub fn parse_select_query(sql: &str) -> Result<Query> {
         !parser.tokens.is_empty(),
         FlockError::new("empty SQL query")
     );
-    // Top-level statement MUST begin with SELECT, WITH, or `(`
-    let first_ok = parser.is_kw("SELECT") || parser.is_kw("WITH") || parser.is_sym("(");
+    // Top-level statement MUST begin with SELECT, FROM (ScopeQL), WITH, or `(`
+    let first_ok = parser.is_kw("SELECT")
+        || parser.is_kw("FROM")
+        || parser.is_kw("WITH")
+        || parser.is_sym("(");
     ensure!(
         first_ok,
         FlockError::new(format!(
-            "SQL query must be a SELECT statement, found `{}`",
+            "SQL query must be a SELECT or ScopeQL FROM statement, found `{}`",
             parser.peek_display()
         ))
     );
     let query = parser.parse_query()?;
+    // Reject legacy `|>` pipe delimiters with a clear GooseDB-aligned error.
+    if parser.is_sym("|")
+        && let (Some(bar), Some(gt)) = (parser.peek(), parser.peek_at(1))
+        && gt.is_sym(">")
+        && bar.span.end == gt.span.start
+    {
+        bail!(FlockError::new(
+            "Unexpected '|>'; chain ScopeQL pipeline clauses directly without '|>' (for example: FROM tbl WHERE ... AGGREGATE ...)"
+        ));
+    }
     // Allow at most one trailing semicolon (ignoring trailing trivia/comments stripped by lexer).
     let _ = parser.eat_sym(";");
     ensure!(
@@ -2768,6 +3488,96 @@ fn collect_set_expr_sources(expr: &SetExpr, cte_names: &[String], out: &mut Vec<
             }
             if let Some(qualify_expr) = &sel.qualify {
                 collect_expr_sources(qualify_expr, cte_names, out);
+            }
+        }
+        SetExpr::ScopePipeline(pipe) => {
+            for twj in &pipe.from {
+                collect_table_factor_sources(&twj.relation, cte_names, out);
+                for join in &twj.joins {
+                    collect_table_factor_sources(&join.relation, cte_names, out);
+                    if let Some(on_expr) = &join.on_expr {
+                        collect_expr_sources(on_expr, cte_names, out);
+                    }
+                }
+            }
+            for clause in &pipe.clauses {
+                match clause {
+                    ScopeClause::Where { expr, .. }
+                    | ScopeClause::Having { expr, .. }
+                    | ScopeClause::Qualify { expr, .. } => {
+                        collect_expr_sources(expr, cte_names, out);
+                    }
+                    ScopeClause::Select {
+                        distinct_on, items, ..
+                    } => {
+                        for e in distinct_on {
+                            collect_expr_sources(e, cte_names, out);
+                        }
+                        for item in items {
+                            if let SelectItem::Expr { expr, .. } = item {
+                                collect_expr_sources(expr, cte_names, out);
+                            }
+                        }
+                    }
+                    ScopeClause::Join { join, .. } => {
+                        collect_table_factor_sources(&join.relation, cte_names, out);
+                        if let Some(on_expr) = &join.on_expr {
+                            collect_expr_sources(on_expr, cte_names, out);
+                        }
+                    }
+                    ScopeClause::Aggregate {
+                        group_by,
+                        within_group,
+                        items,
+                        ..
+                    } => {
+                        for g in group_by {
+                            collect_expr_sources(&g.expr, cte_names, out);
+                        }
+                        for e in within_group {
+                            collect_expr_sources(e, cte_names, out);
+                        }
+                        for item in items {
+                            if let SelectItem::Expr { expr, .. } = item {
+                                collect_expr_sources(expr, cte_names, out);
+                            }
+                        }
+                    }
+                    ScopeClause::Window {
+                        partition_by,
+                        within_group,
+                        items,
+                        subqueries,
+                        ..
+                    } => {
+                        for e in partition_by.iter().chain(within_group) {
+                            collect_expr_sources(e, cte_names, out);
+                        }
+                        for item in items {
+                            if let SelectItem::Expr { expr, .. } = item {
+                                collect_expr_sources(expr, cte_names, out);
+                            }
+                        }
+                        for q in subqueries {
+                            let mut nested = cte_names.to_vec();
+                            collect_query_sources(q, &mut nested, out);
+                        }
+                    }
+                    ScopeClause::DistinctOn { keys, by, .. } => {
+                        for e in keys.iter().chain(by) {
+                            collect_expr_sources(e, cte_names, out);
+                        }
+                    }
+                    ScopeClause::OrderBy { exprs, .. } => {
+                        for e in exprs {
+                            collect_expr_sources(e, cte_names, out);
+                        }
+                    }
+                    ScopeClause::Distinct { .. }
+                    | ScopeClause::Limit { .. }
+                    | ScopeClause::Sample { .. }
+                    | ScopeClause::Summarize { .. } => {}
+                }
             }
         }
         SetExpr::SetOperation { left, right, .. } => {
@@ -2937,7 +3747,10 @@ pub fn classify_query_ast(query: &Query) -> IvmCapability {
                 );
             }
             for branch in branches {
-                let cap = classify_select_core(branch);
+                let cap = match branch {
+                    UnionBranch::Select(sel) => classify_select_core(sel),
+                    UnionBranch::Scope(pipe) => classify_scope_pipeline(pipe),
+                };
                 if cap.kind != QueryKind::SelectFilter {
                     return full_only(cap.fallback_reason.unwrap_or_else(|| {
                         "UNION ALL branches with joins or aggregates degrade to FULL refresh".into()
@@ -2951,13 +3764,23 @@ pub fn classify_query_ast(query: &Query) -> IvmCapability {
             }
         }
         SetExpr::Select(sel) => classify_select_core(sel),
+        SetExpr::ScopePipeline(pipe) => classify_scope_pipeline(pipe),
     }
 }
 
-fn collect_union_all_branches<'a>(expr: &'a SetExpr, out: &mut Vec<&'a SelectCore>) -> bool {
+enum UnionBranch<'a> {
+    Select(&'a SelectCore),
+    Scope(&'a ScopePipeline),
+}
+
+fn collect_union_all_branches<'a>(expr: &'a SetExpr, out: &mut Vec<UnionBranch<'a>>) -> bool {
     match expr {
         SetExpr::Select(sel) => {
-            out.push(sel);
+            out.push(UnionBranch::Select(sel));
+            true
+        }
+        SetExpr::ScopePipeline(pipe) => {
+            out.push(UnionBranch::Scope(pipe));
             true
         }
         SetExpr::SetOperation {
@@ -2967,6 +3790,388 @@ fn collect_union_all_branches<'a>(expr: &'a SetExpr, out: &mut Vec<&'a SelectCor
             right,
         } => collect_union_all_branches(left, out) && collect_union_all_branches(right, out),
         _ => false,
+    }
+}
+
+fn select_item_references_ident(item: &SelectItem, target: &str) -> bool {
+    match item {
+        SelectItem::Expr { expr, .. } => expr_references_ident(expr, target),
+        SelectItem::Wildcard | SelectItem::QualifiedWildcard { .. } => false,
+    }
+}
+
+fn classify_scope_pipeline(pipe: &ScopePipeline) -> IvmCapability {
+    if pipe.from.len() != 1 {
+        return full_only("comma joins or missing FROM clauses degrade to FULL refresh");
+    }
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum Stage {
+        From,
+        Joined,
+        Filtered,
+        Projected,
+        Aggregated,
+        Ordered,
+    }
+    let mut stage = Stage::From;
+    let mut from_twj = pipe.from[0].clone();
+    let mut where_expr: Option<(Expr, Span)> = None;
+    let mut select_items: Option<Vec<SelectItem>> = None;
+    let mut group_by: Vec<(Expr, Span)> = Vec::new();
+    let mut order_exprs: Vec<Expr> = Vec::new();
+
+    for clause in &pipe.clauses {
+        match clause {
+            ScopeClause::Join { join, .. } => {
+                if !matches!(stage, Stage::From | Stage::Joined) {
+                    return full_only(
+                        "multi-stage ScopeQL pipeline with JOIN after WHERE/SELECT/AGGREGATE degrades to FULL refresh",
+                    );
+                }
+                from_twj.joins.push(join.clone());
+                stage = Stage::Joined;
+            }
+            ScopeClause::Where { expr, span } => {
+                if !matches!(stage, Stage::From | Stage::Joined | Stage::Filtered) {
+                    return full_only(
+                        "multi-stage ScopeQL pipeline with post-projection/post-aggregate WHERE degrades to FULL refresh",
+                    );
+                }
+                where_expr = match where_expr {
+                    None => Some((expr.clone(), *span)),
+                    Some((prev, prev_span)) => Some((
+                        Expr::BinaryOp {
+                            op: BinaryOp::And,
+                            left: Box::new(prev),
+                            right: Box::new(expr.clone()),
+                        },
+                        Span {
+                            start: prev_span.start,
+                            end: span.end,
+                        },
+                    )),
+                };
+                stage = Stage::Filtered;
+            }
+            ScopeClause::Select {
+                distinct, items, ..
+            } => {
+                if *distinct {
+                    return full_only(
+                        "ScopeQL SELECT DISTINCT requires multiplicity tracking; degrades to FULL refresh",
+                    );
+                }
+                if !matches!(stage, Stage::From | Stage::Joined | Stage::Filtered) {
+                    return full_only(
+                        "multi-stage ScopeQL pipeline with chained SELECT/AGGREGATE degrades to FULL refresh",
+                    );
+                }
+                select_items = Some(items.clone());
+                stage = Stage::Projected;
+            }
+            ScopeClause::Aggregate {
+                group_by: gb_items,
+                group_by_has_modifiers,
+                within_group,
+                items,
+                ..
+            } => {
+                if *group_by_has_modifiers {
+                    return full_only(
+                        "GROUP BY ROLLUP/CUBE/GROUPING SETS/ALL degrades to FULL refresh",
+                    );
+                }
+                if !within_group.is_empty() {
+                    return full_only(
+                        "ScopeQL WITHIN GROUP ORDER BY AGGREGATE degrades to FULL refresh",
+                    );
+                }
+                if !matches!(stage, Stage::From | Stage::Joined | Stage::Filtered) {
+                    return full_only(
+                        "multi-stage ScopeQL pipeline with AGGREGATE after SELECT/AGGREGATE degrades to FULL refresh",
+                    );
+                }
+                if gb_items.is_empty() || items.is_empty() {
+                    return full_only(
+                        "ScopeQL ungrouped AGGREGATE or key-only GROUP BY degrades to FULL refresh",
+                    );
+                }
+                for g in gb_items {
+                    if let Some(alias) = &g.alias
+                        && items
+                            .iter()
+                            .any(|it| select_item_references_ident(it, alias))
+                    {
+                        return full_only(
+                            "ScopeQL GROUP BY alias referenced inside AGGREGATE degrades to FULL refresh",
+                        );
+                    }
+                }
+                let mut combined = Vec::with_capacity(gb_items.len() + items.len());
+                for g in gb_items {
+                    combined.push(SelectItem::Expr {
+                        expr: g.expr.clone(),
+                        expr_span: g.expr_span,
+                        alias: g.alias.clone(),
+                        raw_span: g.raw_span,
+                    });
+                    group_by.push((g.expr.clone(), g.expr_span));
+                }
+                combined.extend(items.iter().cloned());
+                select_items = Some(combined);
+                stage = Stage::Aggregated;
+            }
+            ScopeClause::OrderBy { exprs, .. } => {
+                if stage == Stage::Ordered {
+                    return full_only(
+                        "multi-stage ScopeQL pipeline with multiple ORDER BY clauses degrades to FULL refresh",
+                    );
+                }
+                order_exprs.extend(exprs.iter().cloned());
+                stage = Stage::Ordered;
+            }
+            ScopeClause::Window { .. } => {
+                return full_only(
+                    "ScopeQL WINDOW clause requires FULL refresh until partition-level window IVM is added",
+                );
+            }
+            ScopeClause::Distinct { .. } | ScopeClause::DistinctOn { .. } => {
+                return full_only(
+                    "ScopeQL DISTINCT requires multiplicity tracking; degrades to FULL refresh",
+                );
+            }
+            ScopeClause::Limit { .. } => {
+                return full_only(
+                    "global LIMIT/OFFSET/FETCH is non-retractable and degrades to FULL refresh",
+                );
+            }
+            ScopeClause::Sample { .. } => {
+                return full_only("ScopeQL SAMPLE/TABLESAMPLE degrades to FULL refresh");
+            }
+            ScopeClause::Having { .. } => {
+                return full_only("HAVING clauses degrade to FULL refresh");
+            }
+            ScopeClause::Qualify { .. } => {
+                return full_only("QUALIFY clauses degrade to FULL refresh");
+            }
+            ScopeClause::Summarize { .. } => {
+                return full_only("ScopeQL SUMMARIZE degrades to FULL refresh");
+            }
+        }
+    }
+
+    if order_exprs.iter().any(|e| {
+        e.contains_subquery()
+            || e.contains_window()
+            || e.contains_volatile()
+            || e.contains_float_expr()
+    }) {
+        return full_only(
+            "ORDER BY subqueries, windows, volatile, or floating-point expressions degrade to FULL refresh",
+        );
+    }
+
+    let synthetic = SelectCore {
+        distinct: false,
+        distinct_on: Vec::new(),
+        select_list_start: pipe.span.start,
+        select_list_end: pipe.span.end,
+        items: select_items.unwrap_or_else(|| vec![SelectItem::Wildcard]),
+        from: vec![from_twj],
+        where_clause: where_expr,
+        group_by,
+        group_by_has_modifiers: false,
+        having: None,
+        has_window_clause: false,
+        window_subqueries: Vec::new(),
+        has_qualify_clause: false,
+        qualify: None,
+        span: pipe.span,
+    };
+    classify_select_core(&synthetic)
+}
+
+/// Desugars a linear single-stage ScopeQL pipeline (or `UNION ALL` of linear
+/// ScopeQL branches) into equivalent canonical SQL (`SELECT ... FROM ...`)
+/// so GooseFlow's incremental Z-set IVM rewriters can execute it directly.
+///
+/// Returns `None` for standard SQL queries and for multi-stage / stateful
+/// ScopeQL pipelines (which remain native ScopeQL and execute as `FULL`).
+pub fn try_desugar_scope_query(sql: &str, query: &Query) -> Option<String> {
+    if query.has_with || query.has_limit_or_offset {
+        return None;
+    }
+    let trailing_order = query
+        .order_by_span
+        .map(|s| format!(" {}", sql[s.start..s.end].trim()))
+        .unwrap_or_default();
+    match &query.body {
+        SetExpr::Select(_) | SetExpr::Query(_) => None,
+        SetExpr::ScopePipeline(pipe) => {
+            let mut desugared = try_desugar_scope_pipeline(sql, pipe)?;
+            desugared.push_str(&trailing_order);
+            Some(desugared)
+        }
+        SetExpr::SetOperation {
+            op: SetOpKind::Union,
+            all: true,
+            ..
+        } => {
+            let mut branches = Vec::new();
+            if !collect_union_all_branches(&query.body, &mut branches) {
+                return None;
+            }
+            if !branches.iter().any(|b| matches!(b, UnionBranch::Scope(_))) {
+                return None;
+            }
+            let mut parts = Vec::with_capacity(branches.len());
+            for branch in branches {
+                match branch {
+                    UnionBranch::Select(sel) => {
+                        parts.push(sql[sel.span.start..sel.span.end].trim().to_owned());
+                    }
+                    UnionBranch::Scope(pipe) => {
+                        parts.push(try_desugar_scope_pipeline(sql, pipe)?);
+                    }
+                }
+            }
+            let mut combined = parts.join(" UNION ALL ");
+            combined.push_str(&trailing_order);
+            Some(combined)
+        }
+        SetExpr::SetOperation { .. } => None,
+    }
+}
+
+fn try_desugar_scope_pipeline(sql: &str, pipe: &ScopePipeline) -> Option<String> {
+    if pipe.from.len() != 1 {
+        return None;
+    }
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum Stage {
+        From,
+        Joined,
+        Filtered,
+        Projected,
+        Aggregated,
+        Ordered,
+    }
+    let mut stage = Stage::From;
+    let mut extra_joins: Vec<&str> = Vec::new();
+    let mut where_preds: Vec<&str> = Vec::new();
+    let mut select_list: Option<&str> = None;
+    let mut agg_select_items: Vec<String> = Vec::new();
+    let mut agg_group_exprs: Vec<&str> = Vec::new();
+    let mut order_sql: Option<&str> = None;
+
+    for clause in &pipe.clauses {
+        match clause {
+            ScopeClause::Join { join, span } => {
+                if !matches!(stage, Stage::From | Stage::Joined)
+                    || join.join_type != JoinType::Inner
+                    || join.on_expr.is_none()
+                {
+                    return None;
+                }
+                extra_joins.push(sql[span.start..span.end].trim());
+                stage = Stage::Joined;
+            }
+            ScopeClause::Where { span, .. } => {
+                if !matches!(stage, Stage::From | Stage::Joined | Stage::Filtered) {
+                    return None;
+                }
+                where_preds.push(sql[span.start..span.end].trim());
+                stage = Stage::Filtered;
+            }
+            ScopeClause::Select {
+                distinct: false,
+                select_list_start,
+                select_list_end,
+                ..
+            } => {
+                if !matches!(stage, Stage::From | Stage::Joined | Stage::Filtered) {
+                    return None;
+                }
+                select_list = Some(sql[*select_list_start..*select_list_end].trim());
+                stage = Stage::Projected;
+            }
+            ScopeClause::Aggregate {
+                group_by,
+                group_by_has_modifiers: false,
+                within_group,
+                items,
+                ..
+            } => {
+                if !matches!(stage, Stage::From | Stage::Joined | Stage::Filtered)
+                    || !extra_joins.is_empty()
+                    || !pipe.from[0].joins.is_empty()
+                    || !within_group.is_empty()
+                    || group_by.is_empty()
+                    || items.is_empty()
+                {
+                    return None;
+                }
+                for g in group_by {
+                    if let Some(alias) = &g.alias
+                        && items
+                            .iter()
+                            .any(|it| select_item_references_ident(it, alias))
+                    {
+                        return None;
+                    }
+                    agg_select_items.push(sql[g.raw_span.start..g.raw_span.end].trim().to_owned());
+                    agg_group_exprs.push(sql[g.expr_span.start..g.expr_span.end].trim());
+                }
+                for item in items {
+                    let SelectItem::Expr { raw_span, .. } = item else {
+                        return None;
+                    };
+                    agg_select_items.push(sql[raw_span.start..raw_span.end].trim().to_owned());
+                }
+                stage = Stage::Aggregated;
+            }
+            ScopeClause::OrderBy { span, .. } => {
+                if stage == Stage::Ordered {
+                    return None;
+                }
+                order_sql = Some(sql[span.start..span.end].trim());
+                stage = Stage::Ordered;
+            }
+            _ => return None,
+        }
+    }
+
+    let mut from_clause = sql[pipe.from_span.start..pipe.from_span.end]
+        .trim()
+        .to_owned();
+    for j in extra_joins {
+        from_clause.push(' ');
+        from_clause.push_str(j);
+    }
+    let where_clause = match where_preds.as_slice() {
+        [] => String::new(),
+        [only] => format!(" WHERE {only}"),
+        many => format!(
+            " WHERE {}",
+            many.iter()
+                .map(|p| format!("({p})"))
+                .collect::<Vec<_>>()
+                .join(" AND ")
+        ),
+    };
+    let order_clause = order_sql.map(|o| format!(" {o}")).unwrap_or_default();
+
+    if !agg_group_exprs.is_empty() {
+        Some(format!(
+            "SELECT {} FROM {from_clause}{where_clause} GROUP BY {}{order_clause}",
+            agg_select_items.join(", "),
+            agg_group_exprs.join(", ")
+        ))
+    } else {
+        let proj = select_list.unwrap_or("*");
+        Some(format!(
+            "SELECT {proj} FROM {from_clause}{where_clause}{order_clause}"
+        ))
     }
 }
 
@@ -3086,9 +4291,10 @@ fn classify_select_core(sel: &SelectCore) -> IvmCapability {
             | JoinType::Natural
             | JoinType::Semi
             | JoinType::Anti
+            | JoinType::Asof
             | JoinType::Comma => {
                 return full_only(
-                    "CROSS/NATURAL/SEMI/ANTI joins degrade to FULL refresh (inner equi-join is incremental)",
+                    "CROSS/NATURAL/SEMI/ANTI/ASOF joins degrade to FULL refresh (inner equi-join is incremental)",
                 );
             }
         }
@@ -3428,6 +4634,19 @@ fn find_table_alias_in_set_expr(expr: &SetExpr, table: &str, out: &mut Option<St
                 }
             }
         }
+        SetExpr::ScopePipeline(pipe) => {
+            for twj in &pipe.from {
+                check_factor_alias(&twj.relation, table, out);
+                for join in &twj.joins {
+                    check_factor_alias(&join.relation, table, out);
+                }
+            }
+            for clause in &pipe.clauses {
+                if let ScopeClause::Join { join, .. } = clause {
+                    check_factor_alias(&join.relation, table, out);
+                }
+            }
+        }
         SetExpr::SetOperation { left, right, .. } => {
             find_table_alias_in_set_expr(left, table, out);
             find_table_alias_in_set_expr(right, table, out);
@@ -3576,6 +4795,96 @@ fn collect_set_expr_edits(
             }
             if let Some(qualify_expr) = &sel.qualify {
                 collect_expr_edits(qualify_expr, table_rewrites, cte_names, edits);
+            }
+        }
+        SetExpr::ScopePipeline(pipe) => {
+            for twj in &pipe.from {
+                collect_factor_edits(&twj.relation, table_rewrites, cte_names, edits);
+                for join in &twj.joins {
+                    collect_factor_edits(&join.relation, table_rewrites, cte_names, edits);
+                    if let Some(on_expr) = &join.on_expr {
+                        collect_expr_edits(on_expr, table_rewrites, cte_names, edits);
+                    }
+                }
+            }
+            for clause in &pipe.clauses {
+                match clause {
+                    ScopeClause::Where { expr, .. }
+                    | ScopeClause::Having { expr, .. }
+                    | ScopeClause::Qualify { expr, .. } => {
+                        collect_expr_edits(expr, table_rewrites, cte_names, edits);
+                    }
+                    ScopeClause::Select {
+                        distinct_on, items, ..
+                    } => {
+                        for e in distinct_on {
+                            collect_expr_edits(e, table_rewrites, cte_names, edits);
+                        }
+                        for item in items {
+                            if let SelectItem::Expr { expr, .. } = item {
+                                collect_expr_edits(expr, table_rewrites, cte_names, edits);
+                            }
+                        }
+                    }
+                    ScopeClause::Join { join, .. } => {
+                        collect_factor_edits(&join.relation, table_rewrites, cte_names, edits);
+                        if let Some(on_expr) = &join.on_expr {
+                            collect_expr_edits(on_expr, table_rewrites, cte_names, edits);
+                        }
+                    }
+                    ScopeClause::Aggregate {
+                        group_by,
+                        within_group,
+                        items,
+                        ..
+                    } => {
+                        for g in group_by {
+                            collect_expr_edits(&g.expr, table_rewrites, cte_names, edits);
+                        }
+                        for e in within_group {
+                            collect_expr_edits(e, table_rewrites, cte_names, edits);
+                        }
+                        for item in items {
+                            if let SelectItem::Expr { expr, .. } = item {
+                                collect_expr_edits(expr, table_rewrites, cte_names, edits);
+                            }
+                        }
+                    }
+                    ScopeClause::Window {
+                        partition_by,
+                        within_group,
+                        items,
+                        subqueries,
+                        ..
+                    } => {
+                        for e in partition_by.iter().chain(within_group) {
+                            collect_expr_edits(e, table_rewrites, cte_names, edits);
+                        }
+                        for item in items {
+                            if let SelectItem::Expr { expr, .. } = item {
+                                collect_expr_edits(expr, table_rewrites, cte_names, edits);
+                            }
+                        }
+                        for q in subqueries {
+                            let mut nested = cte_names.to_vec();
+                            collect_rewrite_edits(q, table_rewrites, None, &mut nested, edits);
+                        }
+                    }
+                    ScopeClause::DistinctOn { keys, by, .. } => {
+                        for e in keys.iter().chain(by) {
+                            collect_expr_edits(e, table_rewrites, cte_names, edits);
+                        }
+                    }
+                    ScopeClause::OrderBy { exprs, .. } => {
+                        for e in exprs {
+                            collect_expr_edits(e, table_rewrites, cte_names, edits);
+                        }
+                    }
+                    ScopeClause::Distinct { .. }
+                    | ScopeClause::Limit { .. }
+                    | ScopeClause::Sample { .. }
+                    | ScopeClause::Summarize { .. } => {}
+                }
             }
         }
         SetExpr::SetOperation { left, right, .. } => {
@@ -4018,6 +5327,18 @@ pub fn build_algebraic_pure_append_aggregate_publish_sql(
 }
 
 pub(crate) fn query_uses_wildcard_for_source(sql: &str, source: &SourceReference) -> bool {
+    // A ScopeQL pipeline with no SELECT or AGGREGATE stage implicitly projects all columns (`*`).
+    if let Ok(parsed) = parse_select_query(sql)
+        && let SetExpr::ScopePipeline(pipe) = &parsed.body
+        && !pipe.clauses.iter().any(|c| {
+            matches!(
+                c,
+                ScopeClause::Select { .. } | ScopeClause::Aggregate { .. }
+            )
+        })
+    {
+        return true;
+    }
     let Ok(tokens) = lex_sql(sql) else {
         return true;
     };
@@ -4053,6 +5374,9 @@ pub(crate) fn referenced_fields<'a>(
     source: &SourceReference,
     fields: &'a [(i64, String, String, bool)],
 ) -> Result<Vec<&'a (i64, String, String, bool)>> {
+    if query_uses_wildcard_for_source(sql, source) {
+        return Ok(fields.iter().collect());
+    }
     let tokens = lex_sql(sql)?;
     let mut names = std::collections::BTreeSet::new();
     let alias = source

@@ -341,6 +341,9 @@ impl CasObjectStore for RacingCasStore {
     fn delete(&self, path: &str) -> AnyResult<()> {
         self.inner.delete(path)
     }
+    fn delete_if_match(&self, path: &str, expected_etag: &str) -> AnyResult<ConditionalWrite> {
+        self.inner.delete_if_match(path, expected_etag)
+    }
     fn list_prefix(&self, prefix: &str) -> AnyResult<Vec<String>> {
         self.inner.list_prefix(prefix)
     }
@@ -939,6 +942,9 @@ impl CasObjectStore for SchemaEvolveRaceStore {
     fn delete(&self, path: &str) -> AnyResult<()> {
         self.inner.delete(path)
     }
+    fn delete_if_match(&self, path: &str, expected_etag: &str) -> AnyResult<ConditionalWrite> {
+        self.inner.delete_if_match(path, expected_etag)
+    }
     fn list_prefix(&self, prefix: &str) -> AnyResult<Vec<String>> {
         self.inner.list_prefix(prefix)
     }
@@ -1285,6 +1291,9 @@ impl CasObjectStore for UncertainCommitStore {
     }
     fn delete(&self, path: &str) -> AnyResult<()> {
         self.inner.delete(path)
+    }
+    fn delete_if_match(&self, path: &str, expected_etag: &str) -> AnyResult<ConditionalWrite> {
+        self.inner.delete_if_match(path, expected_etag)
     }
     fn list_prefix(&self, prefix: &str) -> AnyResult<Vec<String>> {
         self.inner.list_prefix(prefix)
@@ -2241,6 +2250,9 @@ fn compact_in_place_delegates_before_downloading_manifests_over_memory_budget() 
         }
         fn delete(&self, key: &str) -> AnyResult<()> {
             self.inner.delete(key)
+        }
+        fn delete_if_match(&self, key: &str, expected_etag: &str) -> AnyResult<ConditionalWrite> {
+            self.inner.delete_if_match(key, expected_etag)
         }
         fn list_prefix(&self, prefix: &str) -> AnyResult<Vec<String>> {
             self.inner.list_prefix(prefix)

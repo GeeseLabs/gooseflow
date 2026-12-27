@@ -136,13 +136,12 @@ fn cli_goosefile_warehouse_and_client_toml_connection_end_to_end() -> Result<()>
         &goosefile,
         r#"
 [defaults]
-use = "lake"
+catalog = "lake"
 
 [catalogs.lake]
 type = "iceberg"
 uri = "./warehouse"
 read_only = false
-connection = "staging"
 "#,
     )
     .unwrap();
@@ -186,8 +185,9 @@ connection = "staging"
     assert!(st["tables"]["lake.default.orders_dt"].is_object());
 
     // 2. Start loopback mock Flock server; wire it into config.toml under [connection.staging] and
-    //    [connection.explicit_conn] so we verify Goosefile `compute` and `--connection` precedence
-    //    as well as Authorization header and omission of host-bound workspace payload.
+    //    [connection.explicit_conn] so we verify [client].connect default and `--connection`
+    //    override precedence as well as Authorization header and omission of host-bound workspace
+    //    payload.
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let endpoint = format!("http://{}", listener.local_addr().unwrap());
     let client_cfg = dir.path().join("config.toml");
@@ -196,10 +196,7 @@ connection = "staging"
         format!(
             r#"
 [client]
-connection = "unused_default"
-
-[connection.unused_default]
-endpoint = "http://127.0.0.1:1"
+connect = "staging"
 
 [connection.staging]
 endpoint = "{endpoint}"
@@ -374,12 +371,11 @@ fn cli_up_rejects_read_only_goosefile_catalog_but_plan_and_dry_run_work() {
         &goosefile,
         r#"
 [defaults]
-use = "lake"
+catalog = "lake"
 
 [catalogs.lake]
 type = "iceberg"
 uri = "./warehouse"
-connection = "staging"
 "#,
     )
     .unwrap();
@@ -453,7 +449,7 @@ exec sleep 20
         root.join("Goosefile.toml"),
         r#"
 [defaults]
-use = "lake.public"
+catalog = "lake.public"
 [catalogs.lake]
 type = "iceberg"
 uri = "./lake"
@@ -524,7 +520,7 @@ read_only = false
     assert!(body.get("workspace").is_none());
     assert_eq!(
         std::fs::read_to_string(root.join("args")).unwrap().trim(),
-        "serve --dev-token -w Goosefile.toml --profile dev --http 127.0.0.1:0 --idle-exit-secs 300"
+        "serve --dev-token -w Goosefile.toml --profile dev --http 127.0.0.1:0 --idle-exit 300s"
     );
     #[cfg(target_os = "linux")]
     assert!(
@@ -532,5 +528,149 @@ read_only = false
             .join(std::fs::read_to_string(root.join("child")).unwrap().trim())
             .exists()
     );
+}
+
+#[test]
+fn cli_goose_connect_single_file_downstream_view_and_metrics_addr_end_to_end() -> Result<()> {
+    let dir = tempfile::tempdir().unwrap();
+    let wh_dir = dir.path().join("warehouse");
+    common::seed(&wh_dir, "orders", 1001, None);
+
+    // Single models.sql combining a ScopeQL Flow Table AND a downstream ScopeQL CREATE VIEW!
+    let model_path = dir.path().join("models.sql");
+    std::fs::write(
+        &model_path,
+        r#"
+        CREATE FLOW TABLE clean_orders FRESHNESS = '60 seconds' AS
+            FROM orders WHERE amt > 0 SELECT id, amt;
+        CREATE OR REPLACE VIEW top_orders AS
+            FROM clean_orders WHERE amt > 10 SELECT id, amt;
+        "#,
+    )
+    .unwrap();
+
+    let goosefile = dir.path().join("Goosefile.toml");
+    std::fs::write(
+        &goosefile,
+        r#"
+[defaults]
+catalog = "lake"
+
+[catalogs.lake]
+type = "iceberg"
+uri = "./warehouse"
+read_only = false
+"#,
+    )
+    .unwrap();
+
+    // 1. Validate succeeds with both Flow Table and downstream View in one file.
+    let val = run_flock_cli(
+        "validate",
+        &vec_str(&[
+            model_path.to_str().unwrap(),
+            "--workspace",
+            goosefile.to_str().unwrap(),
+        ]),
+    )?;
+    assert_eq!(val["valid"].as_bool(), Some(true));
+    assert_eq!(val["models"].as_u64(), Some(1));
+    assert_eq!(val["views"], json!(["lake.default.top_orders"]));
+
+    // 2. Reject --metrics-addr on non-watch subcommands.
+    let bad_metrics = run_flock_cli(
+        "plan",
+        &vec_str(&[
+            model_path.to_str().unwrap(),
+            "--workspace",
+            goosefile.to_str().unwrap(),
+            "--metrics-addr",
+            "127.0.0.1:0",
+        ]),
+    );
+    assert!(bad_metrics.is_err());
+
+    // 3. Run `gooseflow up --watch --once --metrics-addr 127.0.0.1:0` using GOOSE_CONNECT +
+    //    GOOSE_TOKEN_FILE (matching zero-catalog-lakehouse docker-compose contract!).
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let endpoint = format!("http://{}", listener.local_addr().unwrap());
+    let token_file = dir.path().join("client.token");
+    std::fs::write(&token_file, "compose-connect-token\n").unwrap();
+
+    let captured = Arc::new(Mutex::new(Vec::<String>::new()));
+    let captured_srv = Arc::clone(&captured);
+    let dt_dir = wh_dir.join("clean_orders");
+    let server = thread::spawn(move || {
+        // Request 1: Flow Table CTAS
+        let (mut s1, _) = listener.accept().unwrap();
+        let r1 = read_http_request(&mut s1);
+        captured_srv.lock().unwrap().push(r1.clone());
+        common::seed(dt_dir.parent().unwrap(), "clean_orders", 6001, Some(&r1));
+        let b1 = serde_json::to_string(&json!({
+            "job_id": 1,
+            "state": "SUCCEEDED",
+            "total_rows": 5,
+            "wall_ms": 1.0,
+            "sink_summary": {
+                "target_path": dt_dir.to_string_lossy(),
+                "snapshot_id": 6001,
+                "rows_written": 5
+            }
+        }))
+        .unwrap();
+        write_http_json_response(&mut s1, &b1);
+
+        // Request 2: Downstream CREATE OR REPLACE VIEW
+        let (mut s2, _) = listener.accept().unwrap();
+        let r2 = read_http_request(&mut s2);
+        captured_srv.lock().unwrap().push(r2);
+        write_http_json_response(
+            &mut s2,
+            r#"{"job_id":2,"state":"SUCCEEDED","total_rows":0,"wall_ms":1.0}"#,
+        );
+    });
+
+    let out = Command::new(env!("CARGO_BIN_EXE_gooseflow"))
+        .env_remove("GOOSE_ENDPOINT")
+        .env_remove("GOOSE_CONNECTION")
+        .env_remove("GOOSE_TOKEN")
+        .env("GOOSE_CONNECT", &endpoint)
+        .env("GOOSE_TOKEN_FILE", &token_file)
+        .args([
+            "up",
+            model_path.to_str().unwrap(),
+            "--workspace",
+            goosefile.to_str().unwrap(),
+            "--watch",
+            "--once",
+            "--metrics-addr",
+            "127.0.0.1:0",
+        ])
+        .output()
+        .unwrap();
+    server.join().unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let parsed: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(
+        parsed["ticks"][0]["executed"].as_array().map(Vec::len),
+        Some(1)
+    );
+    assert_eq!(
+        parsed["ticks"][0]["published_views"][0][0].as_str(),
+        Some("lake.default.top_orders")
+    );
+
+    let reqs = captured.lock().unwrap();
+    assert_eq!(reqs.len(), 2);
+    assert!(reqs[0].contains("Authorization: Bearer compose-connect-token"));
+    assert!(reqs[0].contains("X-Goose-Tenant: gooseflow-p1"));
+    assert!(reqs[1].contains("Authorization: Bearer compose-connect-token"));
+    assert!(reqs[1].contains("CREATE OR REPLACE VIEW"));
+    assert!(reqs[1].contains("FROM lake.\\\"default\\\".clean_orders"));
+    Ok(())
 }
 mod common;

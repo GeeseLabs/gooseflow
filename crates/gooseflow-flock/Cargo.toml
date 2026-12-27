@@ -31,14 +31,19 @@ goose-iceberg-arrow.workspace = true
 goose-iceberg-catalog.workspace = true
 goose-iceberg-spec.workspace = true
 goose-iceberg-storage.workspace = true
+goose-iceberg-workspace.workspace = true
 gooseflow-plan.workspace = true
 jiff.workspace = true
 percent-encoding.workspace = true
+reqwest.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
 tempfile.workspace = true
-toml.workspace = true
+
+[dev-dependencies]
+rustls.workspace = true
+rustls-pki-types.workspace = true
 
 [lints]
 workspace = true

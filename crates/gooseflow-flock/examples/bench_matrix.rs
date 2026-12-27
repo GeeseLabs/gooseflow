@@ -141,6 +141,7 @@ fn run_m5() -> Result<M5Summary> {
         dry_run: false,
         stop_when_idle: false,
         force_refresh: false,
+        ..Default::default()
     };
 
     for tick in 1..=1_000u64 {

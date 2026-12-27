@@ -506,7 +506,7 @@ read_only=false
     fn operations_roundtrip_catalog_properties_and_report_transitive_blockers() -> FlockResult<()> {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("Goosefile.toml");
-        std::fs::write(&path,"[defaults]\nuse='curated.default'\n[catalogs.raw]\ntype='iceberg'\nuri='raw'\nread_only=true\n[catalogs.curated]\ntype='iceberg'\nuri='curated'\nread_only=false").unwrap();
+        std::fs::write(&path,"[defaults]\ncatalog='curated.default'\n[catalogs.raw]\ntype='iceberg'\nuri='raw'\nread_only=true\n[catalogs.curated]\ntype='iceberg'\nuri='curated'\nread_only=false").unwrap();
         let sql = dir.path().join("tables.sql");
         std::fs::write(
             &sql,

@@ -12,17 +12,26 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Lightweight HTTP client matching GooseDB Flock's `/api/v1/jobs` wire API.
+//! Lightweight HTTP/HTTPS client matching GooseDB Flock's `/api/v1/jobs` wire API.
 
 use std::collections::BTreeMap;
 use std::io::Read;
-use std::io::Write;
-use std::net::TcpStream;
-use std::net::ToSocketAddrs;
 use std::sync::Mutex;
+use std::sync::atomic::AtomicU64;
+use std::sync::atomic::Ordering;
 use std::time::Duration;
 use std::time::Instant;
 
+use reqwest::Method;
+use reqwest::Url;
+use reqwest::blocking::Client;
+use reqwest::header::AUTHORIZATION;
+use reqwest::header::CONNECTION;
+use reqwest::header::CONTENT_LENGTH;
+use reqwest::header::CONTENT_TYPE;
+use reqwest::header::HeaderName;
+use reqwest::header::HeaderValue;
+use reqwest::header::RETRY_AFTER;
 use serde::Deserialize;
 use serde::Serialize;
 
@@ -35,6 +44,23 @@ use crate::error::ensure;
 use crate::sql_model::PriorityTier;
 
 const MAX_RESPONSE_BYTES: usize = 8 * 1024 * 1024;
+const DEFAULT_MAX_TRANSIENT_RETRIES: usize = 4;
+const DEFAULT_RETRY_BASE_DELAY: Duration = Duration::from_millis(100);
+const DEFAULT_RETRY_MAX_DELAY: Duration = Duration::from_secs(2);
+
+static JITTER_SEQ: AtomicU64 = AtomicU64::new(1);
+
+fn default_max_transient_retries() -> usize {
+    DEFAULT_MAX_TRANSIENT_RETRIES
+}
+
+fn default_retry_base_delay() -> Duration {
+    DEFAULT_RETRY_BASE_DELAY
+}
+
+fn default_retry_max_delay() -> Duration {
+    DEFAULT_RETRY_MAX_DELAY
+}
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TenantPriorityMap {
@@ -65,13 +91,25 @@ impl TenantPriorityMap {
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FlockClientConfig {
-    /// Base `host:port` (or `http://host:port`) of the Flock `goose serve` coordinator.
+    /// Base `http(s)://host:port` (or `host:port`) of the Flock `goose serve` coordinator.
     pub endpoint: String,
     pub bearer_token: Option<String>,
     pub connect_timeout: Duration,
     pub read_timeout: Duration,
     pub poll_wait_ms: u64,
     pub max_poll_rounds: usize,
+    /// Maximum retry attempts on transient HTTP `429` / `503` responses.
+    #[serde(default = "default_max_transient_retries")]
+    pub max_transient_retries: usize,
+    /// Base backoff delay for transient HTTP `429` / `503` retries.
+    #[serde(default = "default_retry_base_delay")]
+    pub retry_base_delay: Duration,
+    /// Upper bound on backoff delay for transient HTTP `429` / `503` retries.
+    #[serde(default = "default_retry_max_delay")]
+    pub retry_max_delay: Duration,
+    /// Optional additional PEM-encoded root CA certificate(s) for HTTPS endpoints.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub root_ca_pem: Option<String>,
 }
 
 impl FlockClientConfig {
@@ -83,6 +121,10 @@ impl FlockClientConfig {
             read_timeout: Duration::from_secs(30),
             poll_wait_ms: 2_000,
             max_poll_rounds: 150,
+            max_transient_retries: DEFAULT_MAX_TRANSIENT_RETRIES,
+            retry_base_delay: DEFAULT_RETRY_BASE_DELAY,
+            retry_max_delay: DEFAULT_RETRY_MAX_DELAY,
+            root_ca_pem: None,
         }
     }
 }
@@ -224,7 +266,8 @@ pub struct FlockJobRequest {
     #[serde(default = "gooseflow_origin", skip_serializing_if = "Option::is_none")]
     pub write_origin: Option<ManagedOrigin>,
     pub sql: String,
-    /// Scheduler hint only. Gateway tenancy is configured separately.
+    /// Per-request priority/scheduler tenant forwarded via `X-Goose-Tenant`
+    /// when no explicit client-level `--tenant` override is configured.
     #[serde(skip)]
     pub tenant_id: Option<String>,
     #[serde(default)]
@@ -362,6 +405,16 @@ pub trait FlockExecutor {
     fn poll(&self, job_id: &str, wait_ms: u64, tenant_id: Option<&str>) -> Result<FlockJobRecord>;
     fn cancel(&self, job_id: &str, tenant_id: Option<&str>) -> Result<FlockJobRecord>;
 
+    /// Maximum poll rounds before cancelling a non-terminal job.
+    fn max_poll_rounds(&self) -> usize {
+        150
+    }
+
+    /// Default long-poll `wait_ms` when [`FlockJobRequest::wait_ms`] is unset.
+    fn default_poll_wait_ms(&self) -> u64 {
+        2_000
+    }
+
     fn submit_and_wait(&self, req: &FlockJobRequest) -> Result<FlockJobRecord> {
         self.submit_and_wait_with_deadline(req, None)
     }
@@ -371,18 +424,19 @@ pub trait FlockExecutor {
         req: &FlockJobRequest,
         deadline: Option<Instant>,
     ) -> Result<FlockJobRecord> {
+        let default_wait = self.default_poll_wait_ms().clamp(1, 5_000);
         let mut submit_req = req.clone();
         if let Some(dl) = deadline {
             let rem = dl
                 .checked_duration_since(Instant::now())
                 .ok_or_raise(|| FlockError::new("Flock job deadline expired before submission"))?;
             let rem_ms = u64::try_from(rem.as_millis()).unwrap_or(u64::MAX).max(1);
-            submit_req.wait_ms = Some(submit_req.wait_ms.unwrap_or(2_000).min(rem_ms));
+            submit_req.wait_ms = Some(submit_req.wait_ms.unwrap_or(default_wait).min(rem_ms));
         }
         let mut record = self.submit(&submit_req)?;
         let expected_job_id = record.job_id.clone();
-        let base_wait_ms = req.wait_ms.unwrap_or(2_000).min(5_000);
-        for _ in 0..150 {
+        let base_wait_ms = req.wait_ms.unwrap_or(default_wait).min(5_000);
+        for _ in 0..self.max_poll_rounds() {
             if record.state.is_terminal() {
                 return Ok(record);
             }
@@ -438,37 +492,157 @@ pub trait FlockExecutor {
     }
 }
 
-/// Zero-dependency HTTP/1.1 Flock client targeting `goose serve`'s `/api/v1/jobs`.
+/// HTTP/HTTPS Flock client targeting `goose serve`'s `/api/v1/jobs` via `reqwest` + `rustls`.
 pub struct HttpFlockClient {
     config: FlockClientConfig,
-    authority: String,
+    base_url: String,
+    http: Client,
     tenant: Option<String>,
     deadline: Option<Instant>,
     coordinators: Mutex<BTreeMap<String, String>>,
 }
 
+fn normalize_endpoint_url(raw: &str) -> Result<String> {
+    let trimmed = raw.trim().trim_end_matches('/');
+    ensure!(
+        !trimmed.is_empty() && !trimmed.contains(['\r', '\n']),
+        FlockError::new(format!(
+            "HttpFlockClient expects http(s)://host:port or host:port, got `{raw}`"
+        ))
+    );
+    let candidate = if trimmed.contains("://") {
+        trimmed.to_owned()
+    } else {
+        format!("http://{trimmed}")
+    };
+    let parsed = Url::parse(&candidate).or_raise(|| {
+        FlockError::new(format!(
+            "HttpFlockClient expects http(s)://host:port or host:port, got `{raw}`"
+        ))
+    })?;
+    ensure!(
+        matches!(parsed.scheme(), "http" | "https")
+            && parsed.host().is_some()
+            && parsed.username().is_empty()
+            && parsed.password().is_none()
+            && parsed.query().is_none()
+            && parsed.fragment().is_none(),
+        FlockError::new(format!(
+            "HttpFlockClient expects http(s)://host:port or host:port, got `{raw}`"
+        ))
+    );
+    Ok(candidate)
+}
+
+fn splitmix64(mut x: u64) -> u64 {
+    x = x.wrapping_add(0x9e37_79b9_7f4a_7c15);
+    let mut z = x;
+    z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    z ^ (z >> 31)
+}
+
+fn jittered_backoff(
+    attempt: usize,
+    base: Duration,
+    max_delay: Duration,
+    retry_after: Option<Duration>,
+) -> Duration {
+    let cap = max_delay.max(base).max(Duration::from_millis(1));
+    let base_ms = u64::try_from(base.as_millis()).unwrap_or(u64::MAX).max(1);
+    let cap_ms = u64::try_from(cap.as_millis())
+        .unwrap_or(u64::MAX)
+        .max(base_ms);
+    let shift = u32::try_from(attempt.min(20)).unwrap_or(20);
+    let exp_ms = base_ms.saturating_mul(1u64 << shift).min(cap_ms);
+    let target_ms = match retry_after {
+        Some(ra) => {
+            let ra_ms = u64::try_from(ra.as_millis()).unwrap_or(u64::MAX);
+            exp_ms.max(ra_ms).min(cap_ms)
+        }
+        None => exp_ms,
+    };
+    let seq = JITTER_SEQ.fetch_add(1, Ordering::Relaxed);
+    let entropy = splitmix64(seq ^ (u64::try_from(attempt).unwrap_or(0) << 32));
+    // Half-to-full bounded jitter in [50%, 100%] of target_ms.
+    let half = (target_ms / 2).max(1);
+    let span = target_ms.saturating_sub(half).saturating_add(1);
+    let jittered = half.saturating_add(entropy % span);
+    Duration::from_millis(jittered.min(cap_ms).max(1))
+}
+
+fn parse_retry_after(value: &HeaderValue) -> Option<Duration> {
+    let raw = value.to_str().ok()?.trim();
+    raw.parse::<u64>().ok().map(Duration::from_secs)
+}
+
+fn format_error_detail(resp: &[u8]) -> String {
+    if let Ok(val) = serde_json::from_slice::<serde_json::Value>(resp)
+        && let Some(code) = val.get("error_code").and_then(serde_json::Value::as_str)
+        && !code.is_empty()
+    {
+        if let Some(msg) = val
+            .get("error")
+            .or_else(|| val.get("message"))
+            .and_then(serde_json::Value::as_str)
+            .filter(|s| !s.is_empty())
+        {
+            return format!("[{code}] {msg}");
+        }
+        return format!("[{code}] {}", String::from_utf8_lossy(resp));
+    }
+    String::from_utf8_lossy(resp).into_owned()
+}
+
+struct RawHttpResponse {
+    status: u16,
+    body: Vec<u8>,
+    coordinator: Option<String>,
+    retry_after: Option<Duration>,
+}
+
 impl HttpFlockClient {
     pub fn new(config: FlockClientConfig) -> Result<Self> {
-        let authority = config
-            .endpoint
-            .strip_prefix("http://")
-            .unwrap_or(&config.endpoint)
-            .trim_end_matches('/')
-            .to_owned();
-        ensure!(
-            !authority.is_empty() && !authority.starts_with("https://"),
-            FlockError::new(format!(
-                "HttpFlockClient expects plain http://host:port or host:port, got `{}`",
-                config.endpoint
-            ))
-        );
+        let base_url = normalize_endpoint_url(&config.endpoint)?;
+        if let Some(tok) = &config.bearer_token {
+            ensure!(
+                !tok.contains(['\r', '\n']),
+                FlockError::new("invalid HTTP bearer token")
+            );
+        }
+        let mut builder = Client::builder()
+            .connect_timeout(config.connect_timeout)
+            .redirect(reqwest::redirect::Policy::none())
+            .retry(reqwest::retry::never())
+            .http1_title_case_headers()
+            .pool_max_idle_per_host(0);
+        if let Some(pem) = &config.root_ca_pem {
+            let certs = reqwest::Certificate::from_pem_bundle(pem.as_bytes())
+                .or_raise(|| FlockError::new("parsing Flock root CA PEM certificate bundle"))?;
+            ensure!(
+                !certs.is_empty(),
+                FlockError::new("Flock root CA PEM certificate bundle is empty")
+            );
+            for cert in certs {
+                builder = builder.add_root_certificate(cert);
+            }
+        }
+        let http = builder
+            .build()
+            .or_raise(|| FlockError::new("initializing Flock HTTP/HTTPS client"))?;
         Ok(Self {
             config,
-            authority,
+            base_url,
+            http,
             tenant: None,
             deadline: None,
             coordinators: Mutex::default(),
         })
+    }
+
+    /// Returns the normalized `http(s)://...` base endpoint URL.
+    pub fn base_url(&self) -> &str {
+        &self.base_url
     }
 
     pub fn with_tenant(mut self, tenant: Option<String>) -> Self {
@@ -487,356 +661,186 @@ impl HttpFlockClient {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
-    fn request(
+    fn effective_tenant<'a>(&'a self, request_tenant: Option<&'a str>) -> Option<&'a str> {
+        self.tenant
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .or_else(|| request_tenant.map(str::trim).filter(|s| !s.is_empty()))
+    }
+
+    fn request_once(
         &self,
-        method: &str,
+        method: Method,
         path: &str,
         job: Option<&str>,
+        request_tenant: Option<&str>,
+        body: Option<&[u8]>,
+        step_timeout: Duration,
+    ) -> Result<RawHttpResponse> {
+        let effective_tenant = self.effective_tenant(request_tenant);
+        ensure!(
+            !path.contains(['\r', '\n'])
+                && effective_tenant.is_none_or(|v| !v.contains(['\r', '\n']))
+                && self
+                    .config
+                    .bearer_token
+                    .as_deref()
+                    .is_none_or(|v| !v.contains(['\r', '\n'])),
+            FlockError::new("invalid HTTP parameter")
+        );
+
+        let url = format!("{}{path}", self.base_url);
+        let payload = body.unwrap_or(&[]);
+        let needs_content_length = body.is_some() || method == Method::DELETE;
+        let mut req = self
+            .http
+            .request(method, &url)
+            .timeout(step_timeout)
+            .header(CONNECTION, "close");
+
+        if needs_content_length {
+            req = req.header(CONTENT_LENGTH, payload.len());
+        }
+        if body.is_some() {
+            req = req
+                .header(CONTENT_TYPE, "application/json")
+                .body(payload.to_vec());
+        }
+        if let Some(id) = job
+            && let Some(route) = self.routes().get(id).cloned()
+        {
+            ensure!(
+                !route.contains(['\r', '\n']),
+                FlockError::new("invalid coordinator")
+            );
+            let name = HeaderName::from_static("x-goose-coordinator-id");
+            let val = HeaderValue::from_str(&route)
+                .or_raise(|| FlockError::new("invalid X-Goose-Coordinator-Id header"))?;
+            req = req.header(name, val);
+        }
+        if let Some(tid) = effective_tenant {
+            let name = HeaderName::from_static("x-goose-tenant");
+            let val = HeaderValue::from_str(tid)
+                .or_raise(|| FlockError::new("invalid X-Goose-Tenant header"))?;
+            req = req.header(name, val);
+        }
+        if let Some(tok) = &self.config.bearer_token {
+            let mut val = HeaderValue::from_str(&format!("Bearer {tok}"))
+                .or_raise(|| FlockError::new("invalid Authorization header"))?;
+            val.set_sensitive(true);
+            req = req.header(AUTHORIZATION, val);
+        }
+
+        let resp = req.send().or_raise(|| {
+            FlockError::new(format!("sending Flock HTTP request to {}", self.base_url))
+        })?;
+        let status = resp.status().as_u16();
+        let coordinator = match resp.headers().get("x-goose-coordinator-id") {
+            Some(v) => {
+                let s = v.to_str().or_raise(|| {
+                    FlockError::new("invalid X-Goose-Coordinator-Id response header")
+                })?;
+                ensure!(
+                    !s.contains(['\r', '\n']),
+                    FlockError::new("invalid coordinator")
+                );
+                Some(s.trim().to_owned())
+            }
+            None => None,
+        };
+        let retry_after = resp.headers().get(RETRY_AFTER).and_then(parse_retry_after);
+        if let Some(cl) = resp.content_length() {
+            ensure!(
+                cl <= MAX_RESPONSE_BYTES as u64,
+                FlockError::new(format!(
+                    "Flock declared Content-Length {cl} exceeding {MAX_RESPONSE_BYTES} byte cap"
+                ))
+            );
+        }
+
+        let mut resp_body = Vec::new();
+        resp.take((MAX_RESPONSE_BYTES + 1) as u64)
+            .read_to_end(&mut resp_body)
+            .or_raise(|| FlockError::new("truncated or unreadable HTTP response from Flock"))?;
+        ensure!(
+            resp_body.len() <= MAX_RESPONSE_BYTES,
+            FlockError::new(format!(
+                "Flock response exceeded {MAX_RESPONSE_BYTES} byte cap"
+            ))
+        );
+        Ok(RawHttpResponse {
+            status,
+            body: resp_body,
+            coordinator,
+            retry_after,
+        })
+    }
+
+    fn request(
+        &self,
+        method: Method,
+        path: &str,
+        job: Option<&str>,
+        request_tenant: Option<&str>,
         body: Option<&[u8]>,
         apply_work_deadline: bool,
     ) -> Result<(u16, Vec<u8>, Option<String>)> {
-        ensure!(
-            !path.contains(['\r', '\n'])
-                && !self.authority.contains(['\r', '\n'])
-                && self
-                    .tenant
-                    .iter()
-                    .chain(self.config.bearer_token.iter())
-                    .all(|v| !v.contains(['\r', '\n'])),
-            FlockError::new("invalid HTTP parameter")
-        );
-        let now = Instant::now();
-        let req_deadline = if apply_work_deadline && let Some(dl) = self.deadline {
-            let rem = dl.checked_duration_since(now).ok_or_raise(|| {
-                FlockError::new("Flock HTTP request deadline expired before connect")
-            })?;
-            ensure!(
-                !rem.is_zero(),
-                FlockError::new("Flock HTTP request deadline expired before connect")
-            );
-            now + rem
-                .min(self.config.read_timeout)
-                .max(Duration::from_millis(1))
-        } else if !apply_work_deadline && self.deadline.is_some() {
-            // Bounded cleanup timeout for cancel requests running inside Lambda's 2s reserve.
-            now + self.config.read_timeout.min(Duration::from_secs(1))
-        } else {
-            now + self.config.read_timeout
-        };
-        let remaining_budget = |phase: &str| -> Result<Duration> {
-            let rem = req_deadline
-                .checked_duration_since(Instant::now())
-                .filter(|d| !d.is_zero())
-                .ok_or_raise(|| {
-                    FlockError::new(format!("Flock HTTP request deadline expired {phase}"))
+        let max_retries = self.config.max_transient_retries;
+        for attempt in 0..=max_retries {
+            let now = Instant::now();
+            let step_timeout = if apply_work_deadline && let Some(dl) = self.deadline {
+                let rem = dl.checked_duration_since(now).ok_or_raise(|| {
+                    FlockError::new("Flock HTTP request deadline expired before connect")
                 })?;
-            Ok(rem.max(Duration::from_millis(1)))
-        };
-        let addrs: Vec<_> = self
-            .authority
-            .to_socket_addrs()
-            .or_raise(|| FlockError::new(format!("resolving Flock endpoint {}", self.authority)))?
-            .collect();
-        ensure!(
-            !addrs.is_empty(),
-            FlockError::new(format!(
-                "Flock endpoint {} resolved to no socket addresses",
-                self.authority
-            ))
-        );
-        let mut last_err = None;
-        let mut connected = None;
-        for addr in addrs {
-            let step_timeout = remaining_budget("during connect")?;
-            match TcpStream::connect_timeout(&addr, step_timeout) {
-                Ok(s) => {
-                    connected = Some(s);
-                    break;
-                }
-                Err(err) => last_err = Some(err),
-            }
-        }
-        let mut stream = connected.ok_or_else(|| {
-            let detail = last_err.map(|e| format!(": {e}")).unwrap_or_default();
-            FlockError::new(format!(
-                "connect to Flock endpoint {}{detail}",
-                self.authority
-            ))
-        })?;
-        let post_connect_timeout = remaining_budget("after connect")?;
-        stream
-            .set_read_timeout(Some(post_connect_timeout))
-            .or_raise(|| FlockError::new("configuring Flock socket read timeout"))?;
-        stream
-            .set_write_timeout(Some(post_connect_timeout))
-            .or_raise(|| FlockError::new("configuring Flock socket write timeout"))?;
+                ensure!(
+                    !rem.is_zero(),
+                    FlockError::new("Flock HTTP request deadline expired before connect")
+                );
+                rem.min(self.config.read_timeout)
+                    .max(Duration::from_millis(1))
+            } else if !apply_work_deadline && self.deadline.is_some() {
+                // Bounded cleanup timeout for cancel requests running inside Lambda's 2s reserve.
+                self.config.read_timeout.min(Duration::from_secs(1))
+            } else {
+                self.config.read_timeout
+            };
 
-        let payload = body.unwrap_or(&[]);
-        let mut head = format!(
-            "{method} {path} HTTP/1.1\r\nHost: {}\r\nConnection: close\r\nContent-Length: {}\r\n",
-            self.authority,
-            payload.len()
-        );
-        if body.is_some() {
-            head.push_str("Content-Type: application/json\r\n");
-        }
-        if let Some(id) = job
-            && let Some(route) = self.routes().get(id)
-        {
-            head.push_str(&format!("X-Goose-Coordinator-Id: {route}\r\n"));
-        }
-        if let Some(tid) = &self.tenant {
-            head.push_str(&format!("X-Goose-Tenant: {tid}\r\n"));
-        }
-        if let Some(tok) = &self.config.bearer_token {
-            head.push_str(&format!("Authorization: Bearer {tok}\r\n"));
-        }
-        head.push_str("\r\n");
-        let mut request_bytes = head.into_bytes();
-        request_bytes.extend_from_slice(payload);
-        stream
-            .write_all(&request_bytes)
-            .or_raise(|| FlockError::new("writing Flock HTTP request"))?;
-        stream
-            .flush()
-            .or_raise(|| FlockError::new("flushing Flock HTTP request"))?;
-
-        let mut raw = Vec::new();
-        let mut buf = [0u8; 4096];
-        let mut header_end: Option<usize> = None;
-        let mut content_length: Option<usize> = None;
-        let mut is_chunked = false;
-        let mut chunk_decoder: Option<ChunkDecoder> = None;
-        let mut coordinator = None;
-        loop {
-            let read_budget = remaining_budget("while reading response")?;
-            stream
-                .set_read_timeout(Some(read_budget))
-                .or_raise(|| FlockError::new("updating Flock socket read timeout"))?;
-            let n = stream
-                .read(&mut buf)
-                .or_raise(|| FlockError::new("reading Flock HTTP response"))?;
-            if n == 0 {
-                break;
-            }
-            if let Some(decoder) = chunk_decoder.as_mut() {
-                if decoder.push(&buf[..n])? {
-                    break;
+            let RawHttpResponse {
+                status,
+                body: resp_body,
+                coordinator,
+                retry_after,
+            } = self.request_once(
+                method.clone(),
+                path,
+                job,
+                request_tenant,
+                body,
+                step_timeout,
+            )?;
+            let is_transient = status == 429 || status == 503;
+            if is_transient && attempt < max_retries {
+                let delay = jittered_backoff(
+                    attempt,
+                    self.config.retry_base_delay,
+                    self.config.retry_max_delay,
+                    retry_after,
+                );
+                if apply_work_deadline && let Some(dl) = self.deadline {
+                    let Some(rem) = dl.checked_duration_since(Instant::now()) else {
+                        return Ok((status, resp_body, coordinator));
+                    };
+                    if rem <= delay {
+                        return Ok((status, resp_body, coordinator));
+                    }
                 }
+                std::thread::sleep(delay);
                 continue;
             }
-            raw.extend_from_slice(&buf[..n]);
-            ensure!(
-                raw.len() <= MAX_RESPONSE_BYTES,
-                FlockError::new(format!(
-                    "Flock response exceeded {MAX_RESPONSE_BYTES} byte cap"
-                ))
-            );
-            if header_end.is_none()
-                && let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n")
-            {
-                header_end = Some(pos);
-                let hdr = std::str::from_utf8(&raw[..pos])
-                    .or_raise(|| FlockError::new("invalid UTF-8 in Flock HTTP response headers"))?;
-                for line in hdr.lines().skip(1) {
-                    if let Some((k, v)) = line.split_once(':') {
-                        if k.trim().eq_ignore_ascii_case("x-goose-coordinator-id") {
-                            ensure!(!v.contains('\r'), FlockError::new("invalid coordinator"));
-                            coordinator = Some(v.trim().to_owned());
-                        } else if k.trim().eq_ignore_ascii_case("content-length") {
-                            let cl = v.trim().parse::<usize>().or_raise(|| {
-                                FlockError::new(format!(
-                                    "invalid Content-Length header `{}` from Flock",
-                                    v.trim()
-                                ))
-                            })?;
-                            ensure!(
-                                cl <= MAX_RESPONSE_BYTES,
-                                FlockError::new(format!(
-                                    "Flock declared Content-Length {cl} exceeding {MAX_RESPONSE_BYTES} byte cap"
-                                ))
-                            );
-                            content_length = Some(cl);
-                        } else if k.trim().eq_ignore_ascii_case("transfer-encoding")
-                            && v.to_ascii_lowercase().contains("chunked")
-                        {
-                            is_chunked = true;
-                        }
-                    }
-                }
-                if is_chunked {
-                    let body_start = pos + 4;
-                    let mut decoder = ChunkDecoder::default();
-                    let done = decoder.push(&raw[body_start..])?;
-                    raw.truncate(body_start);
-                    chunk_decoder = Some(decoder);
-                    if done {
-                        break;
-                    }
-                    continue;
-                }
-            }
-            if let Some(pos) = header_end {
-                let body_start = pos + 4;
-                if let Some(cl) = content_length
-                    && raw.len() >= body_start + cl
-                {
-                    break;
-                }
-            }
+            return Ok((status, resp_body, coordinator));
         }
-        let split =
-            header_end.ok_or_raise(|| FlockError::new("malformed HTTP response from Flock"))?;
-        let header_str = std::str::from_utf8(&raw[..split])
-            .or_raise(|| FlockError::new("invalid UTF-8 in Flock HTTP response headers"))?;
-        let status_line = header_str.lines().next().unwrap_or("");
-        let status: u16 = status_line
-            .split_whitespace()
-            .nth(1)
-            .ok_or_raise(|| {
-                FlockError::new(format!("missing HTTP status code in `{status_line}`"))
-            })?
-            .parse::<u16>()
-            .or_raise(|| FlockError::new(format!("invalid HTTP status code in `{status_line}`")))?;
-        let body_start = split + 4;
-        let resp_body = if is_chunked {
-            chunk_decoder
-                .and_then(ChunkDecoder::into_complete)
-                .ok_or_raise(|| FlockError::new("truncated chunked HTTP response from Flock"))?
-        } else if let Some(cl) = content_length {
-            let available = raw.len().saturating_sub(body_start);
-            ensure!(
-                available >= cl,
-                FlockError::new(format!(
-                    "truncated HTTP response from Flock: expected {cl} bytes, received {available}"
-                ))
-            );
-            raw[body_start..body_start + cl].to_vec()
-        } else {
-            raw[body_start..].to_vec()
-        };
-        Ok((status, resp_body, coordinator))
-    }
-}
-
-#[derive(Debug, Default)]
-enum ChunkDecodeState {
-    #[default]
-    SizeLine,
-    Data(usize),
-    DataCrLf,
-    TrailerLine,
-    Done,
-}
-
-/// Incremental `O(B)` HTTP/1.1 `Transfer-Encoding: chunked` streaming decoder.
-/// Consumes each received byte at most once without reparsing prior chunks.
-#[derive(Debug, Default)]
-struct ChunkDecoder {
-    state: ChunkDecodeState,
-    line_buf: Vec<u8>,
-    pending_crlf: Vec<u8>,
-    out: Vec<u8>,
-}
-
-const MAX_CHUNK_LINE_BYTES: usize = 8 * 1024;
-
-impl ChunkDecoder {
-    fn push(&mut self, mut input: &[u8]) -> Result<bool> {
-        while !input.is_empty() {
-            match self.state {
-                ChunkDecodeState::Done => return Ok(true),
-                ChunkDecodeState::SizeLine => {
-                    if let Some(consumed) = Self::take_line(&mut self.line_buf, input)? {
-                        input = &input[consumed..];
-                        let line = std::str::from_utf8(&self.line_buf)
-                            .or_raise(|| FlockError::new("invalid UTF-8 in chunk size line"))?;
-                        let size_hex = line.split(';').next().unwrap_or("").trim();
-                        let chunk_len = usize::from_str_radix(size_hex, 16).or_raise(|| {
-                            FlockError::new(format!("invalid HTTP chunk size `{size_hex}`"))
-                        })?;
-                        self.line_buf.clear();
-                        if chunk_len == 0 {
-                            self.state = ChunkDecodeState::TrailerLine;
-                        } else {
-                            ensure!(
-                                self.out.len().saturating_add(chunk_len) <= MAX_RESPONSE_BYTES,
-                                FlockError::new(format!(
-                                    "decoded chunked Flock response exceeded {MAX_RESPONSE_BYTES} byte cap"
-                                ))
-                            );
-                            self.state = ChunkDecodeState::Data(chunk_len);
-                        }
-                    } else {
-                        return Ok(false);
-                    }
-                }
-                ChunkDecodeState::Data(remaining) => {
-                    let take = remaining.min(input.len());
-                    self.out.extend_from_slice(&input[..take]);
-                    ensure!(
-                        self.out.len() <= MAX_RESPONSE_BYTES,
-                        FlockError::new(format!(
-                            "decoded chunked Flock response exceeded {MAX_RESPONSE_BYTES} byte cap"
-                        ))
-                    );
-                    input = &input[take..];
-                    if take == remaining {
-                        self.pending_crlf.clear();
-                        self.state = ChunkDecodeState::DataCrLf;
-                    } else {
-                        self.state = ChunkDecodeState::Data(remaining - take);
-                    }
-                }
-                ChunkDecodeState::DataCrLf => {
-                    let need = 2 - self.pending_crlf.len();
-                    let take = need.min(input.len());
-                    self.pending_crlf.extend_from_slice(&input[..take]);
-                    input = &input[take..];
-                    if self.pending_crlf.len() == 2 {
-                        ensure!(
-                            self.pending_crlf == b"\r\n",
-                            FlockError::new("missing CRLF after HTTP chunk payload")
-                        );
-                        self.pending_crlf.clear();
-                        self.state = ChunkDecodeState::SizeLine;
-                    }
-                }
-                ChunkDecodeState::TrailerLine => {
-                    if let Some(consumed) = Self::take_line(&mut self.line_buf, input)? {
-                        input = &input[consumed..];
-                        let is_empty = self.line_buf.is_empty();
-                        self.line_buf.clear();
-                        if is_empty {
-                            self.state = ChunkDecodeState::Done;
-                            return Ok(true);
-                        }
-                    } else {
-                        return Ok(false);
-                    }
-                }
-            }
-        }
-        Ok(matches!(self.state, ChunkDecodeState::Done))
-    }
-
-    fn take_line(line_buf: &mut Vec<u8>, input: &[u8]) -> Result<Option<usize>> {
-        for (idx, &b) in input.iter().enumerate() {
-            line_buf.push(b);
-            ensure!(
-                line_buf.len() <= MAX_CHUNK_LINE_BYTES,
-                FlockError::new("HTTP chunk header or trailer line exceeded size limit")
-            );
-            if line_buf.ends_with(b"\r\n") {
-                line_buf.truncate(line_buf.len() - 2);
-                return Ok(Some(idx + 1));
-            }
-        }
-        Ok(None)
-    }
-
-    fn into_complete(self) -> Option<Vec<u8>> {
-        matches!(self.state, ChunkDecodeState::Done).then_some(self.out)
+        unreachable!("retry loop always returns on attempt == max_retries")
     }
 }
 
@@ -851,16 +855,30 @@ fn decode_job(bytes: &[u8]) -> Result<FlockJobRecord> {
 }
 
 impl FlockExecutor for HttpFlockClient {
+    fn max_poll_rounds(&self) -> usize {
+        self.config.max_poll_rounds
+    }
+
+    fn default_poll_wait_ms(&self) -> u64 {
+        self.config.poll_wait_ms
+    }
+
     fn submit(&self, req: &FlockJobRequest) -> Result<FlockJobRecord> {
         let body =
             serde_json::to_vec(req).or_raise(|| FlockError::new("serializing FlockJobRequest"))?;
-        let (status, resp, route) =
-            self.request("POST", "/api/v1/jobs", None, Some(&body), true)?;
+        let (status, resp, route) = self.request(
+            Method::POST,
+            "/api/v1/jobs",
+            None,
+            req.tenant_id.as_deref(),
+            Some(&body),
+            true,
+        )?;
         ensure!(
             status == 200 || status == 202,
             FlockError::new(format!(
                 "Flock submit failed ({status}): {}",
-                String::from_utf8_lossy(&resp)
+                format_error_detail(&resp)
             ))
         );
         let record = decode_job(&resp)?;
@@ -875,14 +893,15 @@ impl FlockExecutor for HttpFlockClient {
         Ok(record)
     }
 
-    fn poll(&self, job_id: &str, wait_ms: u64, _tenant_id: Option<&str>) -> Result<FlockJobRecord> {
+    fn poll(&self, job_id: &str, wait_ms: u64, tenant_id: Option<&str>) -> Result<FlockJobRecord> {
         let path = format!("/api/v1/jobs/{job_id}?wait_ms={wait_ms}");
-        let (status, resp, _) = self.request("GET", &path, Some(job_id), None, true)?;
+        let (status, resp, _) =
+            self.request(Method::GET, &path, Some(job_id), tenant_id, None, true)?;
         ensure!(
             status == 200,
             FlockError::new(format!(
                 "Flock poll failed ({status}): {}",
-                String::from_utf8_lossy(&resp)
+                format_error_detail(&resp)
             ))
         );
         let record = decode_job(&resp)?;
@@ -899,14 +918,15 @@ impl FlockExecutor for HttpFlockClient {
         Ok(record)
     }
 
-    fn cancel(&self, job_id: &str, _tenant_id: Option<&str>) -> Result<FlockJobRecord> {
+    fn cancel(&self, job_id: &str, tenant_id: Option<&str>) -> Result<FlockJobRecord> {
         let path = format!("/api/v1/jobs/{job_id}");
-        let (status, resp, _) = self.request("DELETE", &path, Some(job_id), None, false)?;
+        let (status, resp, _) =
+            self.request(Method::DELETE, &path, Some(job_id), tenant_id, None, false)?;
         ensure!(
             status == 200,
             FlockError::new(format!(
                 "Flock cancel failed ({status}): {}",
-                String::from_utf8_lossy(&resp)
+                format_error_detail(&resp)
             ))
         );
         let record = decode_job(&resp)?;
@@ -1042,47 +1062,5 @@ impl FlockExecutor for InMemoryFlockExecutor {
             error: None,
             error_code: None,
         })
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn streaming_chunk_decoder_handles_byte_fragmentation_trailers_and_linear_scale() {
-        let payload = b"hello world from streaming chunk decoder!";
-        let wire = format!(
-            "{:x};ext=1\r\n{}\r\n{:x}\r\n{}\r\n0\r\nX-Trailer: ok\r\n\r\n",
-            11,
-            std::str::from_utf8(&payload[..11]).unwrap(),
-            payload.len() - 11,
-            std::str::from_utf8(&payload[11..]).unwrap()
-        );
-        // Feed 1 byte at a time to exercise every state transition boundary.
-        let mut dec = ChunkDecoder::default();
-        let bytes = wire.as_bytes();
-        for (i, byte) in bytes.iter().enumerate() {
-            let done = dec.push(&[*byte]).unwrap();
-            assert_eq!(done, i + 1 == bytes.len());
-        }
-        assert_eq!(dec.into_complete().as_deref(), Some(&payload[..]));
-
-        // Linear-time stress check: 2 MiB across 512 x 4 KiB chunks completes instantaneously.
-        let mut large_dec = ChunkDecoder::default();
-        let chunk_data = vec![b'x'; 4096];
-        let mut chunk_wire = Vec::with_capacity(4120);
-        chunk_wire.extend_from_slice(b"1000\r\n");
-        chunk_wire.extend_from_slice(&chunk_data);
-        chunk_wire.extend_from_slice(b"\r\n");
-        for _ in 0..512 {
-            assert!(!large_dec.push(&chunk_wire).unwrap());
-        }
-        assert!(large_dec.push(b"0\r\n\r\n").unwrap());
-        assert_eq!(large_dec.into_complete().unwrap().len(), 512 * 4096);
-
-        // Missing CRLF after payload must fail closed.
-        let mut bad = ChunkDecoder::default();
-        assert!(bad.push(b"3\r\nabcXX0\r\n\r\n").is_err());
     }
 }

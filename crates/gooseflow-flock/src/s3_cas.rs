@@ -169,7 +169,7 @@ fn read_env_credential(explicit_var: Option<&str>, default_var: &str) -> Result<
     }
 }
 
-fn parse_namespace_str(raw: &str) -> Result<Namespace> {
+pub(crate) fn parse_namespace_str(raw: &str) -> Result<Namespace> {
     let trimmed = raw.trim();
     ensure!(
         !trimmed.is_empty(),
@@ -755,7 +755,7 @@ pub(crate) fn publish_local(
     )
 }
 
-fn publish(
+pub(crate) fn publish(
     catalog: &dyn goose_iceberg_catalog::ViewCatalog,
     alias: Option<&str>,
     resolve: impl Fn(&str) -> Result<TableIdent>,

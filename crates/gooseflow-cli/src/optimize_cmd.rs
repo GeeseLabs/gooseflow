@@ -35,12 +35,13 @@ use gooseflow_flock::error::ResultExt;
 use gooseflow_flock::error::bail;
 use gooseflow_flock::error::ensure;
 use gooseflow_flock::evaluate_table_health_json;
-use gooseflow_flock::load_goosefile;
+use gooseflow_flock::load_goosefile_spec_with_profile;
 use gooseflow_flock::loader::FlockConnectionRequest;
+use gooseflow_flock::loader::GoosefileSpecExt;
 use gooseflow_flock::loader::goosefile_compute_connection;
-use gooseflow_flock::loader::parse_workspace;
 use gooseflow_flock::loader::resolve_flock_connection;
 use gooseflow_flock::loader::warehouse_from_spec;
+use gooseflow_flock::non_empty_env;
 use gooseflow_flock::optimize_idempotency_key;
 use gooseflow_flock::plan_auto_optimize;
 use gooseflow_flock::sql_ast::quote_sql_relation;
@@ -67,8 +68,11 @@ Single-shot metadata-only Auto-Optimize evaluator & MAINTAIN driver:
   --min-snapshots N            Minimum snapshots retained per branch
   --max-snapshot-age-ms N      Minimum snapshot age in ms before expiration
   --max-retries N              OCC CAS retry cap (default: 3)
-  --connection NAME            Named Flock connection in config.toml for heavy recluster delegation
+  -C, --connect TARGET         Coordinator URL or named connection (GOOSE_CONNECT)
+  --connection NAME            Named Flock connection in goose.toml/config.toml (GOOSE_CONNECTION)
   --endpoint URL               Explicit GooseDB /api/v1/jobs endpoint for heavy recluster delegation
+  --token SECRET               Explicit bearer token (GOOSE_TOKEN)
+  --token-file PATH            Bearer token file path (GOOSE_TOKEN_FILE)
   --token-env VAR              Bearer token environment variable
   --tenant ID                  Optional Flock gateway tenant header
   --timeout-ms N               HTTP timeout in ms
@@ -97,9 +101,15 @@ pub struct OptimizeRunRequest {
     #[serde(default = "default_max_retries")]
     pub max_retries: usize,
     #[serde(default)]
+    pub connect: Option<String>,
+    #[serde(default)]
     pub connection: Option<String>,
     #[serde(default)]
     pub endpoint: Option<String>,
+    #[serde(default)]
+    pub token: Option<String>,
+    #[serde(default)]
+    pub token_file: Option<PathBuf>,
     #[serde(default)]
     pub token_env: Option<String>,
     #[serde(default)]
@@ -124,8 +134,11 @@ impl Default for OptimizeRunRequest {
             dry_run: false,
             override_ownership: false,
             max_retries: default_max_retries(),
+            connect: None,
             connection: None,
             endpoint: None,
+            token: None,
+            token_file: None,
             token_env: None,
             tenant: None,
             timeout_ms: None,
@@ -157,18 +170,11 @@ pub struct OptimizeRunReport {
     pub tables: Vec<OptimizeTableReport>,
 }
 
-fn env_nonempty(var: &str) -> Option<String> {
-    std::env::var(var)
-        .ok()
-        .map(|s| s.trim().to_owned())
-        .filter(|s| !s.is_empty())
-}
-
 fn resolve_tables(req: &OptimizeRunRequest, configured: Vec<String>) -> Result<Vec<String>> {
     if !req.tables.is_empty() {
         return Ok(req.tables.clone());
     }
-    if let Some(raw) = env_nonempty("GOOSEFLOW_OPTIMIZE_TABLES") {
+    if let Some(raw) = non_empty_env("GOOSEFLOW_OPTIMIZE_TABLES") {
         let parsed: Vec<String> = raw
             .split(',')
             .map(str::trim)
@@ -223,14 +229,13 @@ pub fn execute_optimize_run(req: &OptimizeRunRequest) -> Result<OptimizeRunRepor
     let workspace = req
         .workspace
         .clone()
-        .or_else(|| env_nonempty("GOOSE_WORKSPACE").map(PathBuf::from))
+        .or_else(|| non_empty_env("GOOSE_WORKSPACE").map(PathBuf::from))
         .unwrap_or_else(|| PathBuf::from("Goosefile.toml"));
     let profile = req
         .profile
         .clone()
-        .or_else(|| env_nonempty("GOOSE_PROFILE"));
-    let raw_goosefile = load_goosefile(&workspace)?;
-    let spec = parse_workspace(&raw_goosefile, profile.as_deref())?;
+        .or_else(|| non_empty_env("GOOSE_PROFILE"));
+    let spec = load_goosefile_spec_with_profile(&workspace, profile.as_deref())?;
     let warehouse = warehouse_from_spec(&workspace, &spec)?
         .ok_or_raise(|| FlockError::new("Goosefile.toml defines no Iceberg warehouse catalog"))?;
     let raw_tables = resolve_tables(req, warehouse.configured_table_names())?;
@@ -300,10 +305,13 @@ pub fn execute_optimize_run(req: &OptimizeRunRequest) -> Result<OptimizeRunRepor
     let client = if needs_client || may_delegate {
         let compute_conn = goosefile_compute_connection(&spec);
         let resolve_res = resolve_flock_connection(&FlockConnectionRequest {
+            explicit_connect: req.connect.as_deref(),
             explicit_endpoint: req.endpoint.as_deref(),
             explicit_connection: req.connection.as_deref(),
             goosefile_compute: compute_conn.as_deref(),
             explicit_client_config: None,
+            explicit_token: req.token.as_deref(),
+            explicit_token_file: req.token_file.as_deref(),
             explicit_token_env: req.token_env.as_deref(),
             explicit_timeout_ms: req.timeout_ms,
             allow_default_connection: true,
@@ -646,8 +654,11 @@ pub fn run_optimize_cli(args: &[String]) -> Result<Value> {
                     .parse::<usize>()
                     .or_raise(|| FlockError::new(format!("invalid {flag}: `{v}`")))?;
             }
+            "-C" | "--connect" => req.connect = Some(take(flag, inline_val, &mut i)?),
             "--connection" => req.connection = Some(take(flag, inline_val, &mut i)?),
             "--endpoint" => req.endpoint = Some(take(flag, inline_val, &mut i)?),
+            "--token" => req.token = Some(take(flag, inline_val, &mut i)?),
+            "--token-file" => req.token_file = Some(PathBuf::from(take(flag, inline_val, &mut i)?)),
             "--token-env" => req.token_env = Some(take(flag, inline_val, &mut i)?),
             "--tenant" => req.tenant = Some(take(flag, inline_val, &mut i)?),
             "--timeout-ms" => {

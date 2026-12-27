@@ -165,6 +165,7 @@ pub fn load_model_decls_from_path(path: &Path) -> Result<(Vec<FlowTableModel>, V
                     TableRewrite {
                         replacement: format!("({sql})"),
                         preserve_alias: true,
+                        keep_explicit_time_travel: false,
                     },
                 );
                 upstream_view_names.insert(lower);
@@ -2590,6 +2591,7 @@ impl GoosefileSpecExt for GoosefileSpec {
                     TableRewrite {
                         replacement: crate::sql_ast::quote_sql_relation(&fqn),
                         preserve_alias: false,
+                        keep_explicit_time_travel: false,
                     },
                 );
                 src.table = fqn;

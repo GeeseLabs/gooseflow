@@ -229,12 +229,12 @@ fn codex_p1_regressions_collision_subqueries_weight_union_volatile_and_aba_edit(
     let subq_plan = build_cascade_plan(&["orders", "dim"], &subq_models, &subq_cat)?;
     assert_eq!(subq_plan.waves[0].pinned_sources.len(), 2);
     assert!(
-        subq_plan.waves[0].sql.contains("orders VERSION AS OF 10"),
+        subq_plan.waves[0].sql.contains("orders AT (VERSION => 10)"),
         "{}",
         subq_plan.waves[0].sql
     );
     assert!(
-        subq_plan.waves[0].sql.contains("dim VERSION AS OF 20"),
+        subq_plan.waves[0].sql.contains("dim AT (VERSION => 20)"),
         "{}",
         subq_plan.waves[0].sql
     );
@@ -447,7 +447,7 @@ fn codex_p2_regressions_ast_quoting_self_join_cte_shadow_and_retry_key() -> Resu
     )?;
     let cte_sql = &cte_plan.waves[0].sql;
     assert_eq!(
-        cte_sql.matches("VERSION AS OF 7").count(),
+        cte_sql.matches("AT (VERSION => 7)").count(),
         1,
         "must pin only physical `orders` inside CTE, not shadowing outer CTE ref: {cte_sql}"
     );
@@ -712,9 +712,10 @@ fn operator_matrix_pins_each_changed_snapshot() -> Result<()> {
             );
             let jobs = controller.orchestrator.executor.submitted.lock().unwrap();
             assert!(
-                jobs.iter()
-                    .any(|job| job.sql.contains(&format!("VERSION AS OF {version}"))
-                        || job.sql.contains(&format!(", {version})"))),
+                jobs.iter().any(
+                    |job| job.sql.contains(&format!("AT (VERSION => {version})"))
+                        || job.sql.contains(&format!(", {version})"))
+                ),
                 "{label} {:?}",
                 jobs.iter()
                     .rev()

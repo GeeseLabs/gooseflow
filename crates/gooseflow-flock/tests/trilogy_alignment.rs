@@ -1068,7 +1068,7 @@ fn scopeql_flow_tables_views_ivm_classification_and_snapshot_pinning() -> Result
     }
 
     // 5. Multi-stage / complex ScopeQL falls back cleanly to FullOnly while preserving native
-    //    ScopeQL, exact source dependencies, and VERSION AS OF snapshot pinning!
+    //    ScopeQL, exact source dependencies, and AT (VERSION => ...) snapshot pinning!
     let complex_cases = [
         (
             "FROM clean_orders WHERE amt > 0 GROUP BY uid AGGREGATE SUM(amt) AS total WHERE total > 100 ORDER BY total DESC LIMIT 10",
@@ -1125,8 +1125,10 @@ fn scopeql_flow_tables_views_ivm_classification_and_snapshot_pinning() -> Result
     let plan = build_cascade_plan(&["clean_orders"], &[ft_top], &cat)?;
     assert_eq!(plan.waves[0].mode.mode, CascadeMode::Full);
     assert!(
-        plan.waves[0].sql.contains("clean_orders VERSION AS OF 42"),
-        "expected VERSION AS OF 42 in pinned ScopeQL: {}",
+        plan.waves[0]
+            .sql
+            .contains("clean_orders AT (VERSION => 42)"),
+        "expected AT (VERSION => 42) in pinned ScopeQL: {}",
         plan.waves[0].sql
     );
 

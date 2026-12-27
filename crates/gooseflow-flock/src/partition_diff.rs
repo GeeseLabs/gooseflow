@@ -54,6 +54,7 @@ use crate::sql_ast::SelectItem;
 use crate::sql_ast::SetExpr;
 use crate::sql_ast::TableFactor;
 use crate::sql_ast::TableRewrite;
+use crate::sql_ast::pin_relation_at_version;
 use crate::sql_ast::quote_sql_ident;
 use crate::sql_ast::quote_sql_relation;
 use crate::sql_ast::rewrite_query_spans;
@@ -966,8 +967,8 @@ pub fn analyze_partition_alignment(
 }
 
 /// Builds a single atomic Iceberg replacement statement that preserves all unaffected
-/// partitions from `target VERSION AS OF <prev_snapshot_id>` and recomputes ONLY the
-/// affected partitions from `source_table VERSION AS OF <to_snapshot_id>`.
+/// partitions from `target AT (VERSION => <prev_snapshot_id>)` and recomputes ONLY the
+/// affected partitions from `source_table AT (VERSION => <to_snapshot_id>)`.
 #[expect(
     clippy::too_many_arguments,
     reason = "Explicit target, source, snapshot bounds, columns, alignment, and affected values"
@@ -1036,20 +1037,22 @@ pub fn build_partition_scoped_recompute_sql(
         .collect::<Vec<_>>()
         .join(", ");
 
-    let scoped_source = format!(
-        "(SELECT * FROM {quoted_source} VERSION AS OF {source_to_snapshot_id} WHERE {quoted_src_col} IN ({in_list}))"
-    );
+    let source_at_to = pin_relation_at_version(&quoted_source, source_to_snapshot_id);
+    let target_at_prev = pin_relation_at_version(&quoted_target, target_prev_snapshot_id);
+    let scoped_source =
+        format!("(SELECT * FROM {source_at_to} WHERE {quoted_src_col} IN ({in_list}))");
     let rewrites = BTreeMap::from([(
         source_table.to_owned(),
         TableRewrite {
             replacement: scoped_source,
             preserve_alias: true,
+            keep_explicit_time_travel: true,
         },
     )]);
     let recompute_body = rewrite_query_spans(clean_sql, &parsed_query, &rewrites, None);
     Ok(format!(
         "CREATE OR REPLACE TABLE {quoted_target} USING ICEBERG AS\n\
-         SELECT {cols} FROM {quoted_target} VERSION AS OF {target_prev_snapshot_id}\n\
+         SELECT {cols} FROM {target_at_prev}\n\
          WHERE ({quoted_tgt_col} IS NULL OR {quoted_tgt_col} NOT IN ({in_list}))\n\
          UNION ALL\n\
          SELECT {cols} FROM (\n  {recompute_body}\n) AS __gf_part_recompute"

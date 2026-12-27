@@ -145,6 +145,7 @@ pub use s3_cas::S3CasWarehouse;
 pub use s3_cas::ViewPublishOutcome;
 pub use s3_cas::parse_s3_cas_table_ident;
 pub use sql_ast::INTERNAL_WEIGHT_COL;
+pub use sql_ast::pin_relation_at_version;
 pub use sql_ast::quote_sql_ident;
 pub use sql_ast::quote_sql_relation;
 pub use sql_model::DynamicTableModel;

@@ -337,6 +337,9 @@ pub struct Query {
     pub order_by: Vec<Expr>,
     pub order_by_span: Option<Span>,
     pub has_limit_or_offset: bool,
+    /// `true` when this query (including nested subqueries and CTEs) reads any relation with an
+    /// explicit `AT (...)` time-travel clause.
+    pub references_time_travel: bool,
     /// Exact byte span of the parsed query tokens (excluding trailing `;` and comments).
     pub span: Span,
 }
@@ -573,6 +576,16 @@ pub fn quote_sql_relation(name: &str) -> String {
         .map(quote_sql_ident)
         .collect::<Vec<_>>()
         .join(".")
+}
+
+/// Pins an already-quoted SQL relation to an Iceberg snapshot with GooseDB's
+/// canonical time-travel clause: `<relation> AT (VERSION => <snapshot>)`.
+///
+/// `snapshot` is either a concrete snapshot ID or a `${snap:<table>}`
+/// placeholder resolved after upstream waves commit. Every snapshot-pinned read
+/// GooseFlow emits goes through this helper.
+pub fn pin_relation_at_version(quoted_relation: &str, snapshot: impl std::fmt::Display) -> String {
+    format!("{quoted_relation} AT (VERSION => {snapshot})")
 }
 
 fn is_safe_unquoted_sql_ident(ident: &str) -> bool {
@@ -1341,6 +1354,8 @@ struct Parser<'a> {
     sql: &'a str,
     tokens: Vec<Token>,
     pos: usize,
+    /// Number of explicit `AT (...)` time-travel clauses parsed so far.
+    time_travel_clauses: usize,
 }
 
 impl<'a> Parser<'a> {
@@ -1350,6 +1365,7 @@ impl<'a> Parser<'a> {
             sql,
             tokens,
             pos: 0,
+            time_travel_clauses: 0,
         })
     }
 
@@ -1442,6 +1458,7 @@ impl<'a> Parser<'a> {
 
     fn parse_query(&mut self) -> Result<Query> {
         let span_start = self.cur_start();
+        let time_travel_start = self.time_travel_clauses;
         let mut ctes = Vec::new();
         let has_with = self.eat_kw("WITH");
         if has_with {
@@ -1542,6 +1559,7 @@ impl<'a> Parser<'a> {
             order_by,
             order_by_span,
             has_limit_or_offset,
+            references_time_travel: self.time_travel_clauses > time_travel_start,
             span: Span {
                 start: span_start,
                 end: self.prev_end(),
@@ -2520,15 +2538,38 @@ impl<'a> Parser<'a> {
         let name_end = self.prev_end();
         let name = parts.join(".");
 
-        // Optional `VERSION AS OF <expr>` or `TIMESTAMP AS OF <expr>`
+        // Optional GooseDB time travel: `AT (VERSION | TIMESTAMP | BRANCH | TAG => <expr>)`.
         let mut has_time_travel = false;
-        if (self.is_kw("VERSION") || self.is_kw("TIMESTAMP"))
+        if self.is_kw("AT") && self.peek_at(1).is_some_and(|t| t.is_sym("(")) {
+            has_time_travel = true;
+            self.time_travel_clauses += 1;
+            self.pos += 2;
+            let Some(kind) = ["VERSION", "TIMESTAMP", "BRANCH", "TAG"]
+                .into_iter()
+                .find(|kw| self.is_kw(kw))
+            else {
+                bail!(FlockError::new(format!(
+                    "expected VERSION, TIMESTAMP, BRANCH, or TAG in `AT (...)` time travel for `{name}`, found `{}`",
+                    self.peek_display()
+                )));
+            };
+            self.pos += 1;
+            if !self.eat_sym("=>") && !self.eat_sym("=") {
+                bail!(FlockError::new(format!(
+                    "expected `=>` after `AT ({kind}` for `{name}`, found `{}`",
+                    self.peek_display()
+                )));
+            }
+            let _ = self.parse_primary()?;
+            self.expect_sym(")")?;
+        } else if (self.is_kw("VERSION") || self.is_kw("TIMESTAMP"))
             && self.peek_at(1).is_some_and(|t| t.is_kw("AS"))
             && self.peek_at(2).is_some_and(|t| t.is_kw("OF"))
         {
-            has_time_travel = true;
-            self.pos += 3;
-            let _ = self.parse_primary()?;
+            let kind = self.peek_display().to_ascii_uppercase();
+            bail!(FlockError::new(format!(
+                "`{kind} AS OF` is not supported for `{name}`; use GooseDB time travel `AT ({kind} => ...)`"
+            )));
         }
 
         let mut alias = None;
@@ -3713,6 +3754,11 @@ fn full_only(reason: impl Into<String>) -> IvmCapability {
 /// Any operator whose exact Z-set semantics are not proven incremental
 /// fails closed to [`QueryKind::FullOnly`].
 pub fn classify_query_ast(query: &Query) -> IvmCapability {
+    if query.references_time_travel {
+        return full_only(
+            "explicit AT (...) time travel reads a fixed historical snapshot; degrades to FULL refresh",
+        );
+    }
     if query.has_with {
         return full_only("CTE (WITH) queries degrade to FULL refresh");
     }
@@ -4676,6 +4722,11 @@ pub struct TableRewrite {
     /// When `true` and the original table had no explicit alias, appends
     /// `AS <table_basename>` so qualified references like `orders.id` remain valid.
     pub preserve_alias: bool,
+    /// When `true`, occurrences carrying an explicit `AT (...)` time-travel clause are left
+    /// untouched: an explicit model pin is authoritative and must never be re-pinned or
+    /// delta-substituted (which would also emit a second time-travel clause). Name-only
+    /// rewrites such as catalog qualification pass `false`.
+    pub keep_explicit_time_travel: bool,
 }
 
 /// Performs span-accurate table reference rewriting AND optional internal
@@ -5003,8 +5054,11 @@ fn collect_factor_edits(
             name,
             name_span,
             alias,
+            has_time_travel,
             ..
         } => {
+            // An explicit `AT (...)` pin in the model is authoritative for snapshot-pinning and
+            // delta rewrites; name-only rewrites still apply.
             if cte_names.iter().any(|c| c.eq_ignore_ascii_case(name)) {
                 return;
             }
@@ -5014,7 +5068,9 @@ fn collect_factor_edits(
                     .find(|(k, _)| k.eq_ignore_ascii_case(name))
                     .map(|(_, v)| v)
             });
-            if let Some(rw) = rw {
+            if let Some(rw) = rw
+                && !(*has_time_travel && rw.keep_explicit_time_travel)
+            {
                 let mut rep = rw.replacement.clone();
                 if rw.preserve_alias && alias.is_none() {
                     let base = name.rsplit('.').next().unwrap_or(name.as_str());
@@ -5035,8 +5091,8 @@ fn collect_factor_edits(
 /// `GROUP BY` [`QueryKind::LinearAggregate`] query.
 ///
 /// For every group key touched in `__gf_delta_0`, emits:
-/// - New aggregate state from `src VERSION AS OF <to_tok>` with `__gf_zset_weight = +1`
-/// - Old aggregate state from `src VERSION AS OF <from_id>` with `__gf_zset_weight = -1`
+/// - New aggregate state from `src AT (VERSION => <to_tok>)` with `__gf_zset_weight = +1`
+/// - Old aggregate state from `src AT (VERSION => <from_id>)` with `__gf_zset_weight = -1`
 ///
 /// Matching uses SQL null-safe `IS NOT DISTINCT FROM` so `NULL` group keys,
 /// `NULL` aggregate values (`SUM` over all-NULL rows), zero-out groups, empty
@@ -5121,13 +5177,15 @@ pub fn build_linear_aggregate_delta_sql(
         "__gf_keys AS (\n  SELECT DISTINCT {key_projections}\n  FROM __gf_delta_0 AS {effective_alias}{where_clause_str}\n)"
     );
 
+    let src_at_to = pin_relation_at_version(&quoted_src_table, to_tok);
     let new_branch = format!(
-        "SELECT {select_list}, CAST(1 AS BIGINT) AS {INTERNAL_WEIGHT_COL}\nFROM {quoted_src_table} VERSION AS OF {to_tok} AS {effective_alias}\nINNER JOIN __gf_keys AS __gf_k ON {key_join_cond}{where_clause_str}\nGROUP BY {group_by_list}"
+        "SELECT {select_list}, CAST(1 AS BIGINT) AS {INTERNAL_WEIGHT_COL}\nFROM {src_at_to} AS {effective_alias}\nINNER JOIN __gf_keys AS __gf_k ON {key_join_cond}{where_clause_str}\nGROUP BY {group_by_list}"
     );
 
     if let Some(from_id) = from_snap {
+        let src_at_from = pin_relation_at_version(&quoted_src_table, from_id);
         let old_branch = format!(
-            "SELECT {select_list}, CAST(-1 AS BIGINT) AS {INTERNAL_WEIGHT_COL}\nFROM {quoted_src_table} VERSION AS OF {from_id} AS {effective_alias}\nINNER JOIN __gf_keys AS __gf_k ON {key_join_cond}{where_clause_str}\nGROUP BY {group_by_list}"
+            "SELECT {select_list}, CAST(-1 AS BIGINT) AS {INTERNAL_WEIGHT_COL}\nFROM {src_at_from} AS {effective_alias}\nINNER JOIN __gf_keys AS __gf_k ON {key_join_cond}{where_clause_str}\nGROUP BY {group_by_list}"
         );
         Some(format!(
             "-- GOOSEFLOW INCREMENTAL LINEAR AGGREGATE ({model_name})\nWITH {delta_cte_sql},\n{keys_cte}\n{new_branch}\nUNION ALL\n{old_branch}"
@@ -5141,8 +5199,8 @@ pub fn build_linear_aggregate_delta_sql(
 
 /// Builds a direct O(delta + |groups|) algebraic pure-append `CREATE OR REPLACE TABLE`
 /// statement for single-source `GROUP BY` `COUNT` / `SUM` queries, avoiding any re-scan of
-/// the base table by merging delta group accumulators directly against `target VERSION AS OF
-/// prev_snap` via null-safe `FULL OUTER JOIN` (`IS NOT DISTINCT FROM`).
+/// the base table by merging delta group accumulators directly against
+/// `target AT (VERSION => prev_snap)` via null-safe `FULL OUTER JOIN` (`IS NOT DISTINCT FROM`).
 ///
 /// Returns `None` if the query shape is outside the exact algebraic fragment (e.g. arithmetic
 /// wrapping an aggregate, unprojected group keys, or `HAVING`), in which case the caller
@@ -5306,6 +5364,7 @@ pub fn build_algebraic_pure_append_aggregate_publish_sql(
     }
 
     let group_by_list = group_exprs.join(", ");
+    let target_at_prev = pin_relation_at_version(&quoted_target, prev_snap);
     Some(format!(
         "CREATE OR REPLACE TABLE {quoted_target} USING ICEBERG AS\n\
          WITH {delta_cte_sql},\n\
@@ -5315,7 +5374,7 @@ pub fn build_algebraic_pure_append_aggregate_publish_sql(
            GROUP BY {group_by_list}\n\
          ),\n\
          __gf_old AS (\n  \
-           SELECT * FROM {quoted_target} VERSION AS OF {prev_snap}\n\
+           SELECT * FROM {target_at_prev}\n\
          )\n\
          SELECT {}\n\
          FROM __gf_old\n\

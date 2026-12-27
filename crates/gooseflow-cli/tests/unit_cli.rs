@@ -240,7 +240,7 @@ mod flock_cmd_tests {
         let snap1 = executed[0]["committed_snapshot_id"].as_i64().unwrap();
         assert_eq!(snap1, 501);
         assert!(
-            reqs[1].contains(&format!("VERSION AS OF {snap1}")),
+            reqs[1].contains(&format!("AT (VERSION => {snap1})")),
             "downstream wave must pin concrete upstream snapshot {snap1}: {}",
             reqs[1]
         );
@@ -636,6 +636,15 @@ read_only=false
         ] {
             assert!(FLOCK_HELP.contains(subcmd));
         }
+        // Help leads with standard SQL models and labels ScopeQL as Experimental.
+        for needle in [
+            "AS\n    SELECT id, uid, amt FROM orders",
+            "AT (VERSION => <snapshot_id>)",
+            "ScopeQL bodies (FROM orders WHERE ... SELECT ...) are Experimental",
+        ] {
+            assert!(FLOCK_HELP.contains(needle), "help is missing `{needle}`");
+        }
+        assert!(!FLOCK_HELP.contains("AS OF"));
 
         let dir = tempfile::tempdir().unwrap();
         let model_path = dir.path().join("m.sql");
@@ -841,7 +850,7 @@ fn validate_mixed_models_across_files() -> gooseflow_flock::Result<()> {
     );
     let sql = plan["waves"][0]["sql"].as_str().unwrap();
     assert!(
-        sql.contains("VERSION AS OF 42") && sql.contains("id > 0"),
+        sql.contains("AT (VERSION => 42)") && sql.contains("id > 0"),
         "{sql}"
     );
     std::fs::write(

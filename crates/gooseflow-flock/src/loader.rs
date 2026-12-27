@@ -1707,7 +1707,12 @@ fn read_non_empty_env_token(
 
 fn is_http_or_https_url(target: &str) -> bool {
     let trimmed = target.trim();
-    trimmed.starts_with("http://") || trimmed.starts_with("https://")
+    trimmed
+        .get(..7)
+        .is_some_and(|p| p.eq_ignore_ascii_case("http://"))
+        || trimmed
+            .get(..8)
+            .is_some_and(|p| p.eq_ignore_ascii_case("https://"))
 }
 
 fn read_token_file(path: &Path, label: &str) -> Result<String> {
@@ -1940,7 +1945,11 @@ pub fn resolve_flock_connection_with_env(
     } else if requested_name.is_some() || req.allow_default_connection {
         let goose_dir = env(ENV_GOOSE_CONFIG);
         let xdg = env("XDG_CONFIG_HOME");
-        let home = env("HOME");
+        let home = if cfg!(windows) {
+            env("USERPROFILE").or_else(|| env("HOME"))
+        } else {
+            env("HOME")
+        };
         let path = resolve_client_config_path_with_env(
             None,
             goose_dir.as_deref(),

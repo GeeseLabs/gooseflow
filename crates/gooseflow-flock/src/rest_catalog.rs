@@ -21,6 +21,7 @@ use std::sync::Arc;
 use std::sync::Mutex;
 use std::sync::OnceLock;
 use std::time::Duration;
+use std::time::Instant;
 
 use goose_iceberg_catalog::Catalog;
 use goose_iceberg_catalog::MANAGED_BY_GOOSEFLOW;
@@ -145,6 +146,12 @@ impl ObjectIO for RestMetadataOnlyIo {
     }
 }
 
+#[derive(Clone)]
+struct CachedOAuthToken {
+    token: String,
+    refresh_at: Option<Instant>,
+}
+
 /// Apache Iceberg REST v1 warehouse adapter backed by `goose-iceberg-catalog`'s [`RestCatalog`].
 #[derive(Clone)]
 pub struct RestWarehouse {
@@ -154,7 +161,7 @@ pub struct RestWarehouse {
     default_namespace: Namespace,
     catalog_alias: Option<String>,
     auth: RestCatalogAuth,
-    cached_oauth_token: Arc<Mutex<Option<String>>>,
+    cached_oauth_token: Arc<Mutex<Option<CachedOAuthToken>>>,
     http: Client,
     last_runs: Arc<Mutex<BTreeMap<String, LastRun>>>,
 }
@@ -183,6 +190,8 @@ struct RestConfigResponse {
 #[derive(Debug, Deserialize)]
 struct OAuthTokenResponse {
     access_token: String,
+    #[serde(default)]
+    expires_in: Option<u64>,
 }
 
 impl RestWarehouse {
@@ -260,6 +269,13 @@ impl RestWarehouse {
         )
     }
 
+    fn clear_cached_oauth_token(&self) {
+        *self
+            .cached_oauth_token
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+    }
+
     fn resolve_bearer_token(&self) -> Result<Option<String>> {
         match &self.auth {
             RestCatalogAuth::None => Ok(None),
@@ -274,13 +290,18 @@ impl RestWarehouse {
                 audience,
                 scope,
             } => {
-                if let Some(existing) = self
-                    .cached_oauth_token
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .clone()
                 {
-                    return Ok(Some(existing));
+                    let guard = self
+                        .cached_oauth_token
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    if let Some(cached) = guard.as_ref()
+                        && cached
+                            .refresh_at
+                            .is_none_or(|deadline| Instant::now() < deadline)
+                    {
+                        return Ok(Some(cached.token.clone()));
+                    }
                 }
                 let mut form: Vec<(&str, &str)> = vec![
                     ("grant_type", "client_credentials"),
@@ -325,13 +346,50 @@ impl RestWarehouse {
                     !parsed.access_token.is_empty(),
                     FlockError::new("OAuth2 token endpoint returned empty access_token")
                 );
+                let refresh_at = parsed.expires_in.map(|secs| {
+                    let skew = secs.min(120) / 2;
+                    let ttl = Duration::from_secs(secs.saturating_sub(skew));
+                    Instant::now().checked_add(ttl).unwrap_or_else(Instant::now)
+                });
                 *self
                     .cached_oauth_token
                     .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner) =
-                    Some(parsed.access_token.clone());
+                    .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(CachedOAuthToken {
+                    token: parsed.access_token.clone(),
+                    refresh_at,
+                });
                 Ok(Some(parsed.access_token))
             }
+        }
+    }
+
+    fn send_get_with_oauth_retry(
+        &self,
+        url: &str,
+        error_ctx: &str,
+    ) -> Result<reqwest::blocking::Response> {
+        let mut attempt = 0u8;
+        loop {
+            let mut req = self.http.get(url);
+            if let Some(tok) = self.resolve_bearer_token()? {
+                let mut val = HeaderValue::from_str(&format!("Bearer {tok}"))
+                    .or_raise(|| FlockError::new("invalid REST bearer token header"))?;
+                val.set_sensitive(true);
+                req = req.header(AUTHORIZATION, val);
+            }
+            let resp = req
+                .send()
+                .or_raise(|| FlockError::new(error_ctx.to_owned()))?;
+            if resp.status() == StatusCode::UNAUTHORIZED
+                && matches!(self.auth, RestCatalogAuth::OAuth2 { .. })
+            {
+                self.clear_cached_oauth_token();
+                if attempt == 0 {
+                    attempt = 1;
+                    continue;
+                }
+            }
+            return Ok(resp);
         }
     }
 
@@ -344,16 +402,10 @@ impl RestWarehouse {
             config_url.push_str("?warehouse=");
             config_url.push_str(&encode_segment(wh));
         }
-        let mut req = self.http.get(&config_url);
-        if let Some(tok) = self.resolve_bearer_token()? {
-            let mut val = HeaderValue::from_str(&format!("Bearer {tok}"))
-                .or_raise(|| FlockError::new("invalid REST bearer token header"))?;
-            val.set_sensitive(true);
-            req = req.header(AUTHORIZATION, val);
-        }
-        let resp = req.send().or_raise(|| {
-            FlockError::new(format!("fetching iceberg_rest config from `{config_url}`"))
-        })?;
+        let resp = self.send_get_with_oauth_retry(
+            &config_url,
+            &format!("fetching iceberg_rest config from `{config_url}`"),
+        )?;
         let discovered = if resp.status().is_success() {
             let raw = resp
                 .bytes()
@@ -396,18 +448,10 @@ impl RestWarehouse {
             "{root}/namespaces/{ns_encoded}/tables/{}",
             encode_segment(&ident.name)
         );
-        let mut req = self.http.get(&url);
-        if let Some(tok) = self.resolve_bearer_token()? {
-            let mut val = HeaderValue::from_str(&format!("Bearer {tok}"))
-                .or_raise(|| FlockError::new("invalid REST bearer token header"))?;
-            val.set_sensitive(true);
-            req = req.header(AUTHORIZATION, val);
-        }
-        let resp = req.send().or_raise(|| {
-            FlockError::new(format!(
-                "loading iceberg_rest table `{table}` ({ident}) from `{url}`"
-            ))
-        })?;
+        let resp = self.send_get_with_oauth_retry(
+            &url,
+            &format!("loading iceberg_rest table `{table}` ({ident}) from `{url}`"),
+        )?;
         if resp.status() == StatusCode::NOT_FOUND {
             return Ok(None);
         }
@@ -555,13 +599,20 @@ impl RestWarehouse {
         let dummy_ident = TableIdent::new(self.default_namespace.clone(), "_views")
             .map_err(|e| FlockError::new(format!("building view catalog ident: {e}")))?;
         let rest = self.rest_catalog_for(&dummy_ident, "rest://views")?;
-        crate::s3_cas::publish(
+        let res = crate::s3_cas::publish(
             &rest,
             self.catalog_alias.as_deref(),
             |name| self.resolve_ident(name),
             views,
             executor,
-        )
+        );
+        if let Err(ref err) = res
+            && matches!(self.auth, RestCatalogAuth::OAuth2 { .. })
+            && format!("{err:?}").contains("401")
+        {
+            self.clear_cached_oauth_token();
+        }
+        res
     }
 
     /// Applies pause / resume / recompute control properties via REST catalog commit.
@@ -690,6 +741,11 @@ impl RestWarehouse {
         let rest = self.rest_catalog_for(&ident, &location)?;
         rest.compare_and_swap(Some(&meta_loc), &bytes)
             .map_err(|e| {
+                if matches!(self.auth, RestCatalogAuth::OAuth2 { .. })
+                    && format!("{e:#}").contains("401")
+                {
+                    self.clear_cached_oauth_token();
+                }
                 FlockError::new(format!(
                     "committing iceberg_rest properties for `{table}` ({ident}): {e:#}"
                 ))

@@ -600,7 +600,21 @@ bearer_token = "per-conn-tok"
     .expect("prod_with_tok should resolve");
     assert_eq!(prod2.bearer_token.as_deref(), Some("per-conn-tok"));
 
-    // 5. Explicit --token / --token-file overrides per-connection token and GOOSE_TOKEN.
+    // 5. Explicit --token / --token-file overrides per-connection token and GOOSE_TOKEN, and
+    //    uppercase URL schemes (`HTTPS://`, `HTTP://`) are recognized as direct endpoints.
+    let upper_scheme = resolve_flock_connection_with_env(
+        &FlockConnectionRequest {
+            explicit_connect: Some("HTTPS://upper.goose.internal:8443"),
+            explicit_token: Some("tok-upper"),
+            ..Default::default()
+        },
+        &env_map(&[]),
+    )?
+    .expect("uppercase HTTPS:// connect should resolve as direct URL");
+    assert_eq!(upper_scheme.endpoint, "HTTPS://upper.goose.internal:8443");
+    assert_eq!(upper_scheme.bearer_token.as_deref(), Some("tok-upper"));
+    assert_eq!(upper_scheme.connection_name, None);
+
     let with_cli_file = resolve_flock_connection_with_env(
         &FlockConnectionRequest {
             explicit_connect: Some("prod_with_tok"),
@@ -1493,5 +1507,145 @@ sigv4_region = "us-east-1"
     );
 
     assert!(gooseflow_flock::load_goosefile_spec_with_profile(&root_gf, Some("missing")).is_err());
+    Ok(())
+}
+
+#[test]
+fn rest_warehouse_refreshes_expired_and_401_revoked_oauth2_tokens() -> Result<()> {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+
+    let table_meta = json!({
+        "format-version": 2,
+        "table-uuid": "22222222-3333-4444-8555-666666666666",
+        "location": "s3://wh/public/orders",
+        "last-sequence-number": 1,
+        "last-updated-ms": 1_700_000_000_000i64,
+        "last-column-id": 1,
+        "current-schema-id": 0,
+        "schemas": [{"type": "struct", "schema-id": 0, "fields": [{"id": 1, "name": "id", "required": true, "type": "long"}]}],
+        "default-spec-id": 0,
+        "partition-specs": [{"spec-id": 0, "fields": []}],
+        "last-partition-id": 999,
+        "default-sort-order-id": 0,
+        "sort-orders": [{"order-id": 0, "fields": []}],
+        "properties": {"goose.managed_by": "gooseflow"},
+        "current-snapshot-id": 12,
+        "snapshots": [{
+            "snapshot-id": 12,
+            "sequence-number": 1,
+            "timestamp-ms": 1_700_000_000_000i64,
+            "manifest-list": "s3://wh/public/orders/metadata/snap-12.avro",
+            "summary": {"operation": "append"},
+            "schema-id": 0
+        }]
+    });
+    let table_resp = serde_json::to_string(&json!({
+        "metadata-location": "s3://wh/public/orders/metadata/v1.metadata.json",
+        "metadata": table_meta,
+    }))
+    .unwrap();
+
+    let seen_tokens = Arc::new(Mutex::new(Vec::<String>::new()));
+    let seen_srv = Arc::clone(&seen_tokens);
+    let server = thread::spawn(move || {
+        let mut oauth_issue = 0u32;
+        let mut table_gets = 0u32;
+        // Sequence:
+        // 1. POST /oauth/token -> tok-1 (expires_in: 0)
+        // 2. GET /v1/pfx/namespaces/public/tables/orders (Bearer tok-1) -> 200
+        // 3. POST /oauth/token -> tok-2 (expires_in: 3600)   [expired tok-1 refreshed!]
+        // 4. GET /v1/pfx/namespaces/public/tables/orders (Bearer tok-2) -> 200
+        // 5. GET /v1/pfx/namespaces/public/tables/orders (Bearer tok-2) -> 401 [revoked!]
+        // 6. POST /oauth/token -> tok-3 (expires_in: 3600)   [401 cleared cache!]
+        // 7. GET /v1/pfx/namespaces/public/tables/orders (Bearer tok-3) -> 200
+        for _ in 0..7 {
+            let (mut s, _) = listener.accept().unwrap();
+            let raw = read_http_from_stream(&mut s);
+            let first = raw.lines().next().unwrap_or("");
+            if first.starts_with("POST /oauth/token") {
+                oauth_issue += 1;
+                let (tok, exp) = match oauth_issue {
+                    1 => ("tok-1", 0u64),
+                    2 => ("tok-2", 3600u64),
+                    _ => ("tok-3", 3600u64),
+                };
+                let body = format!(r#"{{"access_token":"{tok}","expires_in":{exp}}}"#);
+                send_http(&mut s, "200 OK", &[], &body);
+            } else if first.starts_with("GET /v1/pfx/namespaces/public/tables/orders") {
+                table_gets += 1;
+                let auth_hdr = raw
+                    .lines()
+                    .find(|l| l.to_ascii_lowercase().starts_with("authorization:"))
+                    .map(|l| l.split_once(':').unwrap().1.trim().to_owned())
+                    .unwrap_or_default();
+                seen_srv.lock().unwrap().push(auth_hdr.clone());
+                if table_gets == 3 {
+                    // Simulate server-side early revocation of tok-2 -> 401 triggers refresh +
+                    // retry.
+                    send_http(&mut s, "401 Unauthorized", &[], r#"{"error":"revoked"}"#);
+                } else {
+                    send_http(&mut s, "200 OK", &[], &table_resp);
+                }
+            } else {
+                panic!("unexpected request: {first}");
+            }
+        }
+    });
+
+    let dir = tempfile::tempdir().unwrap();
+    let gf = dir.path().join("Goosefile.toml");
+    std::fs::write(
+        &gf,
+        format!(
+            r#"
+[defaults]
+catalog = "rest.public"
+
+[auth.oauth]
+type = "oauth2"
+token_url = "http://127.0.0.1:{port}/oauth/token"
+client_id = {{ literal = "cid" }}
+client_secret = {{ literal = "csec" }}
+
+[catalogs.rest]
+type = "iceberg_rest"
+uri = "http://127.0.0.1:{port}"
+prefix = "pfx"
+auth = "oauth"
+read_only = false
+"#,
+            port = addr.port()
+        ),
+    )
+    .unwrap();
+
+    let store = load_warehouse_store_from_goosefile(&gf)?;
+    // Call 1: fetches tok-1 (expires_in: 0).
+    assert_eq!(
+        store.load_table_metadata("rest.public.orders")?.unwrap()["current-snapshot-id"].as_i64(),
+        Some(12)
+    );
+    // Call 2: tok-1 is expired -> refreshes to tok-2 (expires_in: 3600).
+    assert_eq!(
+        store.load_table_metadata("rest.public.orders")?.unwrap()["current-snapshot-id"].as_i64(),
+        Some(12)
+    );
+    // Call 3: reuses cached tok-2 -> gets 401 -> clears cache, fetches tok-3, retries -> 200!
+    assert_eq!(
+        store.load_table_metadata("rest.public.orders")?.unwrap()["current-snapshot-id"].as_i64(),
+        Some(12)
+    );
+
+    server.join().unwrap();
+    assert_eq!(
+        *seen_tokens.lock().unwrap(),
+        vec![
+            "Bearer tok-1".to_owned(),
+            "Bearer tok-2".to_owned(),
+            "Bearer tok-2".to_owned(),
+            "Bearer tok-3".to_owned(),
+        ]
+    );
     Ok(())
 }

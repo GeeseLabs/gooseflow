@@ -34,6 +34,8 @@ use crate::cascade::SnapshotSummaryEntry;
 use crate::cascade::TableCatalogState;
 use crate::cascade::UpstreamTransition;
 use crate::cascade::format_root_cut;
+use crate::control_state::ControlStateStore;
+use crate::control_state::TableControlRecord;
 use crate::error::FlockError;
 use crate::error::OptionExt;
 use crate::error::Result;
@@ -796,16 +798,27 @@ enum WarehouseCatalogKind {
 #[derive(Clone, Debug)]
 pub enum WarehouseStore {
     Local(WarehouseLayout),
+    LocalWithControl(WarehouseLayout, Arc<ControlStateStore>),
     S3Cas(Arc<S3CasWarehouse>),
     Registry(Arc<CatalogRegistry>),
 }
 
 impl WarehouseStore {
+    /// Returns the underlying [`WarehouseLayout`] when backed by a local directory warehouse.
+    pub fn local_layout(&self) -> Option<&WarehouseLayout> {
+        match self {
+            Self::Local(layout) | Self::LocalWithControl(layout, _) => Some(layout),
+            Self::S3Cas(_) | Self::Registry(_) => None,
+        }
+    }
+
     /// Explicitly configured table names from warehouse configuration (`sources` and `tables`).
     pub fn configured_table_names(&self) -> Vec<String> {
         match self {
             Self::Registry(_) => Vec::new(),
-            Self::Local(layout) => layout.configured_paths.keys().cloned().collect(),
+            Self::Local(layout) | Self::LocalWithControl(layout, _) => {
+                layout.configured_paths.keys().cloned().collect()
+            }
             Self::S3Cas(s3) => s3.configured_table_names(),
         }
     }
@@ -814,7 +827,9 @@ impl WarehouseStore {
     pub fn is_explicitly_configured(&self, table: &str) -> bool {
         match self {
             Self::Registry(_) => false,
-            Self::Local(layout) => layout.configured_paths.contains_key(table),
+            Self::Local(layout) | Self::LocalWithControl(layout, _) => {
+                layout.configured_paths.contains_key(table)
+            }
             Self::S3Cas(s3) => s3.is_explicitly_configured(table),
         }
     }
@@ -822,16 +837,15 @@ impl WarehouseStore {
     /// Returns the local filesystem directory for `table` when backed by a local warehouse.
     pub fn local_table_dir(&self, table: &str) -> Option<PathBuf> {
         match self {
-            Self::Local(layout) => layout.table_dir(table),
-            Self::Registry(_) => None,
-            Self::S3Cas(_) => None,
+            Self::Local(layout) | Self::LocalWithControl(layout, _) => layout.table_dir(table),
+            Self::Registry(_) | Self::S3Cas(_) => None,
         }
     }
 
     /// Resolves the backing `S3CasWarehouse` for `table`, or `None` for local or REST catalogs.
     pub fn s3_cas_warehouse(&self, table: &str, write: bool) -> Result<Option<&S3CasWarehouse>> {
         match self {
-            Self::Local(_) => Ok(None),
+            Self::Local(_) | Self::LocalWithControl(_, _) => Ok(None),
             Self::S3Cas(s3) => Ok(Some(s3.as_ref())),
             Self::Registry(r) => Ok(r.route(table, write)?.as_s3_cas()),
         }
@@ -840,10 +854,12 @@ impl WarehouseStore {
     /// Reads the current committed Iceberg table metadata JSON for `table`, or `None` if absent.
     pub fn load_table_metadata(&self, table: &str) -> Result<Option<Value>> {
         match self {
-            Self::Local(layout) => match layout.table_dir(table) {
-                Some(dir) => load_local_iceberg_metadata(&dir),
-                None => Ok(None),
-            },
+            Self::Local(layout) | Self::LocalWithControl(layout, _) => {
+                match layout.table_dir(table) {
+                    Some(dir) => load_local_iceberg_metadata(&dir),
+                    None => Ok(None),
+                }
+            }
             Self::Registry(r) => r.route(table, false)?.load_table_metadata(table),
             Self::S3Cas(s3) => s3.load_table_metadata(table),
         }
@@ -852,10 +868,12 @@ impl WarehouseStore {
     /// Extracts active column names from `table`'s current Iceberg schema.
     pub fn schema_column_names(&self, table: &str) -> Result<Vec<String>> {
         match self {
-            Self::Local(layout) => match layout.table_dir(table) {
-                Some(dir) if dir.exists() => iceberg_schema_column_names(&dir),
-                _ => Ok(Vec::new()),
-            },
+            Self::Local(layout) | Self::LocalWithControl(layout, _) => {
+                match layout.table_dir(table) {
+                    Some(dir) if dir.exists() => iceberg_schema_column_names(&dir),
+                    _ => Ok(Vec::new()),
+                }
+            }
             Self::Registry(r) => r.route(table, false)?.schema_column_names(table),
             Self::S3Cas(s3) => s3.schema_column_names(table),
         }
@@ -892,7 +910,7 @@ impl WarehouseStore {
         upstream_table_uuids: &BTreeMap<String, String>,
     ) -> Result<()> {
         match self {
-            Self::Local(layout) => {
+            Self::Local(layout) | Self::LocalWithControl(layout, _) => {
                 if let Some(dir) = layout.table_dir(table) {
                     advance_iceberg_watermark_metadata_with_uuids(
                         &dir,
@@ -928,7 +946,7 @@ impl WarehouseStore {
     /// `gooseflow status` observes quality-blocked, failed, and succeeded runs across processes.
     pub fn persist_last_run(&self, table: &str, run: &crate::cascade::LastRun) -> Result<()> {
         match self {
-            Self::Local(layout) => {
+            Self::Local(layout) | Self::LocalWithControl(layout, _) => {
                 if let Some(dir) = layout.table_dir(table) {
                     std::fs::create_dir_all(&dir).or_raise(|| {
                         FlockError::new(format!("creating status directory {}", dir.display()))
@@ -954,7 +972,7 @@ impl WarehouseStore {
     /// Loads persisted per-table `LastRun` diagnostics from the warehouse, if present.
     pub fn load_last_run(&self, table: &str) -> Result<Option<crate::cascade::LastRun>> {
         match self {
-            Self::Local(layout) => {
+            Self::Local(layout) | Self::LocalWithControl(layout, _) => {
                 let Some(dir) = layout.table_dir(table) else {
                     return Ok(None);
                 };
@@ -986,6 +1004,76 @@ impl WarehouseStore {
         }
         Ok(())
     }
+
+    /// Attaches an explicit external [`ControlStateStore`] (`--state-uri` / `GOOSEFLOW_STATE_URI`)
+    /// to every backing warehouse in this store.
+    pub fn with_control_store(self, control_store: Arc<ControlStateStore>) -> Self {
+        match self {
+            Self::Local(layout) | Self::LocalWithControl(layout, _) => {
+                Self::LocalWithControl(layout, control_store)
+            }
+            Self::S3Cas(s3) => {
+                Self::S3Cas(Arc::new((*s3).clone().with_control_store(control_store)))
+            }
+            Self::Registry(reg) => {
+                Self::Registry(Arc::new((*reg).clone().with_control_store(control_store)))
+            }
+        }
+    }
+
+    /// Loads external operator control state (`pause`, `resume`, `recompute`) for `table`, if any.
+    pub fn load_control(&self, table: &str) -> Result<Option<TableControlRecord>> {
+        match self {
+            Self::Local(layout) => layout.load_control_with(table, None),
+            Self::LocalWithControl(layout, cs) => layout.load_control_with(table, Some(cs)),
+            Self::S3Cas(s3) => s3.load_control(table),
+            Self::Registry(r) => r.route(table, false)?.load_control(table),
+        }
+    }
+
+    /// Applies `pause`, `resume`, or `recompute` to external CAS control records with
+    /// ZERO mutations to business data table `metadata.json`.
+    pub fn control(&self, table: &str, op: &str, reason: Option<&str>) -> Result<()> {
+        match self {
+            Self::Local(layout) => layout.control_with(table, op, reason, None),
+            Self::LocalWithControl(layout, cs) => layout.control_with(table, op, reason, Some(cs)),
+            Self::S3Cas(s3) => s3.control(table, op, reason),
+            Self::Registry(r) => r.route(table, true)?.control(table, op, reason),
+        }
+    }
+
+    /// Atomically clears a fulfilled `recompute` control record for `table` after wave commit.
+    pub fn clear_recompute(&self, table: &str, fulfilled_snapshot_id: Option<i64>) -> Result<bool> {
+        match self {
+            Self::Local(layout) => layout.clear_recompute_with(table, fulfilled_snapshot_id, None),
+            Self::LocalWithControl(layout, cs) => {
+                layout.clear_recompute_with(table, fulfilled_snapshot_id, Some(cs))
+            }
+            Self::S3Cas(s3) => s3.clear_recompute(table, fulfilled_snapshot_id),
+            Self::Registry(r) => r
+                .route(table, true)?
+                .clear_recompute(table, fulfilled_snapshot_id),
+        }
+    }
+
+    /// Loads the complete [`TableCatalogState`] for `table`, combining committed Iceberg
+    /// `TableMetadata` (including read-only legacy property fallbacks), persisted `LastRun`
+    /// diagnostics, and any external [`TableControlRecord`] override.
+    pub fn load_table_catalog_state(&self, table: &str) -> Result<Option<TableCatalogState>> {
+        let mut entry = self
+            .load_table_metadata(table)?
+            .map(|meta| catalog_state_from_iceberg_metadata(&meta));
+        if let Some(run) = self.load_last_run(table)? {
+            entry
+                .get_or_insert_with(TableCatalogState::default)
+                .last_run = Some(run);
+        }
+        if let Some(ctrl) = self.load_control(table)? {
+            let tbl = entry.get_or_insert_with(TableCatalogState::default);
+            ctrl.apply_to(tbl);
+        }
+        Ok(entry)
+    }
 }
 
 /// Resolved local Iceberg warehouse table directory layout parsed from `Goosefile.toml`
@@ -1000,6 +1088,95 @@ pub struct WarehouseLayout {
 }
 
 impl WarehouseLayout {
+    pub fn control_state_store(
+        &self,
+        override_store: Option<&Arc<ControlStateStore>>,
+    ) -> Result<Option<ControlStateStore>> {
+        if let Some(cs) = override_store {
+            return Ok(Some((**cs).clone()));
+        }
+        let Some(root) = &self.warehouse_root else {
+            return Ok(None);
+        };
+        Ok(Some(ControlStateStore::local_dir(
+            &root.join("_gooseflow"),
+        )?))
+    }
+
+    pub fn load_control_with(
+        &self,
+        table: &str,
+        override_store: Option<&Arc<ControlStateStore>>,
+    ) -> Result<Option<TableControlRecord>> {
+        let Some(store) = self.control_state_store(override_store)? else {
+            return Ok(None);
+        };
+        store.load(table.trim())
+    }
+
+    pub fn clear_recompute_with(
+        &self,
+        table: &str,
+        fulfilled_snapshot_id: Option<i64>,
+        override_store: Option<&Arc<ControlStateStore>>,
+    ) -> Result<bool> {
+        let Some(store) = self.control_state_store(override_store)? else {
+            return Ok(false);
+        };
+        store.clear_recompute(table.trim(), fulfilled_snapshot_id)
+    }
+
+    pub fn control_with(
+        &self,
+        table: &str,
+        op: &str,
+        reason: Option<&str>,
+        override_store: Option<&Arc<ControlStateStore>>,
+    ) -> Result<()> {
+        let store = self.control_state_store(override_store)?.ok_or_raise(|| {
+            FlockError::new(
+                "local warehouse has no root directory or --state-uri for control state",
+            )
+        })?;
+        let (snap, legacy_seed, has_legacy) = match self
+            .table_dir(table)
+            .map(|dir| load_local_iceberg_metadata(&dir))
+            .transpose()?
+            .flatten()
+        {
+            Some(metadata) => {
+                let validated = goose_iceberg_spec::TableMetadata::validate(metadata.clone())
+                    .map_err(|e| {
+                        FlockError::new(format!("validating metadata for `{table}`: {e:#}"))
+                    })?;
+                let origin = goose_iceberg_catalog::WriteOrigin::managed(
+                    goose_iceberg_catalog::MANAGED_BY_GOOSEFLOW,
+                );
+                goose_iceberg_catalog::check_managed_write(
+                    table,
+                    &goose_iceberg_catalog::table_properties(&validated),
+                    &origin,
+                )
+                .map_err(|e| FlockError::new(format!("checking ownership of `{table}`: {e}")))?;
+                let cur_snap = metadata["current-snapshot-id"]
+                    .as_i64()
+                    .unwrap_or_default()
+                    .max(0);
+                let (seed, has_legacy_props) = TableControlRecord::from_legacy_metadata(&metadata);
+                (cur_snap, seed, has_legacy_props)
+            }
+            None => (0, None, false),
+        };
+        store.apply_op(
+            table.trim(),
+            op,
+            reason,
+            snap,
+            legacy_seed.as_ref(),
+            has_legacy,
+        )?;
+        Ok(())
+    }
     pub fn table_dir(&self, table: &str) -> Option<PathBuf> {
         if let Some(p) = self.configured_paths.get(table) {
             return Some(p.clone());
@@ -1049,12 +1226,12 @@ pub use goose_iceberg_workspace::WorkspaceDefaults as GoosefileDefaults;
 pub use goose_iceberg_workspace::WorkspaceSpec as GoosefileSpec;
 pub use goose_iceberg_workspace::non_empty_env;
 
-fn is_remote_uri(uri: &str) -> bool {
+pub(crate) fn is_remote_uri(uri: &str) -> bool {
     let lower = uri.trim().to_ascii_lowercase();
     lower.contains("://") && !lower.starts_with("file://")
 }
 
-fn resolve_local_uri(uri: &str, base_dir: &Path) -> PathBuf {
+pub(crate) fn resolve_local_uri(uri: &str, base_dir: &Path) -> PathBuf {
     let trimmed = uri.trim();
     let stripped = trimmed
         .strip_prefix("file://")
@@ -1316,6 +1493,105 @@ fn select_goosefile_warehouse_catalog(
     }
 }
 
+pub(crate) fn resolve_s3_auth_spec_with_env(
+    warehouse_uri: &str,
+    alias: Option<&str>,
+    default_ns: &str,
+    auth_name: &str,
+    auth_spec: &GoosefileAuthSpec,
+    base_dir: &Path,
+    env_lookup: &impl Fn(&str) -> Option<String>,
+) -> Result<(S3CasCatalogConfig, Option<S3CasStaticCredentials>)> {
+    let mut cfg = S3CasCatalogConfig {
+        warehouse: warehouse_uri.trim().to_owned(),
+        namespace: default_ns.to_owned(),
+        catalog_alias: alias.map(str::to_owned),
+        endpoint: None,
+        region: None,
+        path_style: None,
+        access_key_env: None,
+        secret_key_env: None,
+        session_token_env: None,
+    };
+    let mut static_creds: Option<S3CasStaticCredentials> = None;
+    match auth_spec {
+        GoosefileAuthSpec::S3 {
+            region,
+            endpoint,
+            url_style,
+            access_key_id,
+            secret_access_key,
+            session_token,
+            ..
+        } => {
+            cfg.region = region.clone();
+            cfg.endpoint = endpoint.clone();
+            cfg.path_style = parse_url_style(url_style.as_deref(), auth_name)?;
+
+            let ak = resolve_secret_with_env(
+                access_key_id,
+                base_dir,
+                &format!("`[auth.{auth_name}].access_key_id`"),
+                env_lookup,
+            )?;
+            let sk = resolve_secret_with_env(
+                secret_access_key,
+                base_dir,
+                &format!("`[auth.{auth_name}].secret_access_key`"),
+                env_lookup,
+            )?;
+            let st = session_token
+                .as_ref()
+                .map(|v| {
+                    resolve_secret_with_env(
+                        v,
+                        base_dir,
+                        &format!("`[auth.{auth_name}].session_token`"),
+                        env_lookup,
+                    )
+                })
+                .transpose()?;
+
+            static_creds = Some(S3CasStaticCredentials {
+                access_key_id: Some(ak),
+                secret_access_key: Some(sk),
+                session_token: st,
+            });
+        }
+        GoosefileAuthSpec::AwsChain {
+            region, endpoint, ..
+        } => {
+            cfg.region = region.clone();
+            cfg.endpoint = endpoint.clone();
+        }
+        other => {
+            let cat_label = alias.unwrap_or("state");
+            bail!(FlockError::new(format!(
+                "Goosefile catalog `{cat_label}` (`iceberg-s3`) requires `s3` or `aws_chain` auth, got `{}` in `[auth.{auth_name}]`",
+                other.kind()
+            )));
+        }
+    }
+    Ok((cfg, static_creds))
+}
+
+pub(crate) fn resolve_s3_auth_spec(
+    warehouse_uri: &str,
+    auth_name: &str,
+    auth_spec: &GoosefileAuthSpec,
+    base_dir: &Path,
+) -> Result<(S3CasCatalogConfig, Option<S3CasStaticCredentials>)> {
+    resolve_s3_auth_spec_with_env(
+        warehouse_uri,
+        None,
+        "default",
+        auth_name,
+        auth_spec,
+        base_dir,
+        &|k| std::env::var(k).ok(),
+    )
+}
+
 /// Resolves an `iceberg-s3` (`s3://`) catalog and its referenced `[auth.*]` entry from a
 /// parsed [`GoosefileSpec`] into [`S3CasCatalogConfig`] and optional static
 /// credentials, using a caller-provided environment lookup for deterministic tests.
@@ -1334,85 +1610,38 @@ pub fn resolve_goosefile_s3_config_with_env(
         return Ok(None);
     }
 
-    let mut cfg = S3CasCatalogConfig {
-        warehouse: uri.trim().to_owned(),
-        namespace: default_ns,
-        catalog_alias: Some(alias.to_owned()),
-        endpoint: None,
-        region: None,
-        path_style: None,
-        access_key_env: None,
-        secret_key_env: None,
-        session_token_env: None,
-    };
-    let mut static_creds: Option<S3CasStaticCredentials> = None;
-
     if let Some(auth_name) = cat.auth().map(str::trim).filter(|s| !s.is_empty()) {
         let auth_spec = spec.auth.get(auth_name).ok_or_raise(|| {
             FlockError::new(format!(
                 "Goosefile catalog `{alias}` references unknown auth `{auth_name}`"
             ))
         })?;
-        match auth_spec {
-            GoosefileAuthSpec::S3 {
-                region,
-                endpoint,
-                url_style,
-                access_key_id,
-                secret_access_key,
-                session_token,
-                ..
-            } => {
-                cfg.region = region.clone();
-                cfg.endpoint = endpoint.clone();
-                cfg.path_style = parse_url_style(url_style.as_deref(), auth_name)?;
-
-                let ak = resolve_secret_with_env(
-                    access_key_id,
-                    base_dir,
-                    &format!("`[auth.{auth_name}].access_key_id`"),
-                    env_lookup,
-                )?;
-                let sk = resolve_secret_with_env(
-                    secret_access_key,
-                    base_dir,
-                    &format!("`[auth.{auth_name}].secret_access_key`"),
-                    env_lookup,
-                )?;
-                let st = session_token
-                    .as_ref()
-                    .map(|v| {
-                        resolve_secret_with_env(
-                            v,
-                            base_dir,
-                            &format!("`[auth.{auth_name}].session_token`"),
-                            env_lookup,
-                        )
-                    })
-                    .transpose()?;
-
-                static_creds = Some(S3CasStaticCredentials {
-                    access_key_id: Some(ak),
-                    secret_access_key: Some(sk),
-                    session_token: st,
-                });
-            }
-            GoosefileAuthSpec::AwsChain {
-                region, endpoint, ..
-            } => {
-                cfg.region = region.clone();
-                cfg.endpoint = endpoint.clone();
-            }
-            other => {
-                bail!(FlockError::new(format!(
-                    "Goosefile catalog `{alias}` (`iceberg-s3`) requires `s3` or `aws_chain` auth, got `{}` in `[auth.{auth_name}]`",
-                    other.kind()
-                )));
-            }
-        }
+        let (cfg, static_creds) = resolve_s3_auth_spec_with_env(
+            uri,
+            Some(alias),
+            &default_ns,
+            auth_name,
+            auth_spec,
+            base_dir,
+            env_lookup,
+        )?;
+        return Ok(Some((cfg, static_creds)));
     }
 
-    Ok(Some((cfg, static_creds)))
+    Ok(Some((
+        S3CasCatalogConfig {
+            warehouse: uri.trim().to_owned(),
+            namespace: default_ns,
+            catalog_alias: Some(alias.to_owned()),
+            endpoint: None,
+            region: None,
+            path_style: None,
+            access_key_env: None,
+            secret_key_env: None,
+            session_token_env: None,
+        },
+        None,
+    )))
 }
 
 /// Resolves an `iceberg-s3` catalog and its referenced `[auth.*]` entry from a
@@ -2097,7 +2326,7 @@ pub fn load_warehouse_store(cfg_path: &Path) -> Result<WarehouseStore> {
 /// Parses a local warehouse JSON manifest into resolved filesystem paths.
 pub fn load_warehouse_layout(cfg_path: &Path) -> Result<WarehouseLayout> {
     match load_warehouse_store(cfg_path)? {
-        WarehouseStore::Local(layout) => Ok(layout),
+        WarehouseStore::Local(layout) | WarehouseStore::LocalWithControl(layout, _) => Ok(layout),
         WarehouseStore::Registry(_) | WarehouseStore::S3Cas(_) => bail!(FlockError::new(format!(
             "warehouse {} uses `iceberg-s3` catalog; use `load_warehouse_store` instead of local-only `load_warehouse_layout`",
             cfg_path.display()
@@ -2483,11 +2712,8 @@ pub fn load_warehouse_catalog_state(
     let store = load_warehouse_store(cfg_path)?;
     let mut out = BTreeMap::new();
     for table_name in candidate_tables {
-        if let Some(meta) = store.load_table_metadata(table_name)? {
-            out.insert(
-                table_name.clone(),
-                catalog_state_from_iceberg_metadata(&meta),
-            );
+        if let Some(tbl) = store.load_table_catalog_state(table_name)? {
+            out.insert(table_name.clone(), tbl);
         }
     }
     Ok(out)
@@ -2687,10 +2913,31 @@ impl CatalogBackend {
         }
     }
 
+    pub fn with_control_store(self, store: Arc<ControlStateStore>) -> Self {
+        match self {
+            Self::S3Cas(wh) => Self::S3Cas(wh.with_control_store(store)),
+            Self::Rest(wh) => Self::Rest(wh.with_control_store(store)),
+        }
+    }
+
+    pub fn load_control(&self, table: &str) -> Result<Option<TableControlRecord>> {
+        match self {
+            Self::S3Cas(wh) => wh.load_control(table),
+            Self::Rest(wh) => wh.load_control(table),
+        }
+    }
+
     pub fn control(&self, table: &str, op: &str, reason: Option<&str>) -> Result<()> {
         match self {
             Self::S3Cas(wh) => wh.control(table, op, reason),
             Self::Rest(wh) => wh.control(table, op, reason),
+        }
+    }
+
+    pub fn clear_recompute(&self, table: &str, fulfilled_snapshot_id: Option<i64>) -> Result<bool> {
+        match self {
+            Self::S3Cas(wh) => wh.clear_recompute(table, fulfilled_snapshot_id),
+            Self::Rest(wh) => wh.clear_recompute(table, fulfilled_snapshot_id),
         }
     }
 
@@ -2702,12 +2949,22 @@ impl CatalogBackend {
     }
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct CatalogRegistry {
     catalogs: BTreeMap<String, (CatalogBackend, bool)>,
     default_alias: Option<String>,
 }
 impl CatalogRegistry {
+    pub fn with_control_store(mut self, store: Arc<ControlStateStore>) -> Self {
+        self.catalogs = self
+            .catalogs
+            .into_iter()
+            .map(|(alias, (backend, ro))| {
+                (alias, (backend.with_control_store(Arc::clone(&store)), ro))
+            })
+            .collect();
+        self
+    }
     pub fn open(spec: &GoosefileSpec, base: &Path) -> Result<Self> {
         let mut catalogs = BTreeMap::new();
         for (alias, c) in &spec.catalogs {

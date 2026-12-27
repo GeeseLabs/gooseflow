@@ -303,8 +303,14 @@ bearer_token = "tok-from-explicit"
     // Host-bound local Goosefile must NOT be forwarded in per-request `workspace` JSON.
     assert!(reqs[0].contains("gf:lake.default.orders_dt:base=0:cut="));
     assert!(reqs[0].contains("USING ICEBERG WITH ('expected_snapshot_id' = 'null'"));
-    assert!(!reqs[0].contains("gooseflow.recompute_after_snapshot' = NULL"));
-    assert!(reqs[1].contains("gooseflow.recompute_after_snapshot' = NULL"));
+    assert!(!reqs[0].contains("gooseflow.recompute_after_snapshot"));
+    assert!(!reqs[1].contains("gooseflow.recompute_after_snapshot"));
+    assert!(
+        !wh_dir
+            .join("_gooseflow/control/lake.default.orders_dt.json")
+            .exists(),
+        "fulfilled recompute must clear external control record without mutating SQL properties"
+    );
     assert!(reqs[1].contains("expected_snapshot_id' = '5001"));
     assert!(reqs[1].contains("lake.default.orders=1002"));
     for raw_req in reqs.iter() {

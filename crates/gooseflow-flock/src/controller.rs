@@ -468,7 +468,8 @@ impl<E: FlockExecutor> FlockController<E> {
                 outcomes
             } else if let Some(WarehouseStore::S3Cas(wh)) = &self.warehouse {
                 wh.publish_views(&views_to_publish, &self.orchestrator.executor)?
-            } else if let Some(WarehouseStore::Local(layout)) = &self.warehouse
+            } else if let Some(wh) = &self.warehouse
+                && let Some(layout) = wh.local_layout()
                 && let Some(root) = &layout.warehouse_root
             {
                 crate::s3_cas::publish_local(
@@ -622,16 +623,28 @@ impl<E: FlockExecutor> FlockController<E> {
                 );
                 state.force_full_recompute = false;
                 state.query_hash = Some(ctx.wave.query_hash.clone());
-                if let Some(wh) = self.warehouse.as_ref()
-                    && let Ok(Some(meta)) = wh.load_table_metadata(table)
-                {
-                    let live = crate::loader::catalog_state_from_iceberg_metadata(&meta);
-                    if live.current_snapshot_id == Some(snap_id) {
-                        state.table_uuid = live.table_uuid;
-                        state.schema_columns = live.schema_columns;
-                        state.active_fields = live.active_fields;
-                        state.schema_id = live.schema_id;
-                        state.has_float_columns = live.has_float_columns;
+                if let Some(wh) = self.warehouse.as_ref() {
+                    if let Ok(Some(meta)) = wh.load_table_metadata(table) {
+                        let live = crate::loader::catalog_state_from_iceberg_metadata(&meta);
+                        if live.current_snapshot_id == Some(snap_id) {
+                            state.table_uuid = live.table_uuid;
+                            state.schema_columns = live.schema_columns;
+                            state.active_fields = live.active_fields;
+                            state.schema_id = live.schema_id;
+                            state.has_float_columns = live.has_float_columns;
+                        }
+                    }
+                    if ctx.wave.recompute_from.is_some()
+                        || matches!(
+                            ctx.run.mode,
+                            CascadeMode::Full | CascadeMode::AffectedPartitions
+                        )
+                    {
+                        let fulfilled = ctx
+                            .wave
+                            .recompute_from
+                            .or(Some(ctx.wave.target_prev_snapshot_id.unwrap_or(0)));
+                        wh.clear_recompute(table, fulfilled)?;
                     }
                 }
                 on_wave_committed(catalog)?;

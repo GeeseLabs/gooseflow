@@ -861,3 +861,386 @@ fn validate_mixed_models_across_files() -> gooseflow_flock::Result<()> {
     assert!(gooseflow_cli::flock_cmd::run_flock_cli("validate", &args).is_err());
     Ok(())
 }
+
+#[test]
+fn external_control_state_zero_metadata_churn_state_uri_recompute_clear_and_legacy_fallback()
+-> gooseflow_flock::Result<()> {
+    use std::net::TcpListener;
+    use std::process::Command;
+    use std::sync::Arc;
+    use std::sync::Mutex;
+    use std::thread;
+
+    use goose_iceberg_catalog::WriteOrigin;
+    use goose_iceberg_catalog::s3_cas::Namespace;
+    use goose_iceberg_catalog::s3_cas::TableIdent;
+    use goose_iceberg_spec::TableMetadata;
+    use gooseflow_cli::flock_cmd::run_flock_cli;
+    use gooseflow_flock::S3CasWarehouse;
+    use gooseflow_flock::control_record_key;
+    use gooseflow_flock::encode_control_table_name;
+    use serde_json::Value;
+    use serde_json::json;
+
+    // 1. Bijective percent-encoding and negative URI / table-name guards.
+    assert!(encode_control_table_name("   ").is_err());
+    assert!(control_record_key("  ", "lake.default.a").is_err());
+    assert_ne!(
+        encode_control_table_name("lake.ns.a b")?,
+        encode_control_table_name("lake.ns.a%20b")?
+    );
+    let escaped = encode_control_table_name(".hidden/ns..tbl%1")?;
+    assert!(!escaped.starts_with('.') && !escaped.contains('/'));
+    assert_eq!(
+        control_record_key("s3://bucket/wh/_gooseflow/", "lake.my ns/orders")?,
+        "s3://bucket/wh/_gooseflow/control/lake.my%20ns%2Forders.json"
+    );
+
+    let dir = tempfile::tempdir().unwrap();
+    let raw_dir = dir.path().join("raw");
+    let curated_dir = dir.path().join("curated");
+    let gf = dir.path().join("Goosefile.toml");
+    std::fs::write(
+        &gf,
+        "[defaults]\ncatalog = 'curated.default'\n\
+         [catalogs.raw]\ntype = 'iceberg'\nuri = 'raw'\nread_only = true\n\
+         [catalogs.curated]\ntype = 'iceberg'\nuri = 'curated'\nread_only = false\n",
+    )
+    .unwrap();
+    let sql = dir.path().join("models.sql");
+    std::fs::write(
+        &sql,
+        "CREATE FLOW TABLE a FRESHNESS = '60 seconds' AS SELECT id, amt, uid FROM raw.default.src;\n\
+         CREATE FLOW TABLE b FRESHNESS = '60 seconds' AS SELECT id, amt, uid FROM a;\n",
+    )
+    .unwrap();
+
+    common::seed(&raw_dir, "src", 10, None);
+    common::seed(&curated_dir, "a", 20, None);
+    common::seed(&curated_dir, "b", 30, None);
+
+    let wh = S3CasWarehouse::local(&curated_dir, "curated", "default")?;
+    let ident_a = TableIdent::new(Namespace::single("default").unwrap(), "a").unwrap();
+    let ident_b = TableIdent::new(Namespace::single("default").unwrap(), "b").unwrap();
+
+    let count_metadata_files = |ident: &TableIdent| -> usize {
+        let loc = wh.catalog().default_table_location(ident).unwrap();
+        wh.catalog()
+            .store()
+            .list_prefix(&format!("{}/metadata/", loc.trim_end_matches('/')))
+            .unwrap()
+            .into_iter()
+            .filter(|k| k.ends_with(".metadata.json"))
+            .count()
+    };
+
+    let a_before = wh.catalog().load_table(&ident_a).unwrap();
+    let b_before = wh.catalog().load_table(&ident_b).unwrap();
+    let a_meta_files_before = count_metadata_files(&ident_a);
+    let b_meta_files_before = count_metadata_files(&ident_b);
+
+    // Reject empty or unsupported `--state-uri` schemes fail-closed.
+    for bad_uri in ["", "   ", "http://127.0.0.1:9999/state"] {
+        assert!(
+            run_flock_cli(
+                "pause",
+                &[
+                    sql.to_str().unwrap().into(),
+                    "a".into(),
+                    "--workspace".into(),
+                    gf.to_str().unwrap().into(),
+                    format!("--state-uri={bad_uri}"),
+                ],
+            )
+            .is_err(),
+            "expected error for bad --state-uri `{bad_uri}`"
+        );
+    }
+
+    // 2. Default `<warehouse>/_gooseflow/control/<percent-encoded-table>.json`: `pause`, `recompute
+    //    --cascade`, and `resume` perform ZERO mutations to `metadata.json`!
+    let run_op = |op: &str, extra: &[&str]| -> gooseflow_flock::Result<Value> {
+        let mut args = vec![sql.to_str().unwrap().to_owned()];
+        args.extend(extra.iter().map(|s| (*s).to_owned()));
+        args.push("--workspace".into());
+        args.push(gf.to_str().unwrap().to_owned());
+        run_flock_cli(op, &args)
+    };
+
+    run_op("pause", &["a", "--reason", "schema freeze"])?;
+    let default_ctrl_a = curated_dir.join("_gooseflow/control/curated.default.a.json");
+    let default_ctrl_b = curated_dir.join("_gooseflow/control/curated.default.b.json");
+    assert!(default_ctrl_a.is_file());
+
+    run_op("recompute", &["a", "--cascade"])?;
+    assert!(default_ctrl_a.is_file() && default_ctrl_b.is_file());
+
+    let st_paused = run_op("status", &[])?;
+    assert_eq!(st_paused["tables"]["curated.default.a"]["paused"], true);
+    assert_eq!(
+        st_paused["tables"]["curated.default.a"]["pause_reason"],
+        "schema freeze"
+    );
+    assert_eq!(
+        st_paused["tables"]["curated.default.a"]["force_full_recompute"],
+        true
+    );
+    assert_eq!(
+        st_paused["tables"]["curated.default.b"]["blocker"],
+        "upstream_paused"
+    );
+    assert_eq!(
+        st_paused["tables"]["curated.default.b"]["force_full_recompute"],
+        true
+    );
+
+    run_op("resume", &["a"])?;
+    // `a` still has `recompute_after_snapshot: 20`, so its external record remains until fulfilled;
+    // `pause` + `resume` on `b` after clearing recompute deletes a clean record.
+    let st_resumed = run_op("status", &[])?;
+    assert_eq!(st_resumed["tables"]["curated.default.a"]["paused"], false);
+    assert!(st_resumed["tables"]["curated.default.a"]["pause_reason"].is_null());
+    assert_eq!(
+        st_resumed["tables"]["curated.default.a"]["force_full_recompute"],
+        true
+    );
+
+    // Assert ZERO metadata version, ETag, or `vNNNN.metadata.json` churn on business tables!
+    let a_after_ops = wh.catalog().load_table(&ident_a).unwrap();
+    let b_after_ops = wh.catalog().load_table(&ident_b).unwrap();
+    assert_eq!(
+        a_after_ops.pointer.metadata_version,
+        a_before.pointer.metadata_version
+    );
+    assert_eq!(a_after_ops.etag, a_before.etag);
+    assert_eq!(a_after_ops.metadata.json(), a_before.metadata.json());
+    assert_eq!(count_metadata_files(&ident_a), a_meta_files_before);
+    assert_eq!(
+        b_after_ops.pointer.metadata_version,
+        b_before.pointer.metadata_version
+    );
+    assert_eq!(b_after_ops.etag, b_before.etag);
+    assert_eq!(count_metadata_files(&ident_b), b_meta_files_before);
+
+    // 3. Fulfilling `recompute` via wave execution clears external control records with ZERO
+    //    `gooseflow.recompute_after_snapshot` SQL property mutations, while keeping 1-phase
+    //    snapshot summary lineage intact!
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let endpoint = format!("http://{}", listener.local_addr().unwrap());
+    let seen_sql = Arc::new(Mutex::new(Vec::<String>::new()));
+    let seen_srv = Arc::clone(&seen_sql);
+    let curated_srv = curated_dir.clone();
+    let server = thread::spawn(move || {
+        for (idx, (tbl, snap)) in [("a", 21i64), ("b", 31i64)].into_iter().enumerate() {
+            let (mut stream, _) = listener.accept().unwrap();
+            let std_req = {
+                use std::io::Read;
+                let mut raw = Vec::new();
+                let mut buf = [0u8; 4096];
+                let mut header_end = None;
+                let mut len = 0usize;
+                loop {
+                    if let Some(pos) = header_end
+                        && raw.len() >= pos + 4 + len
+                    {
+                        break;
+                    }
+                    let n = stream.read(&mut buf).unwrap();
+                    if n == 0 {
+                        break;
+                    }
+                    raw.extend_from_slice(&buf[..n]);
+                    if header_end.is_none()
+                        && let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n")
+                    {
+                        header_end = Some(pos);
+                        for line in std::str::from_utf8(&raw[..pos]).unwrap().lines().skip(1) {
+                            if let Some((k, v)) = line.split_once(':')
+                                && k.trim().eq_ignore_ascii_case("content-length")
+                            {
+                                len = v.trim().parse().unwrap();
+                            }
+                        }
+                    }
+                }
+                String::from_utf8(raw).unwrap()
+            };
+            let (_, body) = std_req.split_once("\r\n\r\n").unwrap();
+            let parsed: Value = serde_json::from_str(body).unwrap();
+            seen_srv
+                .lock()
+                .unwrap()
+                .push(parsed["sql"].as_str().unwrap().to_owned());
+            common::seed(&curated_srv, tbl, snap, Some(&std_req));
+            let target_dir = S3CasWarehouse::local(&curated_srv, "curated", "default")
+                .unwrap()
+                .catalog()
+                .default_table_location(
+                    &TableIdent::new(Namespace::single("default").unwrap(), tbl).unwrap(),
+                )
+                .unwrap();
+            let resp = serde_json::to_string(&json!({
+                "job_id": format!("job-{idx}"),
+                "state": "SUCCEEDED",
+                "total_rows": 10,
+                "wall_ms": 1.0,
+                "sink_summary": {
+                    "target_path": target_dir,
+                    "snapshot_id": snap,
+                    "rows_written": 10
+                }
+            }))
+            .unwrap();
+            use std::io::Write;
+            write!(
+                stream,
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{resp}",
+                resp.len()
+            )
+            .unwrap();
+            stream.flush().unwrap();
+        }
+    });
+
+    run_op("up", &["--endpoint", &endpoint])?;
+    server.join().unwrap();
+
+    assert!(
+        !default_ctrl_a.exists() && !default_ctrl_b.exists(),
+        "fulfilled recompute waves must clear external control records"
+    );
+    let sqls = seen_sql.lock().unwrap();
+    assert_eq!(sqls.len(), 2);
+    for sql_stmt in sqls.iter() {
+        assert!(
+            !sql_stmt.contains("recompute_after_snapshot"),
+            "publish SQL must not mutate table recompute properties: {sql_stmt}"
+        );
+        for required in [
+            "summary.gooseflow.upstream_watermarks",
+            "summary.gooseflow.root_cut",
+            "summary.gooseflow.query_hash",
+            "summary.gooseflow.refresh_mode",
+        ] {
+            assert!(
+                sql_stmt.contains(required),
+                "1-phase snapshot summary lineage missing `{required}` in: {sql_stmt}"
+            );
+        }
+    }
+
+    // 4. `--state-uri` and `GOOSEFLOW_STATE_URI` precedence and external isolation.
+    let env_state_dir = dir.path().join("env_state");
+    let flag_state_dir = dir.path().join("flag_state");
+    let run_bin = |sub: &str, cli_args: &[&str]| -> Value {
+        let out = Command::new(env!("CARGO_BIN_EXE_gooseflow"))
+            .env("GOOSEFLOW_STATE_URI", &env_state_dir)
+            .arg(sub)
+            .args(cli_args)
+            .args(["--workspace", gf.to_str().unwrap()])
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        serde_json::from_slice(&out.stdout).unwrap()
+    };
+    run_bin(
+        "pause",
+        &[sql.to_str().unwrap(), "a", "--reason", "env-uri"],
+    );
+    assert!(
+        env_state_dir
+            .join("control/curated.default.a.json")
+            .is_file()
+    );
+    assert!(!default_ctrl_a.exists());
+
+    // Explicit `--state-uri` overrides `GOOSEFLOW_STATE_URI`.
+    run_bin(
+        "pause",
+        &[
+            sql.to_str().unwrap(),
+            "a",
+            "--reason",
+            "flag-uri",
+            "--state-uri",
+            flag_state_dir.to_str().unwrap(),
+        ],
+    );
+    assert!(
+        flag_state_dir
+            .join("control/curated.default.a.json")
+            .is_file()
+    );
+    let st_flag = run_bin(
+        "status",
+        &[
+            sql.to_str().unwrap(),
+            "--state-uri",
+            flag_state_dir.to_str().unwrap(),
+        ],
+    );
+    assert_eq!(
+        st_flag["tables"]["curated.default.a"]["pause_reason"],
+        "flag-uri"
+    );
+    run_bin("resume", &[sql.to_str().unwrap(), "a"]);
+    assert!(
+        !env_state_dir
+            .join("control/curated.default.a.json")
+            .exists()
+    );
+
+    // 5. Rolling-upgrade legacy `TableMetadata.properties` read-only fallback + zero-mutation
+    //    resume.
+    let loaded_b = wh.catalog().load_table(&ident_b).unwrap();
+    let mut legacy_json = loaded_b.metadata.json().clone();
+    legacy_json["properties"]["gooseflow.paused"] = json!("true");
+    legacy_json["properties"]["gooseflow.pause_reason"] = json!("legacy-pre-upgrade");
+    legacy_json["properties"]["gooseflow.recompute_after_snapshot"] = json!("31");
+    let committed_legacy = wh
+        .catalog()
+        .commit_table_with_origin(
+            &ident_b,
+            &loaded_b.etag,
+            &TableMetadata::validate(legacy_json).unwrap(),
+            &WriteOrigin::managed("gooseflow"),
+        )
+        .unwrap();
+
+    // Without any external control record, legacy properties are read seamlessly.
+    let st_legacy = run_op("status", &[])?;
+    assert_eq!(st_legacy["tables"]["curated.default.b"]["paused"], true);
+    assert_eq!(
+        st_legacy["tables"]["curated.default.b"]["pause_reason"],
+        "legacy-pre-upgrade"
+    );
+    assert_eq!(
+        st_legacy["tables"]["curated.default.b"]["force_full_recompute"],
+        true
+    );
+
+    // Resuming a legacy-paused table writes an external override record (`legacy_override: true`)
+    // and preserves the pending legacy recompute WITHOUT bumping `b`'s metadata version!
+    run_op("resume", &["b"])?;
+    let after_legacy_resume = wh.catalog().load_table(&ident_b).unwrap();
+    assert_eq!(
+        after_legacy_resume.pointer.metadata_version,
+        committed_legacy.pointer.metadata_version
+    );
+    assert_eq!(after_legacy_resume.etag, committed_legacy.etag);
+    let st_legacy_resumed = run_op("status", &[])?;
+    assert_eq!(
+        st_legacy_resumed["tables"]["curated.default.b"]["paused"],
+        false
+    );
+    assert!(st_legacy_resumed["tables"]["curated.default.b"]["pause_reason"].is_null());
+    assert_eq!(
+        st_legacy_resumed["tables"]["curated.default.b"]["force_full_recompute"],
+        true
+    );
+    Ok(())
+}

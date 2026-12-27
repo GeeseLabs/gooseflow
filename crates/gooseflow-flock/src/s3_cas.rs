@@ -25,6 +25,7 @@ use std::collections::BTreeMap;
 use std::fmt;
 use std::sync::Arc;
 
+use goose_iceberg_catalog::CasObjectStore;
 use goose_iceberg_catalog::CommitOptions;
 use goose_iceberg_catalog::MANAGED_BY_GOOSEFLOW;
 use goose_iceberg_catalog::MANAGED_BY_PROPERTY;
@@ -43,6 +44,8 @@ use serde::Serialize;
 use serde_json::Value;
 
 use crate::cascade::format_root_cut;
+use crate::control_state::ControlStateStore;
+use crate::control_state::TableControlRecord;
 use crate::error::FlockError;
 use crate::error::OptionExt;
 use crate::error::Result;
@@ -130,6 +133,7 @@ pub struct S3CasWarehouse {
     default_namespace: Namespace,
     catalog_alias: Option<String>,
     configured_idents: BTreeMap<String, TableIdent>,
+    control_store: Option<Arc<ControlStateStore>>,
 }
 
 impl fmt::Debug for S3CasWarehouse {
@@ -139,6 +143,7 @@ impl fmt::Debug for S3CasWarehouse {
             .field("default_namespace", &self.default_namespace)
             .field("catalog_alias", &self.catalog_alias)
             .field("configured_idents", &self.configured_idents)
+            .field("control_store", &self.control_store)
             .finish()
     }
 }
@@ -273,81 +278,7 @@ impl S3CasWarehouse {
             .filter(|s| !s.is_empty())
             .map(str::to_owned);
 
-        let endpoint = cfg
-            .endpoint
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_owned)
-            .or_else(|| {
-                std::env::var("AWS_ENDPOINT_URL")
-                    .ok()
-                    .map(|v| v.trim().to_owned())
-                    .filter(|v| !v.is_empty())
-            });
-
-        let region = cfg
-            .region
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_owned)
-            .or_else(|| {
-                std::env::var("AWS_REGION")
-                    .ok()
-                    .or_else(|| std::env::var("AWS_DEFAULT_REGION").ok())
-                    .map(|v| v.trim().to_owned())
-                    .filter(|v| !v.is_empty())
-            })
-            .or_else(|| endpoint.as_ref().map(|_| "us-east-1".to_owned()))
-            .ok_or_raise(|| {
-                FlockError::new(
-                    "iceberg-s3 catalog requires `region` in Goosefile/warehouse config or `AWS_REGION` in environment",
-                )
-            })?;
-
-        let (access_key, secret_key, session_token) = if let Some(creds) = static_creds {
-            (
-                creds.access_key_id.clone(),
-                creds.secret_access_key.clone(),
-                creds.session_token.clone(),
-            )
-        } else {
-            (
-                read_env_credential(cfg.access_key_env.as_deref(), "AWS_ACCESS_KEY_ID")?,
-                read_env_credential(cfg.secret_key_env.as_deref(), "AWS_SECRET_ACCESS_KEY")?,
-                read_env_credential(cfg.session_token_env.as_deref(), "AWS_SESSION_TOKEN")?,
-            )
-        };
-
-        let mut builder = S3Builder::default().region(&region);
-        if let Some(ep) = &endpoint {
-            builder = builder.endpoint(ep);
-        }
-        let use_path_style = cfg.path_style.unwrap_or(endpoint.is_some());
-        if !use_path_style {
-            builder = builder.enable_virtual_host_style();
-        }
-        if let (Some(ak), Some(sk)) = (access_key.as_deref(), secret_key.as_deref()) {
-            builder = builder
-                .disable_config_load()
-                .disable_ec2_metadata()
-                .access_key_id(ak)
-                .secret_access_key(sk);
-            if let Some(tok) = session_token.as_deref() {
-                builder = builder.session_token(tok);
-            }
-        } else if access_key.is_some() || secret_key.is_some() {
-            bail!(FlockError::new(
-                "iceberg-s3 catalog requires both access key and secret key when static credentials are provided"
-            ));
-        }
-
-        let io = Arc::new(OpendalObjectIO::s3(warehouse, builder).map_err(|e| {
-            FlockError::new(format!(
-                "opening iceberg-s3 storage for `{warehouse}`: {e:#}"
-            ))
-        })?);
+        let io = open_s3_cas_object_store(warehouse, cfg, static_creds)?;
         let catalog = S3CasCatalog::new(warehouse, io).map_err(|e| {
             FlockError::new(format!(
                 "initializing iceberg-s3 catalog for `{warehouse}`: {e:#}"
@@ -365,6 +296,7 @@ impl S3CasWarehouse {
             default_namespace,
             catalog_alias,
             configured_idents,
+            control_store: None,
         })
     }
 
@@ -381,7 +313,16 @@ impl S3CasWarehouse {
             default_namespace,
             catalog_alias,
             configured_idents,
+            control_store: None,
         }
+    }
+
+    /// Overrides the external [`ControlStateStore`] (`--state-uri` / `GOOSEFLOW_STATE_URI`).
+    pub fn with_control_store(mut self, store: Arc<ControlStateStore>) -> Self {
+        let rebound =
+            store.rebind_if_within_warehouse(self.catalog.warehouse(), self.catalog.store());
+        self.control_store = Some(Arc::new(rebound));
+        self
     }
 
     /// Canonical warehouse URI (without trailing slash).
@@ -818,7 +759,90 @@ pub(crate) fn publish(
         .collect()
 }
 
-fn canonicalize_local_path(path: &std::path::Path) -> Result<std::path::PathBuf> {
+pub(crate) fn open_s3_cas_object_store(
+    root_uri: &str,
+    cfg: &S3CasCatalogConfig,
+    static_creds: Option<&S3CasStaticCredentials>,
+) -> Result<Arc<dyn CasObjectStore>> {
+    let endpoint = cfg
+        .endpoint
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .or_else(|| {
+            std::env::var("AWS_ENDPOINT_URL")
+                .ok()
+                .map(|v| v.trim().to_owned())
+                .filter(|v| !v.is_empty())
+        });
+
+    let region = cfg
+        .region
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .or_else(|| {
+            std::env::var("AWS_REGION")
+                .ok()
+                .or_else(|| std::env::var("AWS_DEFAULT_REGION").ok())
+                .map(|v| v.trim().to_owned())
+                .filter(|v| !v.is_empty())
+        })
+        .or_else(|| endpoint.as_ref().map(|_| "us-east-1".to_owned()))
+        .ok_or_raise(|| {
+            FlockError::new(
+                "iceberg-s3 catalog requires `region` in Goosefile/warehouse config or `AWS_REGION` in environment",
+            )
+        })?;
+
+    let (access_key, secret_key, session_token) = if let Some(creds) = static_creds {
+        (
+            creds.access_key_id.clone(),
+            creds.secret_access_key.clone(),
+            creds.session_token.clone(),
+        )
+    } else {
+        (
+            read_env_credential(cfg.access_key_env.as_deref(), "AWS_ACCESS_KEY_ID")?,
+            read_env_credential(cfg.secret_key_env.as_deref(), "AWS_SECRET_ACCESS_KEY")?,
+            read_env_credential(cfg.session_token_env.as_deref(), "AWS_SESSION_TOKEN")?,
+        )
+    };
+
+    let mut builder = S3Builder::default().region(&region);
+    if let Some(ep) = &endpoint {
+        builder = builder.endpoint(ep);
+    }
+    let use_path_style = cfg.path_style.unwrap_or(endpoint.is_some());
+    if !use_path_style {
+        builder = builder.enable_virtual_host_style();
+    }
+    if let (Some(ak), Some(sk)) = (access_key.as_deref(), secret_key.as_deref()) {
+        builder = builder
+            .disable_config_load()
+            .disable_ec2_metadata()
+            .access_key_id(ak)
+            .secret_access_key(sk);
+        if let Some(tok) = session_token.as_deref() {
+            builder = builder.session_token(tok);
+        }
+    } else if access_key.is_some() || secret_key.is_some() {
+        bail!(FlockError::new(
+            "iceberg-s3 catalog requires both access key and secret key when static credentials are provided"
+        ));
+    }
+
+    let io = OpendalObjectIO::s3(root_uri, builder).map_err(|e| {
+        FlockError::new(format!(
+            "opening iceberg-s3 storage for `{root_uri}`: {e:#}"
+        ))
+    })?;
+    Ok(Arc::new(io))
+}
+
+pub(crate) fn canonicalize_local_path(path: &std::path::Path) -> Result<std::path::PathBuf> {
     let abs = std::path::absolute(path).or_raise(|| FlockError::new("absolute local path"))?;
     let ancestor = abs
         .ancestors()
@@ -858,34 +882,74 @@ impl S3CasWarehouse {
             BTreeMap::new(),
         ))
     }
-    pub fn control(&self, table: &str, op: &str, reason: Option<&str>) -> Result<()> {
-        let metadata = self
-            .load_table_metadata(table)?
-            .ok_or_raise(|| FlockError::new(format!("missing table {table}")))?;
-        let snap = metadata["current-snapshot-id"]
-            .as_i64()
-            .unwrap_or_default()
-            .max(0);
-        let mut updates = BTreeMap::new();
-        let mut remove = vec![];
-        match op {
-            "pause" => {
-                updates.insert("gooseflow.paused".into(), "true".into());
-                if let Some(r) = reason {
-                    updates.insert("gooseflow.pause_reason".into(), r.into());
-                } else {
-                    remove.push("gooseflow.pause_reason");
-                }
-            }
-            "resume" => remove.extend(["gooseflow.paused", "gooseflow.pause_reason"]),
-            "recompute" => {
-                updates.insert(
-                    "gooseflow.recompute_after_snapshot".into(),
-                    snap.to_string(),
-                );
-            }
-            _ => bail!(FlockError::new("unknown operation")),
+
+    /// Canonical table identifier used to key `<state_root>/control/<percent-encoded-table>.json`.
+    pub fn canonical_control_table_name(&self, table: &str) -> Result<String> {
+        let ident = self.resolve_ident(table)?;
+        let ns = ident.namespace.levels().join(".");
+        Ok(match self.catalog_alias.as_deref() {
+            Some(alias) => format!("{alias}.{ns}.{}", ident.name),
+            None => format!("{ns}.{}", ident.name),
+        })
+    }
+
+    /// Effective [`ControlStateStore`] for this warehouse (`--state-uri` / `GOOSEFLOW_STATE_URI`
+    /// override when configured, or `<warehouse>/_gooseflow` by default).
+    pub fn control_state_store(&self) -> ControlStateStore {
+        if let Some(store) = &self.control_store {
+            return (**store).clone();
         }
-        self.commit_table_properties(table, snap, &updates, &remove)
+        let wh = self.catalog.warehouse().trim_end_matches('/');
+        ControlStateStore::from_cas_store(
+            format!("{wh}/_gooseflow"),
+            Arc::clone(self.catalog.store()),
+        )
+    }
+
+    /// Loads external operator control state (`pause`, `resume`, `recompute`) for `table`, if any.
+    pub fn load_control(&self, table: &str) -> Result<Option<TableControlRecord>> {
+        let canonical = self.canonical_control_table_name(table)?;
+        self.control_state_store().load(&canonical)
+    }
+
+    /// Atomically clears a fulfilled `recompute` control record for `table` after wave commit.
+    pub fn clear_recompute(&self, table: &str, fulfilled_snapshot_id: Option<i64>) -> Result<bool> {
+        let canonical = self.canonical_control_table_name(table)?;
+        self.control_state_store()
+            .clear_recompute(&canonical, fulfilled_snapshot_id)
+    }
+
+    /// Applies `pause`, `resume`, or `recompute` to external CAS control records under
+    /// `<state_root>/control/<percent-encoded-table>.json` with ZERO mutations to business
+    /// data table `metadata.json`.
+    pub fn control(&self, table: &str, op: &str, reason: Option<&str>) -> Result<()> {
+        let canonical = self.canonical_control_table_name(table)?;
+        let (snap, legacy_seed, has_legacy) = match self.load_table_metadata(table)? {
+            Some(metadata) => {
+                let validated = TableMetadata::validate(metadata.clone()).map_err(|e| {
+                    FlockError::new(format!("validating metadata for `{table}`: {e:#}"))
+                })?;
+                let origin = WriteOrigin::managed(MANAGED_BY_GOOSEFLOW);
+                check_managed_write(table, &table_properties(&validated), &origin).map_err(
+                    |e| FlockError::new(format!("checking ownership of `{table}`: {e}")),
+                )?;
+                let cur_snap = metadata["current-snapshot-id"]
+                    .as_i64()
+                    .unwrap_or_default()
+                    .max(0);
+                let (seed, has_legacy_props) = TableControlRecord::from_legacy_metadata(&metadata);
+                (cur_snap, seed, has_legacy_props)
+            }
+            None => (0, None, false),
+        };
+        self.control_state_store().apply_op(
+            &canonical,
+            op,
+            reason,
+            snap,
+            legacy_seed.as_ref(),
+            has_legacy,
+        )?;
+        Ok(())
     }
 }

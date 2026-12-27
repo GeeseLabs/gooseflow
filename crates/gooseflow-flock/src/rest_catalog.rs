@@ -47,6 +47,8 @@ use serde_json::Value;
 
 use crate::cascade::LastRun;
 use crate::cascade::format_root_cut;
+use crate::control_state::ControlStateStore;
+use crate::control_state::TableControlRecord;
 use crate::error::FlockError;
 use crate::error::OptionExt;
 use crate::error::Result;
@@ -164,6 +166,7 @@ pub struct RestWarehouse {
     cached_oauth_token: Arc<Mutex<Option<CachedOAuthToken>>>,
     http: Client,
     last_runs: Arc<Mutex<BTreeMap<String, LastRun>>>,
+    control_store: Arc<ControlStateStore>,
 }
 
 impl fmt::Debug for RestWarehouse {
@@ -244,6 +247,21 @@ impl RestWarehouse {
             .build()
             .or_raise(|| FlockError::new("initializing iceberg_rest HTTP client"))?;
 
+        let control_store = match warehouse.as_deref() {
+            Some(wh)
+                if wh.starts_with("s3://")
+                    || wh.starts_with("file://")
+                    || wh.starts_with("FILE://")
+                    || std::path::Path::new(wh).is_absolute() =>
+            {
+                let uri = format!("{}/_gooseflow", wh.trim_end_matches('/'));
+                ControlStateStore::open_uri(&uri, std::path::Path::new("."), None, None)
+                    .map(Arc::new)
+                    .unwrap_or_else(|_| Arc::new(ControlStateStore::in_memory("rest://_gooseflow")))
+            }
+            _ => Arc::new(ControlStateStore::in_memory("rest://_gooseflow")),
+        };
+
         Ok(Self {
             endpoint,
             warehouse,
@@ -254,7 +272,14 @@ impl RestWarehouse {
             cached_oauth_token: Arc::new(Mutex::new(None)),
             http,
             last_runs: Arc::new(Mutex::new(BTreeMap::new())),
+            control_store,
         })
+    }
+
+    /// Overrides the external [`ControlStateStore`] (`--state-uri` / `GOOSEFLOW_STATE_URI`).
+    pub fn with_control_store(mut self, store: Arc<ControlStateStore>) -> Self {
+        self.control_store = store;
+        self
     }
 
     pub fn endpoint(&self) -> &str {
@@ -615,36 +640,57 @@ impl RestWarehouse {
         res
     }
 
-    /// Applies pause / resume / recompute control properties via REST catalog commit.
+    pub fn canonical_control_table_name(&self, table: &str) -> Result<String> {
+        let ident = self.resolve_ident(table)?;
+        let ns = ident.namespace.levels().join(".");
+        Ok(match self.catalog_alias.as_deref() {
+            Some(alias) => format!("{alias}.{ns}.{}", ident.name),
+            None => format!("{ns}.{}", ident.name),
+        })
+    }
+
+    pub fn load_control(&self, table: &str) -> Result<Option<TableControlRecord>> {
+        let canonical = self.canonical_control_table_name(table)?;
+        self.control_store.load(&canonical)
+    }
+
+    pub fn clear_recompute(&self, table: &str, fulfilled_snapshot_id: Option<i64>) -> Result<bool> {
+        let canonical = self.canonical_control_table_name(table)?;
+        self.control_store
+            .clear_recompute(&canonical, fulfilled_snapshot_id)
+    }
+
+    /// Applies `pause`, `resume`, or `recompute` to external CAS control records with
+    /// ZERO mutations to business data table `metadata.json`.
     pub fn control(&self, table: &str, op: &str, reason: Option<&str>) -> Result<()> {
-        let metadata = self
-            .load_table_metadata(table)?
-            .ok_or_raise(|| FlockError::new(format!("missing table {table}")))?;
-        let snap = metadata["current-snapshot-id"]
-            .as_i64()
-            .unwrap_or_default()
-            .max(0);
-        let mut updates = BTreeMap::new();
-        let mut remove = vec![];
-        match op {
-            "pause" => {
-                updates.insert("gooseflow.paused".into(), "true".into());
-                if let Some(r) = reason {
-                    updates.insert("gooseflow.pause_reason".into(), r.into());
-                } else {
-                    remove.push("gooseflow.pause_reason");
-                }
+        let canonical = self.canonical_control_table_name(table)?;
+        let (snap, legacy_seed, has_legacy) = match self.load_table_metadata(table)? {
+            Some(metadata) => {
+                let validated = TableMetadata::validate(metadata.clone()).map_err(|e| {
+                    FlockError::new(format!("validating metadata for `{table}`: {e:#}"))
+                })?;
+                let origin = WriteOrigin::managed(MANAGED_BY_GOOSEFLOW);
+                check_managed_write(table, &table_properties(&validated), &origin).map_err(
+                    |e| FlockError::new(format!("checking ownership of `{table}`: {e}")),
+                )?;
+                let cur_snap = metadata["current-snapshot-id"]
+                    .as_i64()
+                    .unwrap_or_default()
+                    .max(0);
+                let (seed, has_legacy_props) = TableControlRecord::from_legacy_metadata(&metadata);
+                (cur_snap, seed, has_legacy_props)
             }
-            "resume" => remove.extend(["gooseflow.paused", "gooseflow.pause_reason"]),
-            "recompute" => {
-                updates.insert(
-                    "gooseflow.recompute_after_snapshot".into(),
-                    snap.to_string(),
-                );
-            }
-            _ => bail!(FlockError::new("unknown operation")),
-        }
-        self.commit_table_properties(table, snap, &updates, &remove)
+            None => (0, None, false),
+        };
+        self.control_store.apply_op(
+            &canonical,
+            op,
+            reason,
+            snap,
+            legacy_seed.as_ref(),
+            has_legacy,
+        )?;
+        Ok(())
     }
 
     fn commit_table_properties(

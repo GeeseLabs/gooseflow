@@ -1359,3 +1359,211 @@ fn in_place_maintain_succeeds_when_shared_goosefile_compute_connection_is_unreso
     .unwrap();
     assert_eq!(out["tables"][0]["action_taken"], "compacted_in_place");
 }
+
+#[test]
+fn external_spark_pyiceberg_standard_summary_commit_triggers_in_place_compaction_and_converges() {
+    let dir = tempfile::tempdir().unwrap();
+    let wh = S3CasWarehouse::local(dir.path(), "lake", "public").unwrap();
+    let ns = Namespace::single("public").unwrap();
+    wh.catalog().create_namespace(&ns, BTreeMap::new()).unwrap();
+    let ident = TableIdent::new(ns, "spark_events").unwrap();
+    let loc = wh.catalog().default_table_location(&ident).unwrap();
+    let fields = vec![Field::new(1, "id", "long", true)];
+    // Unmanaged Iceberg v3 table created by an external engine (no `goose.managed_by` property).
+    let init = TableMetadata::new(
+        3,
+        "99999999-aaaa-4bbb-8ccc-eeeeeeeeeeee",
+        &loc,
+        1_000,
+        &fields,
+    )
+    .unwrap();
+    wh.catalog().create_table(&ident, &init).unwrap();
+
+    let io = wh.catalog().store();
+    let mut data_entries = Vec::new();
+    let mut total_files_size = 0u64;
+    for (idx, rows) in [vec![10i64, 20], vec![30, 40], vec![50, 60], vec![70, 80]]
+        .into_iter()
+        .enumerate()
+    {
+        let batch = arrow_array::RecordBatch::try_new(
+            arrow_schema(&fields).unwrap(),
+            vec![Arc::new(arrow_array::Int64Array::from(rows))],
+        )
+        .unwrap();
+        let written = write_data_file(&fields, &[batch], ParquetCompression::Zstd).unwrap();
+        let path = format!("{loc}/data/spark-part-{idx}.parquet");
+        io.put(&path, &written.bytes).unwrap();
+        total_files_size += written.file_size_in_bytes;
+        data_entries.push(Entry {
+            content: 0,
+            path,
+            size: written.file_size_in_bytes,
+            count: written.record_count,
+            snapshot: 101,
+            sequence: 1,
+            file_sequence: 1,
+            ..Entry::default()
+        });
+    }
+
+    // Attach 1 Puffin DV deleting row position 1 (value 20) from spark-part-0.parquet.
+    let mut bitmap = Roaring64Bitmap::new();
+    bitmap.insert(1);
+    let puffin = write_puffin_dv_for_file(&data_entries[0].path, &bitmap, 1, 1).unwrap();
+    let dv_path = format!("{loc}/data/spark-dv-0.puffin");
+    io.put(&dv_path, &puffin.bytes).unwrap();
+    total_files_size += puffin.file_size_in_bytes;
+    let mut dv_entry = puffin.entry;
+    dv_entry.path = dv_path;
+    dv_entry.snapshot = 101;
+    dv_entry.sequence = 1;
+    dv_entry.file_sequence = 1;
+
+    let loaded0 = wh.catalog().load_table(&ident).unwrap();
+    // Standard Apache Iceberg snapshot summary ONLY — zero `goose.*` keys!
+    let mut spark_snap = Snapshot {
+        snapshot_id: 101,
+        parent_snapshot_id: None,
+        sequence_number: 1,
+        timestamp_ms: 10_000,
+        manifest_list: format!("{loc}/metadata/snap-101.avro"),
+        summary: Summary::from([
+            ("operation".to_owned(), "append".to_owned()),
+            ("total-data-files".to_owned(), "4".to_owned()),
+            ("total-files-size".to_owned(), total_files_size.to_string()),
+            ("total-delete-files".to_owned(), "1".to_owned()),
+            ("total-position-deletes".to_owned(), "1".to_owned()),
+            ("total-records".to_owned(), "8".to_owned()),
+        ]),
+        schema_id: Some(loaded0.metadata.schema_id()),
+        first_row_id: None,
+        added_rows: None,
+    };
+    assert!(
+        !spark_snap.summary.keys().any(|k| k.starts_with("goose.")),
+        "external Spark commit must contain zero goose.* summary keys"
+    );
+
+    let (data_mf, data_mb) = manifest::encode_manifest(
+        &loaded0.metadata,
+        &spark_snap,
+        format!("{loc}/metadata/m-101-data.avro"),
+        &data_entries,
+        &[],
+        [21; 16],
+    )
+    .unwrap();
+    io.put(&data_mf.manifest_path, &data_mb).unwrap();
+    let (del_mf, del_mb) = manifest::encode_manifest(
+        &loaded0.metadata,
+        &spark_snap,
+        format!("{loc}/metadata/m-101-del.avro"),
+        &[dv_entry],
+        &[],
+        [22; 16],
+    )
+    .unwrap();
+    io.put(&del_mf.manifest_path, &del_mb).unwrap();
+    let mut mlist = vec![data_mf, del_mf];
+    manifest::allocate_list(&loaded0.metadata, &mut spark_snap, &mut mlist).unwrap();
+    io.put(
+        &spark_snap.manifest_list,
+        &manifest::encode_list(&spark_snap, &mlist, [23; 16]).unwrap(),
+    )
+    .unwrap();
+    wh.catalog()
+        .commit_table_from_loaded(
+            &ident,
+            &loaded0,
+            &loaded0.metadata.with_snapshot(&spark_snap).unwrap(),
+            &CommitOptions::new().with_write_origin(WriteOrigin::Adhoc),
+        )
+        .unwrap();
+
+    let gf = dir.path().join("Goosefile.toml");
+    std::fs::write(
+        &gf,
+        format!(
+            "[defaults]\ncatalog = \"lake.public\"\n\n[catalogs.lake]\ntype = \"iceberg\"\nuri = \"{}\"\nread_only = false\n",
+            dir.path().display()
+        ),
+    )
+    .unwrap();
+
+    // Pass 1: `gooseflow optimize` derives small_data_files, puffin_dv_files, and
+    // delete_row_ratio_bps purely from standard Iceberg summary stats and compacts in place.
+    let pass1 = run_cli(
+        "optimize",
+        &format!("--workspace={}", gf.display()),
+        &[
+            "--table=spark_events".into(),
+            "--small-file-threshold=4".into(),
+            "--puffin-dv-threshold=1".into(),
+            "--delete-ratio-bps=1000".into(),
+            "--now-ms=20000".into(),
+        ],
+    )
+    .unwrap();
+    let rep1 = &pass1["tables"][0];
+    assert_eq!(rep1["action_taken"], "compacted_in_place");
+    assert_eq!(rep1["decision"]["action"], "in_place_maintain");
+    assert_eq!(rep1["decision"]["health"]["has_goose_watermarks"], false);
+    assert_eq!(rep1["decision"]["health"]["small_data_files"], 4);
+    assert_eq!(rep1["decision"]["health"]["puffin_dv_files"], 1);
+    assert_eq!(rep1["decision"]["health"]["delete_row_ratio_bps"], 1_250);
+    assert_eq!(
+        rep1["decision"]["triggers"],
+        json!(["small_files", "puffin_dv_files", "delete_row_ratio"])
+    );
+    assert_eq!(rep1["compact_outcome"]["replaced_data_files"], 4);
+    assert_eq!(rep1["compact_outcome"]["folded_delete_files"], 1);
+    assert_eq!(rep1["compact_outcome"]["output_data_files"], 1);
+    assert_eq!(rep1["compact_outcome"]["live_rows"], 7);
+
+    // Verify exact surviving logical rows after binpack + Puffin DV fold (`20` removed).
+    let after = wh.catalog().load_table(&ident).unwrap();
+    let head = after.metadata.current().unwrap();
+    let list_bytes = io.get(&head.manifest_list).unwrap();
+    let mfs = manifest::decode_list(head, &list_bytes).unwrap();
+    let mut live_entries = Vec::new();
+    for mf in &mfs {
+        let mb = io.get(&mf.manifest_path).unwrap();
+        let dec = manifest::decode_manifest_one(&after.metadata, head, mf, &mb).unwrap();
+        live_entries.extend(dec.entries);
+    }
+    let batches = goose_iceberg_arrow::scan(&after.metadata, &live_entries, &fields, |p| {
+        Ok(io.get(p)?.into())
+    })
+    .unwrap();
+    let mut vals: Vec<i64> = batches
+        .iter()
+        .flat_map(|b| {
+            let col = b
+                .column(0)
+                .as_any()
+                .downcast_ref::<arrow_array::Int64Array>()
+                .unwrap();
+            (0..col.len()).map(move |i| col.value(i))
+        })
+        .collect();
+    vals.sort_unstable();
+    assert_eq!(vals, vec![10, 30, 40, 50, 60, 70, 80]);
+
+    // Pass 2: Converged single compacted file produces a clean NoOp.
+    let pass2 = run_cli(
+        "optimize",
+        &format!("--workspace={}", gf.display()),
+        &[
+            "--table=spark_events".into(),
+            "--small-file-threshold=4".into(),
+            "--puffin-dv-threshold=1".into(),
+            "--delete-ratio-bps=1000".into(),
+            "--now-ms=25000".into(),
+        ],
+    )
+    .unwrap();
+    assert_eq!(pass2["tables"][0]["action_taken"], "noop");
+    assert_eq!(pass2["tables"][0]["decision"]["action"], "no_op");
+}

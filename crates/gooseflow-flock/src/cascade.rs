@@ -2620,6 +2620,18 @@ impl<E: FlockExecutor> CascadeOrchestrator<E> {
                         }
                     };
                     run.wall_ms = elapsed();
+                    if let Some(wh) = warehouse
+                        && (wave.recompute_from.is_some()
+                            || matches!(
+                                effective_mode,
+                                CascadeMode::Full | CascadeMode::AffectedPartitions
+                            ))
+                    {
+                        let fulfilled = wave
+                            .recompute_from
+                            .or(Some(wave.target_prev_snapshot_id.unwrap_or(0)));
+                        wh.clear_recompute(&wave.table, fulfilled)?;
+                    }
                     let snapshot = finish(WaveCommitContext {
                         wave,
                         run: &run,
@@ -2721,12 +2733,26 @@ impl<E: FlockExecutor> CascadeOrchestrator<E> {
                             warehouse,
                             None,
                         ) {
-                            Ok(snap_id) => finish(WaveCommitContext {
-                                wave,
-                                run: &run,
-                                candidate: None,
-                                published: Some((snap_id, summary)),
-                            })?,
+                            Ok(snap_id) => {
+                                if let Some(wh) = warehouse
+                                    && (wave.recompute_from.is_some()
+                                        || matches!(
+                                            wave.mode.mode,
+                                            CascadeMode::Full | CascadeMode::AffectedPartitions
+                                        ))
+                                {
+                                    let fulfilled = wave
+                                        .recompute_from
+                                        .or(Some(wave.target_prev_snapshot_id.unwrap_or(0)));
+                                    wh.clear_recompute(&wave.table, fulfilled)?;
+                                }
+                                finish(WaveCommitContext {
+                                    wave,
+                                    run: &run,
+                                    candidate: None,
+                                    published: Some((snap_id, summary)),
+                                })?
+                            }
                             Err((e, _)) => {
                                 run.wall_ms = elapsed();
                                 run.error = Some(e.to_string());
@@ -2866,7 +2892,7 @@ fn try_build_partition_recompute_sql(
 
 fn atomic_sql(
     wave: &CascadeWave,
-    effective_mode: CascadeMode,
+    _effective_mode: CascadeMode,
     sql: String,
     lineage: &IcebergLineageSummary,
 ) -> String {
@@ -2895,11 +2921,6 @@ fn atomic_sql(
         return format!("{head} WITH ({}){tail}", options.join(", "));
     }
     options.push("'goose.managed_by' = 'gooseflow'".into());
-    if effective_mode == CascadeMode::Full
-        && (wave.target_prev_snapshot_id.is_some() || wave.recompute_from.is_some())
-    {
-        options.push("'gooseflow.recompute_after_snapshot' = NULL".into());
-    }
     sql.replacen(
         " USING ICEBERG AS",
         &format!(" USING ICEBERG WITH ({}) AS", options.join(", ")),

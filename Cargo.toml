@@ -43,14 +43,14 @@ disallowed_types = "deny"
 anyhow = "1"
 arrow-array = "60"
 exn = "0.4.0-rc.1"
-goose-iceberg-arrow = { git = "https://github.com/GeeseLabs/goose-iceberg.git", rev = "451295d4ccd3531b03574ccd83bebc11e9a3f161" }
-goose-iceberg-catalog = { git = "https://github.com/GeeseLabs/goose-iceberg.git", rev = "451295d4ccd3531b03574ccd83bebc11e9a3f161", default-features = false, features = [
+goose-iceberg-arrow = { git = "https://github.com/GeeseLabs/goose-iceberg.git", rev = "e33eeb2c6888c1016ce09b9e112e27f693f8a11e" }
+goose-iceberg-catalog = { git = "https://github.com/GeeseLabs/goose-iceberg.git", rev = "e33eeb2c6888c1016ce09b9e112e27f693f8a11e", default-features = false, features = [
   "local",
   "rest",
 ] }
-goose-iceberg-spec = { git = "https://github.com/GeeseLabs/goose-iceberg.git", rev = "451295d4ccd3531b03574ccd83bebc11e9a3f161" }
-goose-iceberg-storage = { git = "https://github.com/GeeseLabs/goose-iceberg.git", rev = "451295d4ccd3531b03574ccd83bebc11e9a3f161" }
-goose-iceberg-workspace = { git = "https://github.com/GeeseLabs/goose-iceberg.git", rev = "451295d4ccd3531b03574ccd83bebc11e9a3f161" }
+goose-iceberg-spec = { git = "https://github.com/GeeseLabs/goose-iceberg.git", rev = "e33eeb2c6888c1016ce09b9e112e27f693f8a11e" }
+goose-iceberg-storage = { git = "https://github.com/GeeseLabs/goose-iceberg.git", rev = "e33eeb2c6888c1016ce09b9e112e27f693f8a11e" }
+goose-iceberg-workspace = { git = "https://github.com/GeeseLabs/goose-iceberg.git", rev = "e33eeb2c6888c1016ce09b9e112e27f693f8a11e" }
 gooseflow-flock = { path = "crates/gooseflow-flock", version = "0.1.0" }
 gooseflow-plan = { path = "crates/gooseflow-plan", version = "0.1.0" }
 jiff = { version = "1", default-features = false, features = ["std"] }

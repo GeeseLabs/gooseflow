@@ -1517,6 +1517,102 @@ sigv4_region = "us-east-1"
 }
 
 #[test]
+fn goosefile_cas_catalog_type_parses_resolves_and_opens_warehouse() -> Result<()> {
+    let dir = tempfile::tempdir().unwrap();
+    let local_wh = dir.path().join("local_wh");
+    std::fs::create_dir_all(&local_wh).unwrap();
+
+    let gf = dir.path().join("Goosefile.toml");
+    std::fs::write(
+        &gf,
+        r#"
+version = 1
+
+[defaults]
+catalog = "lake.public"
+
+[auth.lake_s3]
+type = "s3"
+region = "us-east-1"
+endpoint = "http://127.0.0.1:9000"
+url_style = "path"
+access_key_id = { env = "TEST_CAS_AK" }
+secret_access_key = { env = "TEST_CAS_SK" }
+
+[catalogs.lake]
+type = "cas"
+uri = "./local_wh"
+read_only = false
+
+[profiles.prod.catalogs.lake]
+type = "cas"
+uri = "s3://company-lake/curated"
+auth = "lake_s3"
+read_only = true
+"#,
+    )
+    .unwrap();
+
+    // 1. Default profile resolves local `type = "cas"` catalog, host-bound posture, and opens local
+    //    CAS warehouse (creating `_catalog/catalog_meta.json` on view publication).
+    let local_spec = gooseflow_flock::load_goosefile_spec_with_profile(&gf, None)?;
+    assert!(gooseflow_flock::loader::goosefile_has_host_bound_resources(
+        &local_spec
+    ));
+    assert_eq!(
+        gooseflow_flock::loader::goosefile_warehouse_read_only(&local_spec)?,
+        Some(("lake".to_owned(), false))
+    );
+    assert_eq!(
+        gooseflow_flock::loader::view_scope(&local_spec)?,
+        Some(("lake".to_owned(), "public".to_owned()))
+    );
+    let store = load_warehouse_store_from_goosefile(&gf)?;
+    assert!(store.load_table_metadata("lake.public.orders")?.is_none());
+
+    // 2. `prod` profile overlay with `type = "cas"` resolves remote S3-CAS config + credentials.
+    let prod_spec = gooseflow_flock::load_goosefile_spec_with_profile(&gf, Some("prod"))?;
+    assert_eq!(
+        gooseflow_flock::loader::goosefile_warehouse_read_only(&prod_spec)?,
+        Some(("lake".to_owned(), true))
+    );
+    let (s3_cfg, creds) = gooseflow_flock::loader::resolve_goosefile_s3_config_with_env(
+        &prod_spec,
+        dir.path(),
+        &|k| match k {
+            "TEST_CAS_AK" => Some("ak-cas".to_owned()),
+            "TEST_CAS_SK" => Some("sk-cas".to_owned()),
+            _ => None,
+        },
+    )?
+    .expect("expected s3 cas config for prod profile");
+    assert_eq!(s3_cfg.warehouse, "s3://company-lake/curated");
+    assert_eq!(s3_cfg.namespace, "public");
+    assert_eq!(s3_cfg.catalog_alias.as_deref(), Some("lake"));
+    assert_eq!(s3_cfg.region.as_deref(), Some("us-east-1"));
+    assert_eq!(s3_cfg.path_style, Some(true));
+    let creds = creds.expect("static s3 credentials");
+    assert_eq!(creds.access_key_id.as_deref(), Some("ak-cas"));
+    assert_eq!(creds.secret_access_key.as_deref(), Some("sk-cas"));
+
+    // 3. Negative guard: unknown field under `type = "cas"` fails closed.
+    let bad_gf = dir.path().join("BadGoosefile.toml");
+    std::fs::write(
+        &bad_gf,
+        r#"
+[catalogs.lake]
+type = "cas"
+uri = "./local_wh"
+bogus_option = true
+"#,
+    )
+    .unwrap();
+    assert!(gooseflow_flock::load_goosefile_spec_with_profile(&bad_gf, None).is_err());
+
+    Ok(())
+}
+
+#[test]
 fn rest_warehouse_refreshes_expired_and_401_revoked_oauth2_tokens() -> Result<()> {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = listener.local_addr().unwrap();
